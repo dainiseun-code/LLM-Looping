@@ -18,6 +18,7 @@ Primary synergy test (Intersection-Union Test at $k = 3$ on pooled **Near-OOD** 
   - Do not implement items listed under Section 7 (`> V1`) unless requested.
 - **`docs/implementation-plan.md`:** Concrete engineering blueprint, 3-group optimizer schedule, proof-checked Stage 2 filtering, Colab compute budget, and Milestones 1–5 (including Milestone 3.5 stabilizer pilot).
 - **`docs/project-flowchart.html`:** Standalone, zero-dependency visual flowchart of the 6-stage pipeline and 5-model paths.
+- **`docs/progress-log.md`:** Live execution & resume log; read and update at every step boundary.
 
 ## Hardware & Engineering Constraints
 - **Local (MacBook Air M2, 8GB unified memory):** Repo scaffolding, PyTorch module implementation, unit tests / tiny dummy-config smoke tests, diagnostics, and plotting. Never run full 1B training locally.

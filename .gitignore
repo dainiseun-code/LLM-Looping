@@ -1,0 +1,18 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local caches, artifacts & Drive IDs
+.cache/
+artifacts/
+.gdrive_ids.json
+*.tar.gz
+.DS_Store
