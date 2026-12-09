@@ -1,0 +1,1191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Looped Transformer Distillation — Project Flowchart</title>
+  <style>
+    /* =========================================================================
+       Serendie Design System Tokens (Standalone, Zero-Dependency)
+       - Spacing & Radius: sd.system.dimension.*
+       - 5 Model Colors:   Serendie's 5 official themes
+                           (Sumire, Kurikawa, Asagi, Konjo, Tsutsuji)
+       ========================================================================= */
+    :root {
+      /* Serendie Dimension Tokens */
+      --sd-space-xxs: 4px;
+      --sd-space-xs: 8px;
+      --sd-space-sm: 12px;
+      --sd-space-md: 16px;
+      --sd-space-lg: 20px;
+      --sd-space-xl: 24px;
+      --sd-radius-sm: 4px;
+      --sd-radius-md: 8px;
+      --sd-radius-lg: 12px;
+      --sd-radius-full: 9999px;
+
+      /* Light Theme (Serendie Default / Konjo) */
+      --sd-bg: #F5F5F4;
+      --sd-surface: #FFFFFF;
+      --sd-surface-hover: #F7F7F6;
+      --sd-on-surface: #111111;
+      --sd-on-surface-variant: #6F6F6F;
+      --sd-outline: #D1D0CD;
+      --sd-outline-bright: #E4E4E3;
+      --sd-connector: #C8C7C3;
+      --sd-connector-strong: #8C8B87;
+
+      /* M1: Sumire (#7C3694 / #E1C7E7) — Teacher */
+      --m1-solid: #7C3694;
+      --m1-text: #622676;
+      --m1-soft: #F5EAF9;
+      --m1-border: #CDA4DB;
+
+      /* M2: Kurikawa (#8F3D15 / #FDF5EC) — Base Unmodified */
+      --m2-solid: #8F3D15;
+      --m2-text: #75300E;
+      --m2-soft: #FDF5EC;
+      --m2-border: #E8B498;
+
+      /* M3: Asagi (#006066 / #DBF5EA) — Base Fine-Tuned */
+      --m3-solid: #006066;
+      --m3-text: #004E53;
+      --m3-soft: #E3F6F1;
+      --m3-border: #8CD3C2;
+
+      /* M4: Tsutsuji (#9B2657 / #F9DCE5) — Looped Base (Neutral Text) */
+      --m4-solid: #9B2657;
+      --m4-text: #7E1B45;
+      --m4-soft: #FBE9F0;
+      --m4-border: #E59BB7;
+
+      /* M5: Konjo (#0353AA / #EFF2FC) — Looped + Fine-Tuned (Flagship) */
+      --m5-solid: #0353AA;
+      --m5-text: #03458F;
+      --m5-soft: #EFF2FC;
+      --m5-border: #9CB6F8;
+    }
+
+    html[data-theme="dark"] {
+      --sd-bg: #111318;
+      --sd-surface: #191C23;
+      --sd-surface-hover: #21252F;
+      --sd-on-surface: #F1F3F5;
+      --sd-on-surface-variant: #9DA5B4;
+      --sd-outline: #2C323E;
+      --sd-outline-bright: #242934;
+      --sd-connector: rgba(148, 163, 184, 0.36);
+      --sd-connector-strong: rgba(148, 163, 184, 0.68);
+
+      --m1-solid: #9B52B5;
+      --m1-text: #E2B8F2;
+      --m1-soft: rgba(124, 54, 148, 0.24);
+      --m1-border: rgba(196, 132, 224, 0.50);
+
+      --m2-solid: #B55728;
+      --m2-text: #F7BC9E;
+      --m2-soft: rgba(143, 61, 21, 0.25);
+      --m2-border: rgba(242, 169, 134, 0.50);
+
+      --m3-solid: #0C858C;
+      --m3-text: #8AE8DC;
+      --m3-soft: rgba(0, 96, 102, 0.28);
+      --m3-border: rgba(114, 219, 206, 0.50);
+
+      --m4-solid: #C23872;
+      --m4-text: #F9B3D0;
+      --m4-soft: rgba(155, 38, 87, 0.26);
+      --m4-border: rgba(243, 152, 190, 0.50);
+
+      --m5-solid: #1D6FD0;
+      --m5-text: #A5CAFF;
+      --m5-soft: rgba(3, 83, 170, 0.28);
+      --m5-border: rgba(133, 182, 255, 0.55);
+    }
+
+    /* Base Reset */
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--sd-bg);
+      color: var(--sd-on-surface);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    h1, h2, h3, p { margin: 0; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.95em;
+      color: var(--sd-on-surface);
+    }
+
+    /* Page Container */
+    .sd-page {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: var(--sd-space-lg) var(--sd-space-md);
+      display: flex;
+      flex-direction: column;
+      gap: var(--sd-space-lg);
+    }
+    @media (min-width: 640px) {
+      .sd-page { padding: var(--sd-space-xl); }
+    }
+
+    /* Surface Panels */
+    .panel {
+      background: var(--sd-surface);
+      border: 1px solid var(--sd-outline);
+      border-radius: var(--sd-radius-lg);
+      padding: var(--sd-space-md);
+    }
+    @media (min-width: 640px) {
+      .panel { padding: var(--sd-space-lg); }
+    }
+
+    /* Header */
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: var(--sd-space-sm);
+    }
+    .header-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--sd-space-xs);
+      margin-bottom: 6px;
+    }
+    .header-title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      line-height: 1.25;
+      margin-bottom: 4px;
+    }
+    .header-sub {
+      font-size: 13px;
+      color: var(--sd-on-surface-variant);
+    }
+    .header-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--sd-space-xs);
+    }
+    .hw-chip, .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: var(--sd-radius-md);
+      border: 1px solid var(--sd-outline);
+      background: var(--sd-bg);
+      color: var(--sd-on-surface-variant);
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .theme-btn {
+      cursor: pointer;
+      color: var(--sd-on-surface);
+      font-weight: 600;
+      transition: background 140ms ease, border-color 140ms ease;
+    }
+    .theme-btn:hover { background: var(--sd-surface-hover); }
+
+    /* Legend */
+    .legend-wrap {
+      margin-top: var(--sd-space-md);
+      padding-top: var(--sd-space-sm);
+      border-top: 1px solid var(--sd-outline-bright);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .legend-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--sd-space-xs);
+    }
+    .legend-btn {
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: var(--sd-radius-full);
+      border: 1px solid var(--sd-outline);
+      background: var(--sd-bg);
+      color: var(--sd-on-surface);
+      font-size: 12px;
+      font-weight: 600;
+      font-family: inherit;
+      transition: transform 140ms ease, opacity 140ms ease, box-shadow 140ms ease;
+    }
+    .legend-btn:hover { transform: translateY(-1px); }
+    .legend-btn[aria-pressed="true"] {
+      box-shadow: 0 0 0 2px var(--sd-on-surface);
+    }
+    .legend-note {
+      font-weight: 400;
+      opacity: 0.78;
+    }
+    @media (max-width: 639px) {
+      .legend-note { display: none; }
+    }
+    .filter-status {
+      font-size: 12px;
+      color: var(--sd-on-surface-variant);
+    }
+    .filter-status strong { color: var(--sd-on-surface); }
+
+    /* Model Semantic Color Classes */
+    .badge-m1 { background: var(--m1-soft); color: var(--m1-text); border-color: var(--m1-border); }
+    .badge-m2 { background: var(--m2-soft); color: var(--m2-text); border-color: var(--m2-border); }
+    .badge-m3 { background: var(--m3-soft); color: var(--m3-text); border-color: var(--m3-border); }
+    .badge-m4 { background: var(--m4-soft); color: var(--m4-text); border-color: var(--m4-border); }
+    .badge-m5 { background: var(--m5-soft); color: var(--m5-text); border-color: var(--m5-border); }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: var(--sd-radius-full);
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .dot-m1 { background: var(--m1-solid); }
+    .dot-m2 { background: var(--m2-solid); }
+    .dot-m3 { background: var(--m3-solid); }
+    .dot-m4 { background: var(--m4-solid); }
+    .dot-m5 { background: var(--m5-solid); }
+
+    .solid-m1 { background: var(--m1-solid); color: #FFFFFF; }
+    .solid-m2 { background: var(--m2-solid); color: #FFFFFF; }
+    .solid-m3 { background: var(--m3-solid); color: #FFFFFF; }
+    .solid-m4 { background: var(--m4-solid); color: #FFFFFF; }
+    .solid-m5 { background: var(--m5-solid); color: #FFFFFF; }
+
+    /* Small Pills & Tags */
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: var(--sd-radius-full);
+      border: 1px solid transparent;
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.35;
+      white-space: nowrap;
+    }
+    .pill-neutral {
+      border-color: var(--sd-outline);
+      color: var(--sd-on-surface);
+      background: var(--sd-bg);
+    }
+    .env-tag {
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: var(--sd-radius-sm);
+      border: 1px solid var(--sd-outline);
+      color: var(--sd-on-surface-variant);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+    }
+
+    /* Flowchart Spine + Branches Layout */
+    .flowchart { display: flex; flex-direction: column; }
+
+    .stage-row {
+      display: grid;
+      grid-template-columns: 1fr;
+      align-items: stretch;
+    }
+    .arrow-row {
+      display: grid;
+      grid-template-columns: 1fr;
+    }
+    @media (min-width: 768px) {
+      .stage-row, .arrow-row {
+        grid-template-columns: 292px 26px 1fr;
+      }
+    }
+
+    /* Core Spine Card */
+    .spine-card {
+      background: var(--sd-surface);
+      border: 2px solid var(--sd-outline);
+      border-radius: var(--sd-radius-lg);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 10px;
+      transition: opacity 200ms ease, border-color 200ms ease, box-shadow 200ms ease;
+    }
+    .spine-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .spine-title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .step-num {
+      width: 24px;
+      height: 24px;
+      border-radius: var(--sd-radius-md);
+      font-size: 12px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .spine-title {
+      font-size: 14px;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+    .card-desc {
+      font-size: 12px;
+      color: var(--sd-on-surface-variant);
+      line-height: 1.5;
+    }
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+
+    /* Vertical Spine Arrow */
+    .spine-arrow {
+      position: relative;
+      height: 22px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+    .spine-arrow::before {
+      content: "";
+      width: 2px;
+      height: 100%;
+      background: var(--sd-connector-strong);
+    }
+    .spine-arrow::after {
+      content: "";
+      position: absolute;
+      bottom: -1px;
+      width: 0;
+      height: 0;
+      border-left: 5px solid transparent;
+      border-right: 5px solid transparent;
+      border-top: 6px solid var(--sd-connector-strong);
+    }
+
+    /* Horizontal Connector */
+    .branch-connector {
+      display: none;
+    }
+    @media (min-width: 768px) {
+      .branch-connector {
+        display: flex;
+        align-items: center;
+      }
+      .branch-line-h {
+        width: 100%;
+        height: 2px;
+        background: var(--sd-connector-strong);
+        position: relative;
+      }
+      .branch-line-h::after {
+        content: "";
+        position: absolute;
+        right: -1px;
+        top: 50%;
+        transform: translateY(-50%);
+        width: 0;
+        height: 0;
+        border-top: 5px solid transparent;
+        border-bottom: 5px solid transparent;
+        border-left: 6px solid var(--sd-connector-strong);
+      }
+    }
+
+    /* Branch Grids */
+    .branch-rail {
+      margin-top: 8px;
+      display: grid;
+      gap: 10px;
+      align-items: stretch;
+    }
+    @media (min-width: 768px) {
+      .branch-rail {
+        margin-top: 0;
+        padding-left: 12px;
+        border-left: 2px solid var(--sd-connector);
+        border-radius: 2px;
+      }
+    }
+    .cols-2 { grid-template-columns: 1fr; }
+    .cols-3 { grid-template-columns: 1fr; }
+    .cols-5 { grid-template-columns: 1fr; gap: 8px; }
+
+    @media (min-width: 600px) {
+      .cols-2 { grid-template-columns: repeat(2, 1fr); }
+      .cols-3 { grid-template-columns: repeat(3, 1fr); }
+      .cols-5 { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (min-width: 768px) {
+      .cols-5 { grid-template-columns: repeat(3, 1fr); }
+    }
+    @media (min-width: 1060px) {
+      .cols-5 { grid-template-columns: repeat(5, 1fr); }
+    }
+
+    .branch-card {
+      background: var(--sd-surface);
+      border: 1px solid var(--sd-outline);
+      border-radius: var(--sd-radius-md);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 6px;
+      transition: opacity 200ms ease, border-color 200ms ease, box-shadow 200ms ease;
+    }
+    .branch-card.dashed { border-style: dashed; }
+    .branch-card.eval-card { padding: 10px; }
+    .branch-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .branch-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--sd-on-surface);
+    }
+    .branch-title.muted { color: var(--sd-on-surface-variant); }
+    .eval-card .card-desc { color: inherit; opacity: 0.92; }
+
+    /* Highlight / Dim Interactive States */
+    .is-dimmed {
+      opacity: 0.24;
+      filter: saturate(0.35);
+    }
+    .is-highlighted {
+      box-shadow: 0 0 0 2px var(--active-accent, var(--m4-solid));
+      border-color: var(--active-accent, var(--m4-solid)) !important;
+    }
+
+    /* Footer Process Matrix */
+    .matrix-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .matrix-title {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--sd-on-surface-variant);
+    }
+    .matrix-hint {
+      font-size: 12px;
+      color: var(--sd-on-surface-variant);
+    }
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      min-width: 620px;
+    }
+    th {
+      text-align: left;
+      padding: 8px 8px;
+      color: var(--sd-on-surface-variant);
+      font-weight: 600;
+      border-bottom: 1px solid var(--sd-outline);
+    }
+    td {
+      padding: 8px 8px;
+      border-bottom: 1px solid var(--sd-outline-bright);
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    th.center, td.center { text-align: center; }
+    .matrix-row {
+      cursor: pointer;
+      transition: background 140ms ease, opacity 200ms ease;
+    }
+    .matrix-row:hover { background: var(--sd-surface-hover); }
+    .model-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    /* Print Styling */
+    @media print {
+      body { background: #FFFFFF; }
+      .theme-btn, .matrix-hint { display: none; }
+      .sd-page { max-width: none; padding: 12px; gap: 12px; }
+      .panel, .spine-card, .branch-card { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <div id="page" class="sd-page">
+
+    <!-- HEADER + SERENDIE 5-MODEL LEGEND -->
+    <header class="panel">
+      <div class="header-top">
+        <div>
+          <div class="header-meta">
+            <span class="pill solid-m5">OLMo-2 Research Pipeline</span>
+            <span class="mono" style="color: var(--sd-on-surface-variant);">
+              MacBook Air M2 (Local Dev) + Google Colab (L4/A100 GPU)
+            </span>
+          </div>
+          <h1 class="header-title">Looped Transformer Distillation — Single-Page Flowchart</h1>
+          <p class="header-sub">
+            Linear 6-stage core workflow with side branches. Click any model below to trace its exact path through the pipeline.
+          </p>
+        </div>
+
+        <div class="header-controls">
+          <span class="hw-chip">Local (M2 8GB)</span>
+          <span class="hw-chip">Colab GPU</span>
+          <button type="button" id="theme-toggle" class="theme-btn" aria-label="Toggle light or dark theme">
+            Dark Mode
+          </button>
+        </div>
+      </div>
+
+      <!-- Interactive 5-Model Color Legend -->
+      <div class="legend-wrap">
+        <div class="legend-bar" role="group" aria-label="Filter flowchart by model">
+          <button type="button" class="legend-btn" data-filter="all" aria-pressed="true">
+            All 5 Models
+          </button>
+          <button type="button" class="legend-btn badge-m1" data-filter="m1" aria-pressed="false">
+            <span class="dot dot-m1"></span>
+            <span>M1 · Teacher</span>
+            <span class="legend-note">(Ceiling)</span>
+          </button>
+          <button type="button" class="legend-btn badge-m2" data-filter="m2" aria-pressed="false">
+            <span class="dot dot-m2"></span>
+            <span>M2 · Base Unmodified</span>
+            <span class="legend-note">(Floor)</span>
+          </button>
+          <button type="button" class="legend-btn badge-m3" data-filter="m3" aria-pressed="false">
+            <span class="dot dot-m3"></span>
+            <span>M3 · Base Fine-Tuned</span>
+            <span class="legend-note">(Distill Gain)</span>
+          </button>
+          <button type="button" class="legend-btn badge-m4" data-filter="m4" aria-pressed="false">
+            <span class="dot dot-m4"></span>
+            <span>M4 · Looped Base</span>
+            <span class="legend-note">(Neutral Text)</span>
+          </button>
+          <button type="button" class="legend-btn badge-m5" data-filter="m5" aria-pressed="false">
+            <span class="dot dot-m5"></span>
+            <span>M5 · Looped + Fine-Tuned</span>
+            <span class="legend-note">(Distill + Depth)</span>
+          </button>
+        </div>
+
+        <div id="filter-status" class="filter-status">
+          <strong>Viewing all 5 models:</strong> Colored badges on each stage &amp; branch indicate which models undergo that step.
+        </div>
+      </div>
+    </header>
+
+    <!-- MAIN FLOWCHART: LINEAR SPINE (LEFT) + BRANCHES (RIGHT) -->
+    <main class="flowchart" aria-label="Core project flowchart">
+
+      <!-- STAGE 1 -->
+      <section class="stage-row" data-models="m1 m2 m3 m4 m5">
+        <div class="spine-card">
+          <div class="spine-head">
+            <div class="spine-title-group">
+              <span class="step-num solid-m5">1</span>
+              <h2 class="spine-title">Baseline Sweep &amp; Spec Lock</h2>
+            </div>
+            <span class="env-tag">Local + Colab</span>
+          </div>
+          <p class="card-desc">
+            Audit prompt lengths (&le;4,096), sweep <code>M1</code>, <code>7B</code>, and <code>M2</code> (3-shot &amp; 0-shot) to verify headroom, and freeze the 6 test benchmarks.
+          </p>
+          <div class="pill-row">
+            <span class="pill badge-m1">M1</span>
+            <span class="pill badge-m2">M2</span>
+            <span class="pill badge-m3">M3</span>
+            <span class="pill badge-m4">M4</span>
+            <span class="pill badge-m5">M5</span>
+          </div>
+        </div>
+
+        <div class="branch-connector"><div class="branch-line-h"></div></div>
+
+        <div class="branch-rail cols-2">
+          <div class="branch-card" data-models="m1 m2 m3 m4 m5">
+            <div class="branch-head">
+              <span class="branch-title">Models Locked</span>
+              <div class="pill-row">
+                <span class="dot dot-m1" title="M1"></span>
+                <span class="dot dot-m2" title="M2"></span>
+                <span class="dot dot-m3" title="M3"></span>
+                <span class="dot dot-m4" title="M4"></span>
+                <span class="dot dot-m5" title="M5"></span>
+              </div>
+            </div>
+            <p class="card-desc">
+              <strong>OLMo-2-13B-Instruct</strong> (<code>M1</code>, 40L), <strong>OLMo-2-0425-1B</strong> (<code>M2–M5</code>, 16L base), plus <strong>OLMo-2-7B-Instruct</strong> (32L zero-shot reference).
+            </p>
+          </div>
+
+          <div class="branch-card" data-models="m1 m2 m3 m4 m5">
+            <div class="branch-head">
+              <span class="branch-title">Domains &amp; Eval Ladder</span>
+              <span class="mono" style="color: var(--sd-on-surface-variant);">100% Auto-Verified</span>
+            </div>
+            <p class="card-desc">
+              Train on <strong>BoardgameQA + TabFact</strong> (non-math iterative) → Lock <strong>In-Domain → Primary Near-OOD (BBH 4/8, ARC-C) → Secondary Far-OOD (GSM8K) → MMLU (570)</strong>.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <div class="arrow-row"><div class="spine-arrow"></div></div>
+
+      <!-- STAGE 2 -->
+      <section class="stage-row" data-models="m1 m3 m4 m5">
+        <div class="spine-card">
+          <div class="spine-head">
+            <div class="spine-title-group">
+              <span class="step-num solid-m1">2</span>
+              <h2 class="spine-title">Training Data Prep (Matched N)</h2>
+            </div>
+            <span class="env-tag">Colab GPU</span>
+          </div>
+          <p class="card-desc">
+            Generate verified 13B CoT traces <strong>once</strong> for <code>M3</code> &amp; <code>M5</code>, and sample token-matched neutral text for <code>M4</code>.
+          </p>
+          <div class="pill-row">
+            <span class="pill badge-m1">M1 →</span>
+            <span class="pill badge-m3">M3</span>
+            <span class="pill badge-m5">M5</span>
+            <span style="color: var(--sd-on-surface-variant); font-size: 12px;">·</span>
+            <span class="pill badge-m4">M4 Neutral</span>
+          </div>
+        </div>
+
+        <div class="branch-connector"><div class="branch-line-h"></div></div>
+
+        <div class="branch-rail cols-3">
+          <div class="branch-card" data-models="m1 m3 m5">
+            <div class="branch-head">
+              <span class="branch-title">13B CoT + Rejection Sampling</span>
+              <div class="pill-row">
+                <span class="pill badge-m1">M1</span>
+                <span class="dot dot-m3" title="Feeds M3"></span>
+                <span class="dot dot-m5" title="Feeds M5"></span>
+              </div>
+            </div>
+            <p class="card-desc">
+              Generate CoTs on <strong>BoardgameQA</strong> (label + gold-<code>proof</code> rule-ID check, depth-3 retries) &amp; <strong>TabFact</strong> (1 greedy pass) → 50/50 capped ~10k–12k traces.
+            </p>
+          </div>
+
+          <div class="branch-card" data-models="m4">
+            <div class="branch-head">
+              <span class="branch-title">Neutral Text Corpus (Matched N)</span>
+              <span class="pill badge-m4">M4</span>
+            </div>
+            <p class="card-desc">
+              Slice length-matched <code>(P_j + C_j)</code> passages from <strong>100% FineWeb-Edu</strong> (<code>sample-10BT</code>) matched to exact token budget <em>N</em> — zero 13B traces.
+            </p>
+          </div>
+
+          <div class="branch-card dashed" data-models="m2">
+            <div class="branch-head">
+              <span class="branch-title muted">Bypassed By</span>
+              <div class="pill-row">
+                <span class="pill badge-m2">M2</span>
+              </div>
+            </div>
+            <p class="card-desc">
+              Unmodified base floor never sees Stage 2 data; moves straight to Stage 5 evaluation with pretrained weights.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <div class="arrow-row"><div class="spine-arrow"></div></div>
+
+      <!-- STAGE 3 -->
+      <section class="stage-row" data-models="m4 m5">
+        <div class="spine-card">
+          <div class="spine-head">
+            <div class="spine-title-group">
+              <span class="step-num solid-m4">3</span>
+              <h2 class="spine-title">Looped Architecture Retrofit</h2>
+            </div>
+            <span class="env-tag">Local</span>
+          </div>
+          <p class="card-desc">
+            Wrap the base mini-model in a recurrent-depth PyTorch module and unit-test shapes &amp; gradients locally.
+          </p>
+          <div class="pill-row">
+            <span class="pill badge-m4">M4 Looped</span>
+            <span class="pill badge-m5">M5 Looped</span>
+          </div>
+        </div>
+
+        <div class="branch-connector"><div class="branch-line-h"></div></div>
+
+        <div class="branch-rail cols-3">
+          <div class="branch-card" data-models="m4 m5">
+            <div class="branch-head">
+              <span class="branch-title">3-Block Layer Split</span>
+              <div class="pill-row">
+                <span class="dot dot-m4"></span>
+                <span class="dot dot-m5"></span>
+              </div>
+            </div>
+            <p class="card-desc">
+              <strong>4L Prelude</strong> (1×) → <strong>8L Recurrent Core</strong> (×<em>k</em>, shared weights) → <strong>4L Coda</strong> (1×): 32L at <code>k=3</code> (7B depth), 40L at <code>k=4</code> (13B depth).
+            </p>
+          </div>
+
+          <div class="branch-card" data-models="m4 m5">
+            <div class="branch-head">
+              <span class="branch-title">Stabilizers &amp; KV-Cache</span>
+              <div class="pill-row">
+                <span class="dot dot-m4"></span>
+                <span class="dot dot-m5"></span>
+              </div>
+            </div>
+            <p class="card-desc">
+              Bounded gate <code>α = tanh(a)</code> + prelude anchor <code>β⊙e</code> + 1 shared refinement <code>step_emb</code> (<code>i≥2</code>; <code>h¹=Core(e)</code>) + separate KV-cache per loop.
+            </p>
+          </div>
+
+          <div class="branch-card dashed" data-models="m1 m2 m3">
+            <div class="branch-head">
+              <span class="branch-title muted">Unmodified Architecture</span>
+              <div class="pill-row">
+                <span class="pill badge-m1">M1</span>
+                <span class="pill badge-m2">M2</span>
+                <span class="pill badge-m3">M3</span>
+              </div>
+            </div>
+            <p class="card-desc">
+              Keep standard single-pass transformer architecture with no layer looping.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <div class="arrow-row"><div class="spine-arrow"></div></div>
+
+      <!-- STAGE 4 -->
+      <section class="stage-row" data-models="m3 m4 m5">
+        <div class="spine-card">
+          <div class="spine-head">
+            <div class="spine-title-group">
+              <span class="step-num solid-m3">4</span>
+              <h2 class="spine-title">Matched Full Fine-Tuning</h2>
+            </div>
+            <span class="env-tag">Colab GPU</span>
+          </div>
+          <p class="card-desc">
+            Gated by a 150-step <code>M5</code> pilot, train <strong>M3</strong>, <strong>M4</strong>, and <strong>M5</strong> (<code>fp32</code> master + <code>bf16</code> autocast, 3-group LRs, 3 epochs, Seeds 42 &amp; 137).
+          </p>
+          <div class="pill-row">
+            <span class="pill badge-m3">M3 CoT</span>
+            <span class="pill badge-m4">M4 Neutral</span>
+            <span class="pill badge-m5">M5 Looped CoT</span>
+          </div>
+        </div>
+
+        <div class="branch-connector"><div class="branch-line-h"></div></div>
+
+        <div class="branch-rail cols-3">
+          <div class="branch-card" data-models="m3">
+            <div class="branch-head">
+              <span class="branch-title">Standard SFT (13B CoT)</span>
+              <span class="pill badge-m3">M3</span>
+            </div>
+            <p class="card-desc">
+              <code>fp32</code>-master / <code>bf16</code>-autocast SFT (8-bit AdamW, <code>2×16</code> accum, 3 epochs, Seeds 42 &amp; 137) of unmodified 16L student. Isolates distillation gain alone.
+            </p>
+          </div>
+
+          <div class="branch-card" data-models="m4">
+            <div class="branch-head">
+              <span class="branch-title">Looped Neutral Training (FineWeb-Edu)</span>
+              <span class="pill badge-m4">M4</span>
+            </div>
+            <p class="card-desc">
+              Matched tokens/steps <em>N</em> on 100% FineWeb-Edu; randomized <code>k ∈ {1,2,3}</code> + Full BPTT + 3-group LRs (<code>2e-3 / 5e-4 / 2e-5</code>). Working loop, no distillation.
+            </p>
+          </div>
+
+          <div class="branch-card" data-models="m5">
+            <div class="branch-head">
+              <span class="branch-title">Looped SFT (13B CoT)</span>
+              <span class="pill badge-m5">M5</span>
+            </div>
+            <p class="card-desc">
+              Matched tokens/steps <em>N</em> on 13B CoT; randomized <code>k ∈ {1,2,3}</code> + Full BPTT + 3-group LRs (<code>2e-3 / 5e-4 / 2e-5</code>), Seeds 42 &amp; 137. Isolates distill × loop synergy.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <div class="arrow-row"><div class="spine-arrow"></div></div>
+
+      <!-- STAGE 5 (CONVERGENCE) -->
+      <section class="stage-row" data-models="m1 m2 m3 m4 m5">
+        <div class="spine-card">
+          <div class="spine-head">
+            <div class="spine-title-group">
+              <span class="step-num solid-m2">5</span>
+              <h2 class="spine-title">5-Model Unified Evaluation</h2>
+            </div>
+            <span class="env-tag">Colab GPU</span>
+          </div>
+          <p class="card-desc">
+            Unified PyTorch backend for all 1B models (<code>M2–M5</code>; <code>vLLM</code> for <code>13B/7B</code>) across <strong>In-Domain → Primary Near-OOD → Secondary Far-OOD → MMLU</strong>.
+          </p>
+          <div class="pill-row">
+            <span class="pill badge-m1">M1</span>
+            <span class="pill badge-m2">M2</span>
+            <span class="pill badge-m3">M3</span>
+            <span class="pill badge-m4">M4</span>
+            <span class="pill badge-m5">M5</span>
+          </div>
+        </div>
+
+        <div class="branch-connector"><div class="branch-line-h"></div></div>
+
+        <div class="branch-rail cols-5">
+          <div class="branch-card eval-card badge-m1" data-models="m1">
+            <div class="branch-head">
+              <span class="branch-title" style="color: inherit;">M1 · Teacher</span>
+              <span class="mono" style="opacity: 0.85;">1×</span>
+            </div>
+            <p class="card-desc">
+              <strong>13B ceiling</strong> (+ 7B 32L zero-shot reference) — sets % recovery targets.
+            </p>
+          </div>
+
+          <div class="branch-card eval-card badge-m2" data-models="m2">
+            <div class="branch-head">
+              <span class="branch-title" style="color: inherit;">M2 · Base</span>
+              <span class="mono" style="opacity: 0.85;">1×</span>
+            </div>
+            <p class="card-desc">
+              <strong>3-shot &amp; 0-shot</strong> un-distilled starting floor (PyTorch <code>k=1</code>).
+            </p>
+          </div>
+
+          <div class="branch-card eval-card badge-m3" data-models="m3">
+            <div class="branch-head">
+              <span class="branch-title" style="color: inherit;">M3 · FT</span>
+              <span class="mono" style="opacity: 0.85;">1×</span>
+            </div>
+            <p class="card-desc">
+              Isolates gain from <strong>distillation alone</strong>.
+            </p>
+          </div>
+
+          <div class="branch-card eval-card badge-m4" data-models="m4">
+            <div class="branch-head">
+              <span class="branch-title" style="color: inherit;">M4 · Looped Base</span>
+              <span class="mono" style="opacity: 0.85;">k=1..4+</span>
+            </div>
+            <p class="card-desc">
+              Isolates <strong>recurrent depth alone</strong> (3-shot <code>k=1..4</code>, 0-shot <code>k=1,3</code>).
+            </p>
+          </div>
+
+          <div class="branch-card eval-card badge-m5" data-models="m5">
+            <div class="branch-head">
+              <span class="branch-title" style="color: inherit;">M5 · Looped FT</span>
+              <span class="mono" style="opacity: 0.85;">k=1..4+</span>
+            </div>
+            <p class="card-desc">
+              Tests <strong>distillation × looping synergy</strong> &amp; scaling.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <div class="arrow-row"><div class="spine-arrow"></div></div>
+
+      <!-- STAGE 6 -->
+      <section class="stage-row" data-models="m1 m2 m3 m4 m5">
+        <div class="spine-card">
+          <div class="spine-head">
+            <div class="spine-title-group">
+              <span class="step-num solid-m5">6</span>
+              <h2 class="spine-title">Diagnostics &amp; Portfolio</h2>
+            </div>
+            <span class="env-tag">Local</span>
+          </div>
+          <p class="card-desc">
+            Turn raw scores into research insights: scaling curves, internal loop probes, failure analysis, and open artifacts.
+          </p>
+          <div class="pill-row">
+            <span class="pill pill-neutral">All 5 Synthesized</span>
+          </div>
+        </div>
+
+        <div class="branch-connector"><div class="branch-line-h"></div></div>
+
+        <div class="branch-rail cols-3">
+          <div class="branch-card" data-models="m1 m2 m3 m4 m5">
+            <div class="branch-head">
+              <span class="branch-title">Scaling &amp; Parity Plots</span>
+              <span class="mono" style="color: var(--sd-on-surface-variant);">M1–M5</span>
+            </div>
+            <p class="card-desc">
+              Co-primary Near-OOD IUT gates (<code>M5(3)−M3 &gt; 0</code> &amp; <code>Δ_loop(3) &gt; 0</code>) + <code>M5(1)−M3</code> + 0-shot 2×2 + Accuracy vs. FLOPs.
+            </p>
+          </div>
+
+          <div class="branch-card" data-models="m4 m5">
+            <div class="branch-head">
+              <span class="branch-title">Mechanistic Loop Probes</span>
+              <div class="pill-row">
+                <span class="pill badge-m4">M4</span>
+                <span class="pill badge-m5">M5</span>
+              </div>
+            </div>
+            <p class="card-desc">
+              Early-exit accuracy per loop + hidden-state cosine similarity &amp; norm drift (neutral-looped <code>M4</code> vs. distilled-looped <code>M5</code>).
+            </p>
+          </div>
+
+          <div class="branch-card" data-models="m1 m2 m3 m4 m5">
+            <div class="branch-head">
+              <span class="branch-title">Public Artifacts</span>
+              <span class="mono" style="color: var(--sd-on-surface-variant);">GitHub + HF</span>
+            </div>
+            <p class="card-desc">
+              Reproducible PyTorch repo, 4–6 page workshop-style write-up, plus released checkpoints &amp; distilled dataset.
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- COMPACT 5-MODEL PROCESS MATRIX -->
+    <footer class="panel">
+      <div class="matrix-head">
+        <h3 class="matrix-title">At-a-Glance: What Each of the 5 Models Undergoes</h3>
+        <span class="matrix-hint">Click any row to highlight its flow above</span>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th class="center">2. Data Gen</th>
+              <th class="center">3. Loop Retrofit</th>
+              <th class="center">4. Fine-Tuning</th>
+              <th class="center">5. Eval Loops</th>
+              <th>Research Role</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="matrix-row" data-row-model="m1">
+              <td><span class="model-cell"><span class="dot dot-m1"></span>M1 · OLMo-2-13B-Instruct (+ 7B ref)</span></td>
+              <td class="center"><span class="pill badge-m1">Produces</span></td>
+              <td class="center" style="color: var(--sd-on-surface-variant);">—</td>
+              <td class="center" style="color: var(--sd-on-surface-variant);">—</td>
+              <td class="center mono">1×</td>
+              <td style="color: var(--sd-on-surface-variant);">40L ceiling (plus 32L 7B zero-shot scaling reference)</td>
+            </tr>
+            <tr class="matrix-row" data-row-model="m2">
+              <td><span class="model-cell"><span class="dot dot-m2"></span>M2 · OLMo-2-1B Base (Unmodified)</span></td>
+              <td class="center" style="color: var(--sd-on-surface-variant);">—</td>
+              <td class="center" style="color: var(--sd-on-surface-variant);">—</td>
+              <td class="center" style="color: var(--sd-on-surface-variant);">—</td>
+              <td class="center mono">1×</td>
+              <td style="color: var(--sd-on-surface-variant);">16L pre-distillation starting floor</td>
+            </tr>
+            <tr class="matrix-row" data-row-model="m3">
+              <td><span class="model-cell"><span class="dot dot-m3"></span>M3 · OLMo-2-1B (Fine-Tuned)</span></td>
+              <td class="center" style="color: var(--sd-on-surface-variant);">Consumes</td>
+              <td class="center" style="color: var(--sd-on-surface-variant);">—</td>
+              <td class="center"><span class="pill badge-m3">Standard SFT</span></td>
+              <td class="center mono">1×</td>
+              <td style="color: var(--sd-on-surface-variant);">16L baseline — isolates teacher distillation gain alone</td>
+            </tr>
+            <tr class="matrix-row" data-row-model="m4">
+              <td><span class="model-cell"><span class="dot dot-m4"></span>M4 · OLMo-2-1B (Looped Base)</span></td>
+              <td class="center"><span class="pill badge-m4">100% FineWeb-Edu</span></td>
+              <td class="center"><span class="pill badge-m4">4+8×k+4 Core</span></td>
+              <td class="center"><span class="pill badge-m4">Looped Neutral (N)</span></td>
+              <td class="center mono" style="font-weight: 700;">k = 1, 2, 3, 4…</td>
+              <td style="color: var(--sd-on-surface-variant);">Isolates working recurrent depth alone (no 13B distillation)</td>
+            </tr>
+            <tr class="matrix-row" data-row-model="m5">
+              <td><span class="model-cell"><span class="dot dot-m5"></span>M5 · OLMo-2-1B (Looped + FT)</span></td>
+              <td class="center" style="color: var(--sd-on-surface-variant);">Consumes CoT</td>
+              <td class="center"><span class="pill badge-m5">4+8×k+4 Core</span></td>
+              <td class="center"><span class="pill badge-m5">Looped SFT (N)</span></td>
+              <td class="center mono" style="font-weight: 700;">k = 1, 2, 3, 4…</td>
+              <td style="color: var(--sd-on-surface-variant);">Tests distillation × depth synergy (32L @ k=3, 40L @ k=4)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    // Respect OS theme preference on first load, with manual override toggle
+    const rootEl = document.documentElement;
+    const themeToggle = document.getElementById('theme-toggle');
+
+    function setTheme(mode) {
+      rootEl.setAttribute('data-theme', mode);
+      themeToggle.textContent = mode === 'dark' ? 'Light Mode' : 'Dark Mode';
+    }
+
+    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    setTheme(prefersDark ? 'dark' : 'light');
+
+    themeToggle.addEventListener('click', () => {
+      const next = rootEl.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      setTheme(next);
+    });
+
+    // Interactive 5-Model Path Filtering
+    const MODEL_INFO = {
+      all: {
+        label: 'Viewing all 5 models:',
+        desc: 'Colored badges show each model path (Primary Near-OOD IUT synergy gates at k=3: M5(3)−M3 > 0 and [M5(3)−M5(1)]−[M4(3)−M4(1)] > 0).',
+        accent: 'var(--m5-solid)'
+      },
+      m1: {
+        label: 'M1 · OLMo-2-13B Teacher (+ 7B ref) Path:',
+        desc: '1. Baseline Sweep & Benchmark Lock (vLLM) → 2. Generates proof-checked CoT dataset (A100 once) → skips Retrofit & Training → 5. 40L ceiling (+ 32L 7B ref) → 6. Synthesis.',
+        accent: 'var(--m1-solid)'
+      },
+      m2: {
+        label: 'M2 · OLMo-2-1B Base Unmodified Path:',
+        desc: '1. Baseline Sweep & Lock → skips Data, Retrofit & Training → 5. Evaluated 3-shot & 0-shot on unified PyTorch backend (k=1, vLLM parity-checked) → 6. Synthesis.',
+        accent: 'var(--m2-solid)'
+      },
+      m3: {
+        label: 'M3 · OLMo-2-1B Standard Fine-Tuned Path:',
+        desc: '1. Locked Spec → consumes 13B CoT dataset → skips Retrofit → 4. Standard 16L SFT (fp32 master + bf16 autocast, N tokens, Seeds 42 & 137) → 5. PyTorch 0-shot Eval → 6. Synthesis.',
+        accent: 'var(--m3-solid)'
+      },
+      m4: {
+        label: 'M4 · OLMo-2-1B Looped Base (Neutral Text) Path:',
+        desc: '1. Locked Spec → consumes 100% FineWeb-Edu (N tokens, no 13B CoT) → 3. 4+8×k+4 Retrofit (tanh α, β, 1 step_emb) → 4. Looped Neutral Training (3-group LRs) → 5. 3-shot (k=1..4) & 0-shot (k=1,3) → 6. Probes.',
+        accent: 'var(--m4-solid)'
+      },
+      m5: {
+        label: 'M5 · OLMo-2-1B Looped + Fine-Tuned Path:',
+        desc: '1. Locked Spec → consumes 13B CoT dataset (N tokens) → 3. 4+8×k+4 Retrofit → 4. 150-step Pilot + Looped SFT (3-group LRs, Seeds 42 & 137) → 5. PyTorch 0-shot k=1..4+ → 6. IUT Gates, Probes & FLOPs Plots.',
+        accent: 'var(--m5-solid)'
+      }
+    };
+
+    const page = document.getElementById('page');
+    const filterButtons = document.querySelectorAll('[data-filter]');
+    const stageRows = document.querySelectorAll('.stage-row');
+    const branchCards = document.querySelectorAll('.branch-card');
+    const matrixRows = document.querySelectorAll('.matrix-row');
+    const filterStatus = document.getElementById('filter-status');
+
+    let currentFilter = 'all';
+
+    function applyFilter(modelKey) {
+      currentFilter = (modelKey === currentFilter && modelKey !== 'all') ? 'all' : modelKey;
+      const info = MODEL_INFO[currentFilter];
+      page.style.setProperty('--active-accent', info.accent);
+
+      filterButtons.forEach((btn) => {
+        const isActive = btn.dataset.filter === currentFilter;
+        btn.setAttribute('aria-pressed', String(isActive));
+        btn.style.opacity = (currentFilter === 'all' || isActive || btn.dataset.filter === 'all') ? '1' : '0.45';
+      });
+
+      filterStatus.innerHTML = `<strong>${info.label}</strong> ${info.desc}`;
+
+      stageRows.forEach((row) => {
+        const spineCard = row.querySelector('.spine-card');
+        const models = (row.dataset.models || '').split(' ');
+        if (currentFilter === 'all') {
+          spineCard.classList.remove('is-dimmed', 'is-highlighted');
+        } else if (models.includes(currentFilter)) {
+          spineCard.classList.remove('is-dimmed');
+          spineCard.classList.add('is-highlighted');
+        } else {
+          spineCard.classList.remove('is-highlighted');
+          spineCard.classList.add('is-dimmed');
+        }
+      });
+
+      branchCards.forEach((card) => {
+        const models = (card.dataset.models || '').split(' ');
+        if (currentFilter === 'all') {
+          card.classList.remove('is-dimmed', 'is-highlighted');
+        } else if (models.includes(currentFilter)) {
+          card.classList.remove('is-dimmed');
+          card.classList.add('is-highlighted');
+        } else {
+          card.classList.remove('is-highlighted');
+          card.classList.add('is-dimmed');
+        }
+      });
+
+      matrixRows.forEach((tr) => {
+        if (currentFilter === 'all') {
+          tr.classList.remove('is-dimmed');
+          tr.style.background = '';
+        } else if (tr.dataset.rowModel === currentFilter) {
+          tr.classList.remove('is-dimmed');
+          tr.style.background = `var(--${currentFilter}-soft)`;
+        } else {
+          tr.classList.add('is-dimmed');
+          tr.style.background = '';
+        }
+      });
+    }
+
+    filterButtons.forEach((btn) => btn.addEventListener('click', () => applyFilter(btn.dataset.filter)));
+    matrixRows.forEach((tr) => tr.addEventListener('click', () => applyFilter(tr.dataset.rowModel)));
+  </script>
+</body>
+</html>
