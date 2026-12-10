@@ -25,6 +25,7 @@ Primary synergy test (Intersection-Union Test at $k = 3$ on pooled **Near-OOD** 
 - **Local (MacBook Air M2, 8GB unified memory):** Repo scaffolding, PyTorch module implementation, unit tests / tiny dummy-config smoke tests, diagnostics, and plotting. Never run full 1B training locally.
 - **Cloud (Google Colab, L4/A100, 200 monthly credits):** Step 1 baseline lock, one-time offline 13B CoT generation (with `BoardgameQA` gold-proof check), Milestone 3.5 `M5` 150-step pilot, matched `fp32`-master / `bf16`-autocast full fine-tuning (`M3`, `M4`, `M5`, 3-group LRs, Seeds `42` & `137`), and unified PyTorch 1B evaluation (`M2`–`M5`).
 - **Data & Eval Hygiene:** Keep strict separation between Stage 2 training splits (`BoardgameQA train`, `TabFact train`, neutral text) and Stage 5 held-out test sets. All filtering and evaluation must remain 100% programmatic (no manual review).
+- **VCS Branching Workflow (`jj` / Git):** Develop every milestone on a dedicated branch/bookmark (e.g., `feat/m2-stage2-data`, `feat/m4-trainer`, `feat/m5-eval`) rather than committing directly to `main`. Pass all `CONSTRAINTS.md` gates (`ruff`, `mypy`, `floor_guard.py --base main`, `pytest`) on the milestone branch before merging into `main`.
 
 ## Current Repo State
 V1 design is locked. Only `docs/` exists; ready for initial repository scaffolding and implementation.
