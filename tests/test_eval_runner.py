@@ -12,6 +12,7 @@ from llm_looping.config import CANDIDATE_ITEMS_SCHEMA, MAX_NEW_TOKENS, TEMPERATU
 from llm_looping.eval.runner import (
     merge_stage1_shards,
     print_stage1_staircase_summary,
+    rescore_stage1_predictions,
     run_stage1_baseline_eval,
     stage1_shard_path,
 )
@@ -213,3 +214,83 @@ def test_merge_stage1_shards_and_duplicate_guard(tmp_path: Path) -> None:
     pl.read_parquet(shard_1b).write_parquet(dup_shard)
     with pytest.raises(RuntimeError, match="duplicate prediction rows"):
         merge_stage1_shards(shards_dir, merged_path)
+
+
+def test_runner_benchmark_filter_overwrite_and_rescore(tmp_path: Path) -> None:
+    cand_path = _write_fake_candidates(tmp_path / "candidates.parquet")
+    shard_7b = stage1_shard_path(
+        tmp_path / "shards",
+        model_id="allenai/OLMo-2-1124-7B-Instruct",
+        prompt_mode="0shot_chat",
+    )
+
+    # Initial full run with old-style failures on both items
+    run_stage1_baseline_eval(
+        candidates_parquet=cand_path,
+        output_parquet=shard_7b,
+        model_id="allenai/OLMo-2-1124-7B-Instruct",
+        prompt_mode="0shot_chat",
+        backend=_FakeBackend(
+            {
+                "chat_bgqa_1": "Final Answer: ANSWER",
+                "chat_arc_1": "Step 4: Provide the final answer:\nFinal Answer: B",
+            }
+        ),
+    )
+
+    # Unknown benchmark must fail loudly
+    with pytest.raises(ValueError, match="Unknown benchmark"):
+        run_stage1_baseline_eval(
+            candidates_parquet=cand_path,
+            output_parquet=shard_7b,
+            model_id="allenai/OLMo-2-1124-7B-Instruct",
+            prompt_mode="0shot_chat",
+            benchmarks=["nonexistent_bench"],
+            backend=_FakeBackend({}),
+        )
+
+    # Overwrite only boardgameqa; arc_challenge must remain untouched
+    backend_bgqa = _FakeBackend({"chat_bgqa_1": "Final Answer: proved"})
+    df_updated = run_stage1_baseline_eval(
+        candidates_parquet=cand_path,
+        output_parquet=shard_7b,
+        model_id="allenai/OLMo-2-1124-7B-Instruct",
+        prompt_mode="0shot_chat",
+        benchmarks=["boardgameqa"],
+        overwrite=True,
+        backend=backend_bgqa,
+    )
+    assert len(backend_bgqa.calls) == 1
+    assert backend_bgqa.calls[0][0] == ["chat_bgqa_1"]
+    by_id = {row["item_id"]: row for row in df_updated.iter_rows(named=True)}
+    assert by_id["bgqa_1"]["pred_extracted"] == "proved"
+    assert by_id["bgqa_1"]["is_correct"] == 1
+    assert by_id["arc_1"]["pred_extracted"] == "B"
+    assert by_id["arc_1"]["is_correct"] == 1
+
+    # Simulate an older stale shard with empty pred_extracted and verify offline rescore fixes it
+    stale = df_updated.with_columns(
+        pl.lit("").alias("pred_extracted"),
+        pl.lit(0, dtype=pl.Int64()).alias("is_correct"),
+    )
+    stale_path = tmp_path / "stale.parquet"
+    stale.write_parquet(stale_path)
+    rescored = rescore_stage1_predictions(
+        candidates_parquet=cand_path,
+        predictions_parquet=stale_path,
+    )
+    rescored_by_id = {row["item_id"]: row for row in rescored.iter_rows(named=True)}
+    assert rescored_by_id["bgqa_1"]["pred_extracted"] == "proved"
+    assert rescored_by_id["bgqa_1"]["is_correct"] == 1
+    assert rescored_by_id["arc_1"]["pred_extracted"] == "B"
+    assert rescored_by_id["arc_1"]["is_correct"] == 1
+
+    # Unknown item_id during rescore must fail loudly
+    bad = stale.with_columns(pl.lit("unknown_item").alias("item_id"))
+    bad_path = tmp_path / "bad.parquet"
+    bad.write_parquet(bad_path)
+    with pytest.raises(ValueError, match="missing from"):
+        rescore_stage1_predictions(
+            candidates_parquet=cand_path,
+            predictions_parquet=bad_path,
+        )

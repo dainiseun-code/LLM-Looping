@@ -3,7 +3,7 @@
 Fetches ONLY `AutoTokenizer` and `AutoConfig` (never model weights) plus the 6 public benchmark
 datasets, verifies BoardgameQA 15-subset single-depth & gold-proof invariants, measures exact
 tokenized prompt lengths against OLMo-2's 4,096-token context window, auto-locks per-benchmark
-few-shot count (`3shot` or `2shot`) so 0 items exceed 4,096 tokens with `max_new_tokens=768`,
+few-shot count (`3shot` or `2shot`) so 0 items exceed 4,096 tokens with `MAX_NEW_TOKENS`,
 and writes frozen `artifacts/stage1_candidates/stage1_candidate_items.parquet` +
 `artifacts/stage1_candidates/stage1_prompt_length_audit.json`.
 """
@@ -129,7 +129,8 @@ def main() -> None:
     ]
 
     print(
-        "3/4 Measuring tokenized prompt lengths & locking few-shot counts (<= 4096 w/ 768 gen)..."
+        f"3/4 Measuring tokenized prompt lengths & locking few-shot counts "
+        f"(<= {MAX_CONTEXT_TOKENS} w/ {MAX_NEW_TOKENS} gen)..."
     )
     rows: list[dict[str, Any]] = []
     audit_by_benchmark: dict[str, Any] = {}
@@ -137,7 +138,7 @@ def main() -> None:
     exemplar_provenance: dict[str, Any] = {}
 
     for bench_name, items, ex_source in benchmark_groups:
-        # Try DEFAULT_FEW_SHOT_K (3), stepping down to 2 if any item overflows 4096 - 768
+        # Try DEFAULT_FEW_SHOT_K (3), stepping down to 2 if any item overflows context budget
         chosen_k = DEFAULT_FEW_SHOT_K
         fewshot_prompts: list[str] = []
         fewshot_lens: list[int] = []

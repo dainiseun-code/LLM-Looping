@@ -67,11 +67,13 @@ def build_instruct_user_message(question_body: str, benchmark: str) -> str:
     extra = ""
     if benchmark == "boardgameqa":
         extra = (
-            " Cite the relevant Fact and Rule IDs (for example, Fact 1, Rule 2) in your reasoning."
+            " Be concise: cite the relevant Fact and Rule IDs by number"
+            " (for example, Fact 1, Rule 2) without copying all facts and rules verbatim."
         )
     return (
         "Solve the following problem step by step."
-        f"{extra} End your response on the final line with exactly `Final Answer: ANSWER`.\n\n"
+        f"{extra} End your response with a final line starting with `Final Answer:`"
+        " followed only by the answer.\n\n"
         f"Question:\n{question_body.strip()}"
     )
 

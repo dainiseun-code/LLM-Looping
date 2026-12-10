@@ -43,6 +43,10 @@ _CALC_TAG_RE = re.compile(r"<<[^>]+>>")
 _RULE_PREFIX_RE = re.compile(r"^Rule\s*(\d+)\s*:\s*(.+)$", re.IGNORECASE | re.DOTALL)
 _BBH_OPTION_LETTER_RE = re.compile(r"^\(([A-G])\)\s", re.MULTILINE)
 _LEADING_QUESTION_PREFIX_RE = re.compile(r"^Question\s*:\s*", re.IGNORECASE)
+_BGQA_PROOF_YN_TAIL_RE = re.compile(
+    r'\s+and\s+the\s+answer\s+is\s+"(?:yes|no)"\.?\s*$',
+    re.IGNORECASE,
+)
 _CHOICE_NUM_TO_LETTER = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
 
 _BBH_FORMAT_CUES: dict[str, str] = {
@@ -268,8 +272,16 @@ def format_boardgameqa_problem(record: dict[str, Any]) -> str:
             lines.append(f"Preference {idx}: {clause}")
     if query:
         lines.append(f"Question: {query}")
-    lines.append("Determine whether the claim is proved, disproved, or unknown.")
+    lines.append(
+        "Determine whether the claim is proved, disproved, or unknown. "
+        "Answer with exactly one word: proved, disproved, or unknown."
+    )
     return "\n".join(lines)
+
+
+def _clean_boardgameqa_exemplar_proof(proof: str) -> str:
+    """Strip redundant `and the answer is "yes"/"no"` so 1B few-shot emits `Final Answer:`."""
+    return _BGQA_PROOF_YN_TAIL_RE.sub(".", proof.strip())
 
 
 def _ensure_boardgameqa_extracted(cache_dir: Path) -> Path:
@@ -394,7 +406,7 @@ def load_boardgameqa_test_and_exemplars(
             valid_rows = _load_json_records(sdir / "valid.json")
             for v_idx, rec in enumerate(valid_rows[:100]):
                 label = canonicalize_answer(str(rec["label"]), "bgqa_tri")
-                proof = str(rec.get("proof") or "").strip()
+                proof = _clean_boardgameqa_exemplar_proof(str(rec.get("proof") or ""))
                 q_body = format_boardgameqa_problem(rec)
                 if label and proof:
                     ex = WorkedExemplar(

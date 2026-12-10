@@ -11,6 +11,7 @@ from llm_looping.config import DEFAULT_SEED, MAX_NEW_TOKENS
 from llm_looping.eval.runner import (
     merge_stage1_shards,
     print_stage1_staircase_summary,
+    rescore_stage1_predictions,
     run_stage1_baseline_eval,
     stage1_shard_path,
 )
@@ -40,6 +41,21 @@ def eval_baseline(
     gpu_memory_utilization: Annotated[
         float, typer.Option(help="vLLM GPU memory utilization")
     ] = 0.90,
+    benchmarks: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--benchmark",
+            "-b",
+            help="Optional benchmark name(s) to evaluate (repeatable); defaults to all",
+        ),
+    ] = None,
+    overwrite: Annotated[
+        bool,
+        typer.Option(
+            "--overwrite",
+            help="Re-evaluate and replace existing slices instead of skipping via resume",
+        ),
+    ] = False,
 ) -> None:
     """Run Stage 1 baseline evaluation via vLLM and save per-run Parquet predictions."""
     if output_parquet is not None and shards_dir is not None:
@@ -63,8 +79,41 @@ def eval_baseline(
         seed=seed,
         max_new_tokens=max_new_tokens,
         gpu_memory_utilization=gpu_memory_utilization,
+        benchmarks=benchmarks,
+        overwrite=overwrite,
     )
     print_stage1_staircase_summary(target_path)
+
+
+@app.command("rescore-baseline")
+def rescore_baseline(
+    candidates_parquet: Annotated[
+        Path, typer.Option(..., help="Path to frozen stage1_candidate_items.parquet")
+    ],
+    predictions_parquet: Annotated[
+        Path, typer.Option(..., help="Path to shard or merged predictions Parquet to rescore")
+    ],
+    output_parquet: Annotated[
+        Path | None,
+        typer.Option(help="Optional output Parquet path (defaults to updating in place)"),
+    ] = None,
+    apply_stop_truncation: Annotated[
+        bool | None,
+        typer.Option(
+            "--apply-stop-truncation/--no-apply-stop-truncation",
+            help="Override stop-sequence truncation (defaults to auto: off for Instruct models)",
+        ),
+    ] = None,
+) -> None:
+    """Re-run strict answer extraction and scoring over saved pred_raw rows offline."""
+    target = output_parquet if output_parquet is not None else predictions_parquet
+    rescore_stage1_predictions(
+        candidates_parquet=candidates_parquet,
+        predictions_parquet=predictions_parquet,
+        output_parquet=target,
+        apply_stop_truncation=apply_stop_truncation,
+    )
+    print_stage1_staircase_summary(target)
 
 
 @app.command("merge-baseline")

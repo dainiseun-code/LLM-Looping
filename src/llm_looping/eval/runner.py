@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 import polars as pl
@@ -90,6 +91,8 @@ def run_stage1_baseline_eval(
     loop_k: int = 1,
     max_new_tokens: int = MAX_NEW_TOKENS,
     gpu_memory_utilization: float = 0.90,
+    benchmarks: Collection[str] | None = None,
+    overwrite: bool = False,
     backend: GenerationBackend | None = None,
 ) -> pl.DataFrame:
     """Evaluate `model_id` over frozen Stage 1 candidate items with exact item-ID slice resume."""
@@ -97,6 +100,18 @@ def run_stage1_baseline_eval(
         raise ValueError(f"Unsupported prompt_mode: {prompt_mode!r}")
 
     cand_df = pl.read_parquet(candidates_parquet)
+    if benchmarks is not None:
+        requested = {b.strip() for b in benchmarks if b.strip()}
+        if not requested:
+            raise ValueError("benchmarks filter must contain at least one non-empty benchmark name")
+        available = set(cand_df["benchmark"].unique().to_list())
+        unknown = sorted(requested - available)
+        if unknown:
+            raise ValueError(
+                f"Unknown benchmark(s) {unknown}; available benchmarks: {sorted(available)}"
+            )
+        cand_df = cand_df.filter(pl.col("benchmark").is_in(sorted(requested)))
+
     existing = _load_existing_predictions(output_parquet)
 
     prompt_col = {
@@ -104,6 +119,46 @@ def run_stage1_baseline_eval(
         "0shot": "prompt_0shot_plain",
         "fewshot": "prompt_fewshot_plain",
     }[prompt_mode]
+
+    use_stops = prompt_mode != "0shot_chat"
+    slices = list(
+        cand_df.select(["benchmark", "subtask"])
+        .unique()
+        .sort(["benchmark", "subtask"])
+        .iter_rows(named=True)
+    )
+
+    # Check if any slice actually needs generation before spinning up vLLM
+    pending_slices: list[tuple[str, str, str, pl.DataFrame, pl.Expr]] = []
+    for sl in slices:
+        bench = str(sl["benchmark"])
+        subtask = str(sl["subtask"])
+        sub_df = cand_df.filter((pl.col("benchmark") == bench) & (pl.col("subtask") == subtask))
+        if prompt_mode == "fewshot":
+            eff_mode = str(sub_df["fewshot_mode"][0])
+        elif prompt_mode == "0shot_chat":
+            eff_mode = "0shot"
+        else:
+            eff_mode = prompt_mode
+
+        mask = _slice_mask(
+            model_id=model_id,
+            seed=seed,
+            eff_mode=eff_mode,
+            loop_k=loop_k,
+            bench=bench,
+            subtask=subtask,
+        )
+        if not overwrite:
+            existing_slice = existing.filter(mask)
+            expected_ids = set(sub_df["item_id"].to_list())
+            existing_ids = set(existing_slice["item_id"].to_list())
+            if existing_slice.height == sub_df.height and existing_ids == expected_ids:
+                continue
+        pending_slices.append((bench, subtask, eff_mode, sub_df, mask))
+
+    if not pending_slices:
+        return existing
 
     owns_backend = backend is None
     active_backend: GenerationBackend = (
@@ -114,42 +169,9 @@ def run_stage1_baseline_eval(
             gpu_memory_utilization=gpu_memory_utilization,
         )
     )
-    use_stops = prompt_mode != "0shot_chat"
-
-    slices = (
-        cand_df.select(["benchmark", "subtask"])
-        .unique()
-        .sort(["benchmark", "subtask"])
-        .iter_rows(named=True)
-    )
 
     try:
-        for sl in slices:
-            bench = str(sl["benchmark"])
-            subtask = str(sl["subtask"])
-            sub_df = cand_df.filter((pl.col("benchmark") == bench) & (pl.col("subtask") == subtask))
-            # Resolve exact canonical prompt_mode string ('0shot', '3shot', '2shot')
-            if prompt_mode == "fewshot":
-                eff_mode = str(sub_df["fewshot_mode"][0])
-            elif prompt_mode == "0shot_chat":
-                eff_mode = "0shot"
-            else:
-                eff_mode = prompt_mode
-
-            mask = _slice_mask(
-                model_id=model_id,
-                seed=seed,
-                eff_mode=eff_mode,
-                loop_k=loop_k,
-                bench=bench,
-                subtask=subtask,
-            )
-            existing_slice = existing.filter(mask)
-            expected_ids = set(sub_df["item_id"].to_list())
-            existing_ids = set(existing_slice["item_id"].to_list())
-            if existing_slice.height == sub_df.height and existing_ids == expected_ids:
-                continue
-
+        for bench, subtask, eff_mode, sub_df, mask in pending_slices:
             prompts = [str(p) for p in sub_df[prompt_col].to_list()]
             outputs = active_backend.generate(
                 prompts,
@@ -209,6 +231,67 @@ def run_stage1_baseline_eval(
             active_backend.close()
 
     return existing
+
+
+def rescore_stage1_predictions(
+    *,
+    candidates_parquet: Path,
+    predictions_parquet: Path,
+    output_parquet: Path | None = None,
+    apply_stop_truncation: bool | None = None,
+) -> pl.DataFrame:
+    """Re-run strict answer extraction and scoring over saved `pred_raw` rows offline."""
+    pred_df = _load_existing_predictions(predictions_parquet)
+    cand_df = pl.read_parquet(candidates_parquet).select(
+        ["item_id", "answer_type", "valid_choices"]
+    )
+    cand_lookup: dict[str, tuple[str, tuple[str, ...] | None]] = {
+        str(row["item_id"]): (
+            str(row["answer_type"]),
+            parse_valid_choices(str(row["valid_choices"]) if row.get("valid_choices") else None),
+        )
+        for row in cand_df.iter_rows(named=True)
+    }
+
+    missing_ids = sorted(set(pred_df["item_id"].to_list()) - set(cand_lookup))
+    if missing_ids:
+        raise ValueError(
+            f"Predictions contain {len(missing_ids)} item_id(s) missing from "
+            f"{candidates_parquet} (e.g. {missing_ids[:3]})."
+        )
+
+    new_extracted: list[str] = []
+    new_correct: list[int] = []
+    for row in pred_df.iter_rows(named=True):
+        ans_type, valid_choices = cand_lookup[str(row["item_id"])]
+        use_stops = (
+            apply_stop_truncation
+            if apply_stop_truncation is not None
+            else ("instruct" not in str(row["model_id"]).lower())
+        )
+        extracted = extract_final_answer(
+            str(row["pred_raw"]),
+            answer_type=ans_type,
+            apply_stop_truncation=use_stops,
+            valid_choices=valid_choices,
+        )
+        correct = score_prediction(
+            extracted,
+            str(row["y_true"]),
+            answer_type=ans_type,
+            valid_choices=valid_choices,
+        )
+        new_extracted.append(extracted)
+        new_correct.append(correct)
+
+    rescored = pred_df.with_columns(
+        pl.Series("pred_extracted", new_extracted, dtype=pl.Utf8()),
+        pl.Series("is_correct", new_correct, dtype=pl.Int64()),
+    ).select(list(EVAL_PREDICTIONS_SCHEMA.keys()))
+
+    target = output_parquet if output_parquet is not None else predictions_parquet
+    _atomic_write_parquet(rescored, target)
+    return rescored
 
 
 def merge_stage1_shards(shards_dir: Path, merged_output: Path) -> pl.DataFrame:

@@ -8,8 +8,12 @@ from decimal import Decimal, InvalidOperation
 
 from llm_looping.data.prompts import STOP_SEQUENCES
 
-_FINAL_ANSWER_RE = re.compile(
-    r"final\s+answer(?:\*\*|\*|`)?\s*:\s*(.+)",
+_FINAL_ANSWER_LINE_RE = re.compile(
+    r"final\s+answer(?:\*\*|\*|`)?[ \t]*:(?:\*\*|\*|`)?[ \t]*([^\n]*)",
+    re.IGNORECASE,
+)
+_INNER_FINAL_ANSWER_PREFIX_RE = re.compile(
+    r"^(?:the\s+)?final\s+answer\s+is\s*:?\s*",
     re.IGNORECASE,
 )
 # Case-insensitive "option" prefix only; option letter must be uppercase A-G and standalone
@@ -26,6 +30,10 @@ _MCQ_LETTER_RE = re.compile(
 _NUMERIC_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 _BOXED_FULL_RE = re.compile(r"^\$?\s*\\boxed\{(.+)\}\s*\$?$")
 _BOXED_INLINE_RE = re.compile(r"\\boxed\{([^{}]*)\}")
+_INLINE_MATH_FULL_RE = re.compile(r"^\\\((.+)\\\)$")
+_DISPLAY_MATH_FULL_RE = re.compile(r"^\\\[(.+)\\\]$")
+_INLINE_MATH_LEADING_RE = re.compile(r"^\\\(([^\\]+?)\\\)(?=\s*$|\s*[.,;:\-])")
+_TRAILING_LATEX_TEXT_CLOSE_RE = re.compile(r"\}\s*\\\]\s*$")
 _FACT_ID_RE = re.compile(r"\bFact\s*(\d+)\b", re.IGNORECASE)
 _RULE_ID_RE = re.compile(r"\bRule\s*(\d+)\b", re.IGNORECASE)
 _DYCK_TOKEN_RE = re.compile(r"[\)\]\}\>]")
@@ -43,8 +51,16 @@ def truncate_at_stop(raw_text: str, stop_sequences: list[str] | None = None) -> 
 
 
 def _unwrap_boxed(text: str) -> str:
-    """Unwrap LaTeX `\\boxed{...}` (and matching `$...$` wrappers) before parsing."""
+    """Unwrap LaTeX `\\boxed{}`, `$...$`, `\\(...\\)`, `\\[...\\]`, and `\\text{} \\]` tails."""
     s = text.strip()
+    m_disp = _DISPLAY_MATH_FULL_RE.match(s)
+    if m_disp:
+        s = m_disp.group(1).strip()
+    else:
+        m_inline = _INLINE_MATH_FULL_RE.match(s)
+        s = m_inline.group(1).strip() if m_inline else _INLINE_MATH_LEADING_RE.sub(r"\1", s).strip()
+    if "{" not in s:
+        s = _TRAILING_LATEX_TEXT_CLOSE_RE.sub("", s).strip()
     m_full = _BOXED_FULL_RE.match(s)
     s = m_full.group(1).strip() if m_full else _BOXED_INLINE_RE.sub(r"\1", s).strip()
     if len(s) >= 2 and s.startswith("$") and s.endswith("$"):
@@ -53,13 +69,15 @@ def _unwrap_boxed(text: str) -> str:
 
 
 def _clean_raw_span(span: str) -> str:
-    """Strip markdown decoration, `\\boxed{...}`, surrounding quotes, and keep first line."""
+    """Strip markdown, post-delimiter RLVR echo, LaTeX wrappers, quotes, and keep first line."""
     text = span.strip()
     text = text.splitlines()[0].strip() if text else ""
     text = text.replace("**", "").replace("`", "").strip()
     text = text.strip("\"'").strip()
+    text = _INNER_FINAL_ANSWER_PREFIX_RE.sub("", text).strip()
     text = _unwrap_boxed(text)
-    return text.strip()
+    text = text.strip("\"'").strip()
+    return text
 
 
 def parse_valid_choices(raw: str | None) -> tuple[str, ...] | None:
@@ -163,10 +181,19 @@ def extract_final_answer(
 ) -> str:
     """Extract and canonicalize the last `Final Answer: ...` value from model output."""
     clipped = truncate_at_stop(raw_text) if apply_stop_truncation else raw_text
-    matches = _FINAL_ANSWER_RE.findall(clipped)
+    matches = list(_FINAL_ANSWER_LINE_RE.finditer(clipped))
     if not matches:
         return ""
-    return canonicalize_answer(matches[-1], answer_type=answer_type, valid_choices=valid_choices)
+    last = matches[-1]
+    span = last.group(1).strip()
+    if not span:
+        for line in clipped[last.end() :].splitlines():
+            if line.strip():
+                span = line.strip()
+                break
+    if not span:
+        return ""
+    return canonicalize_answer(span, answer_type=answer_type, valid_choices=valid_choices)
 
 
 def score_prediction(

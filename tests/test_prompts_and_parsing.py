@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from llm_looping.config import MAX_NEW_TOKENS
 from llm_looping.data.benchmarks import (
+    _clean_boardgameqa_exemplar_proof,
     _format_arc_question,
     format_bbh_question,
     format_boardgameqa_problem,
@@ -54,17 +56,21 @@ def test_plain_zero_shot_and_few_shot_format() -> None:
     assert p2.endswith("Question:\nWhat is 2 + 2?\n\nReasoning:\n")
 
 
-def test_chat_zero_shot_format_avoids_angle_brackets_and_cites_bgqa() -> None:
+def test_chat_zero_shot_format_avoids_placeholders_and_cites_bgqa() -> None:
     tok = _FakeChatTokenizer()
     msg_bgqa = build_instruct_user_message("Facts:\nFact 1: x", benchmark="boardgameqa")
-    assert "Final Answer: ANSWER" in msg_bgqa
+    assert "`Final Answer:`" in msg_bgqa
+    assert "ANSWER" not in msg_bgqa
     assert "<answer>" not in msg_bgqa
     assert "Fact and Rule IDs" in msg_bgqa
+    assert "without copying all facts and rules verbatim" in msg_bgqa
 
     msg_bbh = format_chat_zero_shot("Input: [ [", benchmark="bbh", tokenizer=tok)
     assert "Fact and Rule IDs" not in msg_bbh
-    assert "Final Answer: ANSWER" in msg_bbh
+    assert "`Final Answer:`" in msg_bbh
+    assert "ANSWER" not in msg_bbh
     assert msg_bbh.endswith("<|assistant|>\n")
+    assert MAX_NEW_TOKENS == 1024
 
 
 @pytest.mark.parametrize(
@@ -112,6 +118,32 @@ def test_chat_zero_shot_format_avoids_angle_brackets_and_cites_bgqa() -> None:
         # Documented known gap on reversed equations (takes RHS after '=' then first number)
         ("Final Answer: 7 = 3 + 4", "numeric", "3"),
         ("First Final Answer: 99\nWait recalc.\nFinal Answer: 42", "numeric", "42"),
+        # Newline swallow regression (ARC/MMLU) + post-delimiter RLVR echo & LaTeX unwrapping
+        ("Step 4: Provide the final answer:\nFinal Answer: C", "mcq_letter", "C"),
+        ("Now, providing the final answer:\n\nFinal Answer: C", "mcq_letter", "C"),
+        (
+            "### Final Answer:\nThe final answer is \\(D\\). I hope it is correct.",
+            "mcq_letter",
+            "D",
+        ),
+        (
+            "Final Answer: The final answer is (D). I hope it is correct.",
+            "mcq_letter",
+            "D",
+        ),
+        ("**Final Answer: The final answer is C.**", "mcq_letter", "C"),
+        ("\\[ \\text{Final Answer: B} \\]", "mcq_letter", "B"),
+        ("Final Answer: \\[ \\boxed{42} \\]", "numeric", "42"),
+        (
+            "Final Answer: \\(\\left( \\{ \\{ \\} \\right] \\left[ \\right]\\)",
+            "dyck",
+            "} ] ]",
+        ),
+        # Strict rejections must remain empty (no colon, echoed ANSWER placeholder)
+        ("The final answer is (D).", "mcq_letter", ""),
+        ("Therefore, the final answer is B.", "mcq_letter", ""),
+        ("Final Answer: ANSWER: entailed", "tabfact_bin", ""),
+        ("Final Answer: ANSWER", "bgqa_tri", ""),
     ],
 )
 def test_extract_final_answer_cases(raw: str, answer_type: str, expected: str) -> None:
@@ -185,11 +217,27 @@ def test_boardgameqa_formatting_and_citations() -> None:
     assert "Fact 2: The cat has a ball." in formatted
     assert "Rule 1: If X sees Y and Y has a ball, then X likes Y." in formatted
     assert "Preference 1: Rule 1 is preferred over Rule 2." in formatted
+    assert "Answer with exactly one word: proved, disproved, or unknown." in formatted
 
     trace = "From Fact 1 and Fact2, applying Rule 1 and Rule4 yields proved. Final Answer: proved"
     facts, rules = extract_boardgameqa_citations(trace)
     assert facts == {1, 2}
     assert rules == {1, 4}
+
+
+def test_clean_boardgameqa_exemplar_proof_strips_yes_no_tail() -> None:
+    proved = 'According to Rule1, so the statement "x" is proved and the answer is "yes".'
+    disproved = 'According to Rule2, so the statement "x" is disproved and the answer is "no".'
+    unknown = 'The provided information is not enough to prove or disprove the statement "x".'
+    assert (
+        _clean_boardgameqa_exemplar_proof(proved)
+        == 'According to Rule1, so the statement "x" is proved.'
+    )
+    assert (
+        _clean_boardgameqa_exemplar_proof(disproved)
+        == 'According to Rule2, so the statement "x" is disproved.'
+    )
+    assert _clean_boardgameqa_exemplar_proof(unknown) == unknown
 
 
 def test_boardgameqa_preserves_explicit_rule_ids_and_raises_when_missing() -> None:
