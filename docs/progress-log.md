@@ -3,8 +3,8 @@
 > **Purpose:** Persistent, step-by-step action log so work can resume seamlessly across sessions or usage-limit interruptions. Updated at every step boundary.
 
 ## Current State
-- **Active Milestone:** Milestone 1 — Local Build Complete; Ready for Colab Stage 1 Baseline Sweep
-- **Next Exact Action:** Open `llm-looping/notebooks/01_baseline_eval_colab.ipynb` on Google Colab (`A100` for `M1 13B-Instruct 0shot_chat`; `L4` for `7B-Instruct 0shot_chat` + `M2 1B 3shot & 0shot`), record live Colab CU/hr rates, inspect the `M2 << 7B << M1` headroom staircase, and freeze the final 4 `BBH` subtasks before Milestone 2.
+- **Active Milestone:** Stage 1 L4 Colab Baseline Sweep running; **Milestone 3 (`LoopedOLMo2` + `PerLoopKVCache` + `probes.py`) Complete & Verified Locally**
+- **Next Exact Action:** Let Colab L4 sweep finish `7B` + `M2`, then run `M1 (13B-Instruct)` on Colab A100 to freeze the final 4 `BBH` subtasks; locally ready to implement Milestone 2 (`cot_gen.py`, `neutral_match.py`, `scripts/audit_splits.py`) or Milestone 4 trainer/checkpointing.
 - **Environment Facts:**
   - Repo root: `/Users/dainiseun/Downloads/coding/LLM-Looping`
   - VCS: `jj` (always pass `--no-pager`)
@@ -21,6 +21,10 @@
 - [x] **Step 4:** Run real dataset + OLMo-2 tokenizer prompt-length audit (`scripts/measure_milestone1_prompts.py`), build `notebooks/01_baseline_eval_colab.ipynb`, and upload artifacts + source tarball + notebook to Google Drive
 - [x] **Step 5:** Pass final `ruff`, `mypy`, `pytest` gates and commit cleanly in `jj`
 - [x] **Step 6 (Pre-Colab Audit & Hardening + `CONSTRAINTS.md`):** Rewrite worked 3-shot CoTs (`TabFact`/`ARC`/`MMLU`), pin `maveriq/bigbenchhard@a493490a`, add BBH format cues & `table_id`/`valid_choices`/exemplar provenance, harden strict parser (`0shot_chat` non-truncation, uppercase per-item MCQ, `=` numeric rule, `-0`→`0`, parse-failure reporting), isolate Colab CLI subprocess runs & per-run Parquet sharding, add slim `CONSTRAINTS.md` + `scripts/floor_guard.py`, rebuild `git archive` tarball, and re-upload Drive artifacts
+
+## Milestone 3 Checklist (Local `fp32` Verification Complete)
+- [x] **Slice 1:** Implement `PerLoopKVCache` (`src/llm_looping/models/kv_cache.py`) & `LoopedOLMo2` (`src/llm_looping/models/looped_olmo2.py`: `4/8/4` partition, Pass 1 identity, `tanh(a)` gate, `β ⊙ e` anchor, single shared `step_emb`, per-loop gradient checkpointing, checkpoint save/load) + `tests/test_looped_olmo2.py` & `tests/test_kv_cache.py`
+- [x] **Slice 2:** Implement single-pass mechanistic activation probes (`src/llm_looping/models/probes.py`, `LOOP_PROBES_SCHEMA` in `config.py`) + `tests/test_probes.py` (`65 passed` in `4.67s`, all 5 `CONSTRAINTS.md` gates green)
 
 ## Milestone 1 Verified Audit Summary (`6,561` Frozen Candidate Items)
 - **OLMo-2 Configs Verified:** `OLMo-2-0425-1B` confirmed `max_position_embeddings=4096`, `num_hidden_layers=16`, `hidden_size=2048`, `vocab_size=100352` (shared with `7B-Instruct` and `13B-Instruct`, all `add_bos_token=False`).
@@ -48,3 +52,4 @@
 - **2026-12-09 16:58 MST — Step 4:** Ran `scripts/measure_milestone1_prompts.py` across all 6 real datasets & OLMo-2 tokenizers (`6,561` candidate items, `0` context overflows, all locked at `3shot`). Packaged `llm-looping-src.tar.gz` and uploaded Parquet, audit JSON, tarball, and Colab notebook to Google Drive.
 - **2026-12-09 16:59 MST — Step 5:** Passed `ruff format --check`, `ruff check`, `mypy src scripts tests` (`0` issues across 22 files), and `pytest` (`20 passed`); committed Milestone 1 cleanly in `jj`.
 - **2026-12-10 12:55 MST — Step 6:** Completed Pre-Colab audit fixes (grounded 3-shot worked CoTs for TabFact/ARC/MMLU, pinned `maveriq/bigbenchhard@a493490a`, BBH format cues & `web_of_lies` dedup, strict parser + `0shot_chat` non-truncation + per-item `valid_choices` + parse-failure reporting, per-run Parquet sharding & `item_id`-set resume, isolated Colab CLI subprocesses + `nvidia-smi` GPU check, `table_id`/exemplar provenance), added slim `CONSTRAINTS.md` + `scripts/floor_guard.py`, passed all 5 local gates (`53 passed`), rebuilt `llm-looping-src.tar.gz` via `git archive HEAD`, and updated all 4 Google Drive artifacts.
+- **2026-12-10 14:15 MST — Milestone 3 Complete (Local CPU `fp32`):** Implemented `PerLoopKVCache` (`kv_cache.py`), `LoopedOLMo2` (`looped_olmo2.py`), and `run_loop_probes` (`probes.py` + `LOOP_PROBES_SCHEMA`) in two verified slices. Passed all 5 `CONSTRAINTS.md` gates (`65 passed` in `4.67s`): step-0 identity `< 1e-6` across `k=1..4`, 2-step stabilizer gradient wake-up, unbounded signed `tanh(a)`, per-loop gradient checkpointing parity, `k=5,6` extrapolation, per-`(layer, loop_step)` KV-cache parity `< 1e-5` (including left-padded batches + `batch_select_indices` eviction), and single-pass early-exit probe parity `< 1e-6`.

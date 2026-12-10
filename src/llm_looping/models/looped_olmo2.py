@@ -280,6 +280,43 @@ class LoopedOLMo2(nn.Module):
         logits: torch.Tensor = self.base_model.lm_head(normed)
         return logits
 
+    def compute_early_exit_logits(
+        self,
+        loop_hiddens: tuple[torch.Tensor, ...],
+        *,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Project each intermediate `h^(i)` through `Coda -> norm -> lm_head` (no cache)."""
+        if not loop_hiddens:
+            return ()
+        ref_h = loop_hiddens[0]
+        if position_ids is None:
+            position_ids = torch.arange(
+                ref_h.shape[1], device=ref_h.device, dtype=torch.long
+            ).unsqueeze(0)
+        causal_mask = _build_causal_mask(
+            config=self.config,
+            inputs_embeds=ref_h,
+            attention_mask=attention_mask,
+            cache=None,
+            position_ids=position_ids,
+        )
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] = self.base_model.model.rotary_emb(
+            ref_h, position_ids=position_ids
+        )
+        return tuple(
+            self.decode_from_core_state(
+                h_i,
+                causal_mask=causal_mask,
+                position_embeddings=position_embeddings,
+                position_ids=position_ids,
+                cache=None,
+                use_cache=False,
+            )
+            for h_i in loop_hiddens
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor | None = None,

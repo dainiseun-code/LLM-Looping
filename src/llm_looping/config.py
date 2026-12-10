@@ -110,3 +110,25 @@ CANDIDATE_ITEMS_SCHEMA: dict[str, pl.DataType] = {
     "table_rows": pl.Int64(),
     "mmlu_subject": pl.Utf8(),
 }
+
+# Canonical per-(prompt, loop_step) activation probe schema (docs/decisions.md §4, plan §3E)
+LOOP_PROBES_SCHEMA: dict[str, pl.DataType] = {
+    "item_id": pl.Utf8(),
+    "benchmark": pl.Utf8(),
+    "model_id": pl.Utf8(),
+    "seed": pl.Int64(),
+    "max_k": pl.Int64(),
+    "loop_step": pl.Int64(),
+    "cos_sim_prev": pl.Float64(),
+    "cos_sim_prelude": pl.Float64(),
+    "norm_h": pl.Float64(),
+    "delta_norm": pl.Float64(),
+    "early_exit_top1_id": pl.Int64(),
+    "early_exit_top1_prob": pl.Float64(),
+    "early_exit_entropy": pl.Float64(),
+    "early_exit_kl_to_final": pl.Float64(),
+    "mean_abs_alpha": pl.Float64(),
+    "max_abs_alpha": pl.Float64(),
+    "mean_abs_beta": pl.Float64(),
+    "step_emb_norm_ratio": pl.Float64(),
+}
