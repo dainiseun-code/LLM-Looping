@@ -14,6 +14,8 @@ class WorkedExemplar:
     question_body: str
     cot: str
     y_true: str
+    source_id: str | None = None
+    table_id: str | None = None
 
 
 class ChatTokenizer(Protocol):
@@ -69,7 +71,7 @@ def build_instruct_user_message(question_body: str, benchmark: str) -> str:
         )
     return (
         "Solve the following problem step by step."
-        f"{extra} End your response on the final line with exactly `Final Answer: <answer>`.\n\n"
+        f"{extra} End your response on the final line with exactly `Final Answer: ANSWER`.\n\n"
         f"Question:\n{question_body.strip()}"
     )
 

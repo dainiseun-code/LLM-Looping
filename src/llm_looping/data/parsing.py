@@ -3,13 +3,29 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from decimal import Decimal, InvalidOperation
 
 from llm_looping.data.prompts import STOP_SEQUENCES
 
-_FINAL_ANSWER_RE = re.compile(r"final\s+answer\s*:\s*(.+)", re.IGNORECASE)
-_MCQ_LETTER_RE = re.compile(r"^\s*(?:option\s+)?\(?\s*([A-G])\s*\)?(?:\b|[\s\.\:\-\)])", re.I)
+_FINAL_ANSWER_RE = re.compile(
+    r"final\s+answer(?:\*\*|\*|`)?\s*:\s*(.+)",
+    re.IGNORECASE,
+)
+# Case-insensitive "option" prefix only; option letter must be uppercase A-G and standalone
+# or parenthesized/punctuated so prose like "A decrease..." / "a cat" is rejected.
+_MCQ_LETTER_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:[Oo][Pp][Tt][Ii][Oo][Nn]\s+)?\(([A-G])\)(?:\s|$|[.):\-])"
+    r"|"
+    r"[Oo][Pp][Tt][Ii][Oo][Nn]\s+([A-G])(?:\s*$|\s*[.):\-])"
+    r"|"
+    r"([A-G])(?:\s*$|\s*[.):\-])"
+    r")"
+)
 _NUMERIC_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_BOXED_FULL_RE = re.compile(r"^\$?\s*\\boxed\{(.+)\}\s*\$?$")
+_BOXED_INLINE_RE = re.compile(r"\\boxed\{([^{}]*)\}")
 _FACT_ID_RE = re.compile(r"\bFact\s*(\d+)\b", re.IGNORECASE)
 _RULE_ID_RE = re.compile(r"\bRule\s*(\d+)\b", re.IGNORECASE)
 _DYCK_TOKEN_RE = re.compile(r"[\)\]\}\>]")
@@ -26,55 +42,94 @@ def truncate_at_stop(raw_text: str, stop_sequences: list[str] | None = None) -> 
     return raw_text[:cutoff]
 
 
+def _unwrap_boxed(text: str) -> str:
+    """Unwrap LaTeX `\\boxed{...}` (and matching `$...$` wrappers) before parsing."""
+    s = text.strip()
+    m_full = _BOXED_FULL_RE.match(s)
+    s = m_full.group(1).strip() if m_full else _BOXED_INLINE_RE.sub(r"\1", s).strip()
+    if len(s) >= 2 and s.startswith("$") and s.endswith("$"):
+        s = s[1:-1].strip()
+    return s
+
+
 def _clean_raw_span(span: str) -> str:
-    """Strip markdown decoration, surrounding quotes, and trailing punctuation."""
+    """Strip markdown decoration, `\\boxed{...}`, surrounding quotes, and keep first line."""
     text = span.strip()
-    # Keep only the first line after "Final Answer:"
     text = text.splitlines()[0].strip() if text else ""
-    # Strip markdown bold/code wrappers
     text = text.replace("**", "").replace("`", "").strip()
-    text = text.strip("\"'")
+    text = text.strip("\"'").strip()
+    text = _unwrap_boxed(text)
     return text.strip()
 
 
+def parse_valid_choices(raw: str | None) -> tuple[str, ...] | None:
+    """Parse a comma-separated valid-choices string (e.g. `'A,B,C,D'`) into a tuple."""
+    if not raw:
+        return None
+    choices = tuple(c.strip().upper() for c in raw.split(",") if c.strip())
+    return choices or None
+
+
 def canonicalize_numeric(raw: str) -> str:
-    """Canonicalize a numeric string (e.g. '$1,250.00' -> '1250', '-0.50' -> '-0.5')."""
-    cleaned = raw.replace("$", "").replace("%", "").strip()
+    """Canonicalize a numeric answer (unwraps `\\boxed{}`, respects `=`, normalizes `-0`)."""
+    text = _unwrap_boxed(raw)
+    if "=" in text:
+        text = text.rsplit("=", maxsplit=1)[-1].strip()
+    cleaned = text.replace("$", "").replace("%", "").strip()
     matches = _NUMERIC_RE.findall(cleaned)
     if not matches:
         return ""
-    # For a Final Answer span like "$1,250 dollars", take the first numeric token
     token = matches[0].replace(",", "")
     try:
         dec = Decimal(token)
     except InvalidOperation:
         return ""
+    if dec == 0:
+        return "0"
     if dec == dec.to_integral():
         return str(dec.to_integral())
-    normalized = format(dec.normalize(), "f")
-    return normalized
+    return format(dec.normalize(), "f")
 
 
-def canonicalize_answer(raw: str, answer_type: str) -> str:
+def _extract_first_alpha_token(text: str) -> str:
+    parts = text.lower().split()
+    if not parts:
+        return ""
+    return re.sub(r"[^a-z]", "", parts[0])
+
+
+def canonicalize_answer(
+    raw: str,
+    answer_type: str,
+    *,
+    valid_choices: Collection[str] | None = None,
+) -> str:
     """Canonicalize an extracted answer span according to the benchmark's answer_type."""
     text = _clean_raw_span(raw)
     if not text:
         return ""
 
     if answer_type == "bgqa_tri":
-        token = re.sub(r"[^a-z]", "", text.lower().split()[0])
+        token = _extract_first_alpha_token(text)
         return token if token in {"proved", "disproved", "unknown"} else ""
 
     if answer_type == "tabfact_bin":
-        token = re.sub(r"[^a-z]", "", text.lower().split()[0])
+        token = _extract_first_alpha_token(text)
         return token if token in {"entailed", "refuted"} else ""
 
     if answer_type == "mcq_letter":
         match = _MCQ_LETTER_RE.match(text)
-        return match.group(1).upper() if match else ""
+        if not match:
+            return ""
+        letter = match.group(1) or match.group(2) or match.group(3)
+        if valid_choices is not None:
+            allowed = {c.strip().upper() for c in valid_choices if c.strip()}
+            if letter not in allowed:
+                return ""
+        return letter
 
     if answer_type == "bool_tf":
-        token = re.sub(r"[^a-z]", "", text.lower().split()[0])
+        token = _extract_first_alpha_token(text)
         if token == "true":
             return "True"
         if token == "false":
@@ -82,7 +137,7 @@ def canonicalize_answer(raw: str, answer_type: str) -> str:
         return ""
 
     if answer_type == "bool_yn":
-        token = re.sub(r"[^a-z]", "", text.lower().split()[0])
+        token = _extract_first_alpha_token(text)
         if token == "yes":
             return "Yes"
         if token == "no":
@@ -99,21 +154,35 @@ def canonicalize_answer(raw: str, answer_type: str) -> str:
     raise ValueError(f"Unsupported answer_type: {answer_type!r}")
 
 
-def extract_final_answer(raw_text: str, answer_type: str) -> str:
+def extract_final_answer(
+    raw_text: str,
+    answer_type: str,
+    *,
+    apply_stop_truncation: bool = True,
+    valid_choices: Collection[str] | None = None,
+) -> str:
     """Extract and canonicalize the last `Final Answer: ...` value from model output."""
-    clipped = truncate_at_stop(raw_text)
+    clipped = truncate_at_stop(raw_text) if apply_stop_truncation else raw_text
     matches = _FINAL_ANSWER_RE.findall(clipped)
     if not matches:
         return ""
-    return canonicalize_answer(matches[-1], answer_type=answer_type)
+    return canonicalize_answer(matches[-1], answer_type=answer_type, valid_choices=valid_choices)
 
 
-def score_prediction(pred_extracted: str, y_true: str, answer_type: str) -> int:
+def score_prediction(
+    pred_extracted: str,
+    y_true: str,
+    answer_type: str,
+    *,
+    valid_choices: Collection[str] | None = None,
+) -> int:
     """Return 1 for exact canonical match, 0 otherwise."""
     if not pred_extracted:
         return 0
-    canon_pred = canonicalize_answer(pred_extracted, answer_type=answer_type)
-    canon_true = canonicalize_answer(y_true, answer_type=answer_type)
+    canon_pred = canonicalize_answer(
+        pred_extracted, answer_type=answer_type, valid_choices=valid_choices
+    )
+    canon_true = canonicalize_answer(y_true, answer_type=answer_type, valid_choices=valid_choices)
     if not canon_pred or not canon_true:
         return 0
     return int(canon_pred == canon_true)

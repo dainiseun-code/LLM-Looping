@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any, Protocol
 
 from llm_looping.config import MAX_CONTEXT_TOKENS, MAX_NEW_TOKENS, TEMPERATURE
 from llm_looping.data.prompts import STOP_SEQUENCES
@@ -16,6 +18,39 @@ class GenerationOutput:
     text: str
     prompt_tokens: int
     gen_tokens: int
+
+
+class GenerationBackend(Protocol):
+    """Protocol implemented by generation backends (vLLM, PyTorch, and test fakes)."""
+
+    def generate(
+        self,
+        prompts: Sequence[str],
+        *,
+        max_new_tokens: int = MAX_NEW_TOKENS,
+        temperature: float = TEMPERATURE,
+        use_stop_sequences: bool = True,
+    ) -> list[GenerationOutput]: ...
+
+    def close(self) -> None: ...
+
+
+class _VLLMCompletionOutput(Protocol):
+    text: str
+    token_ids: Sequence[int] | None
+
+
+class _VLLMRequestOutput(Protocol):
+    prompt_token_ids: Sequence[int] | None
+    outputs: Sequence[_VLLMCompletionOutput]
+
+
+class _VLLMEngine(Protocol):
+    def generate(
+        self,
+        prompts: list[str],
+        sampling_params: Any,
+    ) -> Sequence[_VLLMRequestOutput]: ...
 
 
 class VLLMBackend:
@@ -37,13 +72,13 @@ class VLLMBackend:
         self.enable_prefix_caching = enable_prefix_caching
         self.gpu_memory_utilization = gpu_memory_utilization
         self.tensor_parallel_size = tensor_parallel_size
-        self._llm: object | None = None
+        self._llm: _VLLMEngine | None = None
 
-    def _ensure_loaded(self) -> object:
+    def _ensure_loaded(self) -> _VLLMEngine:
         if self._llm is None:
             from vllm import LLM
 
-            self._llm = LLM(
+            engine: _VLLMEngine = LLM(
                 model=self.model_id,
                 dtype=self.dtype,
                 max_model_len=self.max_model_len,
@@ -51,6 +86,7 @@ class VLLMBackend:
                 gpu_memory_utilization=self.gpu_memory_utilization,
                 tensor_parallel_size=self.tensor_parallel_size,
             )
+            self._llm = engine
         return self._llm
 
     def generate(
@@ -71,7 +107,7 @@ class VLLMBackend:
             max_tokens=max_new_tokens,
             stop=stop,
         )
-        raw_outputs = llm.generate(list(prompts), sampling_params)  # type: ignore[attr-defined]
+        raw_outputs = llm.generate(list(prompts), sampling_params)
         results: list[GenerationOutput] = []
         for req_out in raw_outputs:
             prompt_toks = len(req_out.prompt_token_ids) if req_out.prompt_token_ids else 0
@@ -85,3 +121,29 @@ class VLLMBackend:
                 )
             )
         return results
+
+    def close(self) -> None:
+        """Release vLLM engine references and CUDA cache cleanly."""
+        if self._llm is None:
+            return
+        engine_obj: Any = self._llm
+        llm_engine = getattr(engine_obj, "llm_engine", None)
+        engine_core = getattr(llm_engine, "engine_core", None)
+        shutdown = getattr(engine_core, "shutdown", None)
+        if callable(shutdown):
+            shutdown()
+        self._llm = None
+        try:
+            from vllm.distributed.parallel_state import destroy_model_parallel
+
+            destroy_model_parallel()
+        except ImportError:
+            pass
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass

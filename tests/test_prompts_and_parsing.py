@@ -4,18 +4,38 @@ from __future__ import annotations
 
 import pytest
 
-from llm_looping.data.benchmarks import _format_arc_question, format_boardgameqa_problem
+from llm_looping.data.benchmarks import (
+    _format_arc_question,
+    format_bbh_question,
+    format_boardgameqa_problem,
+)
 from llm_looping.data.parsing import (
     extract_boardgameqa_citations,
     extract_final_answer,
+    parse_valid_choices,
     score_prediction,
 )
 from llm_looping.data.prompts import (
     FEW_SHOT_SEPARATOR,
     WorkedExemplar,
+    build_instruct_user_message,
+    format_chat_zero_shot,
     format_plain_few_shot,
     format_plain_zero_shot,
 )
+
+
+class _FakeChatTokenizer:
+    def apply_chat_template(
+        self,
+        conversation: list[dict[str, str]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+    ) -> str:
+        assert tokenize is False
+        assert add_generation_prompt is True
+        return f"<|user|>\n{conversation[0]['content']}\n<|assistant|>\n"
 
 
 def test_plain_zero_shot_and_few_shot_format() -> None:
@@ -34,24 +54,63 @@ def test_plain_zero_shot_and_few_shot_format() -> None:
     assert p2.endswith("Question:\nWhat is 2 + 2?\n\nReasoning:\n")
 
 
+def test_chat_zero_shot_format_avoids_angle_brackets_and_cites_bgqa() -> None:
+    tok = _FakeChatTokenizer()
+    msg_bgqa = build_instruct_user_message("Facts:\nFact 1: x", benchmark="boardgameqa")
+    assert "Final Answer: ANSWER" in msg_bgqa
+    assert "<answer>" not in msg_bgqa
+    assert "Fact and Rule IDs" in msg_bgqa
+
+    msg_bbh = format_chat_zero_shot("Input: [ [", benchmark="bbh", tokenizer=tok)
+    assert "Fact and Rule IDs" not in msg_bbh
+    assert "Final Answer: ANSWER" in msg_bbh
+    assert msg_bbh.endswith("<|assistant|>\n")
+
+
 @pytest.mark.parametrize(
     ("raw", "answer_type", "expected"),
     [
         ("Step 1... Final Answer: **Proved**.", "bgqa_tri", "proved"),
+        ("Step 1... **Final Answer**: proved", "bgqa_tri", "proved"),
+        ("Step 1... **Final Answer:** unknown", "bgqa_tri", "unknown"),
+        ("Step 1... Final Answer: \\boxed{disproved}", "bgqa_tri", "disproved"),
         ("Reasoning... final answer: Disproved\n\nQuestion: next", "bgqa_tri", "disproved"),
         ("No delimiter at all -> proved", "bgqa_tri", ""),
         ("Table confirms row 2.\nFinal Answer: Entailed.", "tabfact_bin", "entailed"),
         ("Row 4 says 2018 not 2019.\nFinal Answer: `refuted`", "tabfact_bin", "refuted"),
         ("Final Answer: (C) whale", "mcq_letter", "C"),
         ("Final Answer: Option B.", "mcq_letter", "B"),
+        ("Final Answer: option (D)", "mcq_letter", "D"),
         ("Final Answer: **D**", "mcq_letter", "D"),
+        ("Final Answer: \\boxed{B}", "mcq_letter", "B"),
+        ("Final Answer: $\\boxed{(E)}$", "mcq_letter", "E"),
+        ("Final Answer: B: forest", "mcq_letter", "B"),
+        ("Final Answer: B - forest", "mcq_letter", "B"),
+        # Strict uppercase-only MCQ rejections (prose & lowercase)
+        ("Final Answer: A cat ran away", "mcq_letter", ""),
+        ("Final Answer: A decrease in temperature", "mcq_letter", ""),
+        ("Final Answer: a decrease in temperature", "mcq_letter", ""),
+        ("Final Answer: a", "mcq_letter", ""),
+        ("Final Answer: B is the answer", "mcq_letter", ""),
+        ("Final Answer: Choice C", "mcq_letter", ""),
         ("Final Answer: true.", "bool_tf", "True"),
         ("Final Answer: FALSE", "bool_tf", "False"),
         ("Final Answer: yes!", "bool_yn", "Yes"),
         ("Final Answer: No.", "bool_yn", "No"),
         ("Final Answer: ] ) > }", "dyck", "] ) > }"),
+        ("Final Answer: \\boxed{] } ]}", "dyck", "] } ]"),
         ("Final Answer: $1,250.00 dollars", "numeric", "1250"),
+        ("Final Answer: $1,250 dollars (after 10% tax)", "numeric", "1250"),
         ("Final Answer: -12.50", "numeric", "-12.5"),
+        ("Final Answer: -0.0", "numeric", "0"),
+        ("Final Answer: -0", "numeric", "0"),
+        ("Final Answer: \\boxed{42}", "numeric", "42"),
+        ("Final Answer: 3 + 4 = 7", "numeric", "7"),
+        ("Final Answer: 3 + 4 = \\boxed{7}", "numeric", "7"),
+        ("Final Answer: 3 * 4 = $1,250.00", "numeric", "1250"),
+        ("Final Answer: x = -3", "numeric", "-3"),
+        # Documented known gap on reversed equations (takes RHS after '=' then first number)
+        ("Final Answer: 7 = 3 + 4", "numeric", "3"),
         ("First Final Answer: 99\nWait recalc.\nFinal Answer: 42", "numeric", "42"),
     ],
 )
@@ -59,8 +118,30 @@ def test_extract_final_answer_cases(raw: str, answer_type: str, expected: str) -
     assert extract_final_answer(raw, answer_type) == expected
 
 
+def test_extract_final_answer_stop_truncation_toggle() -> None:
+    chat_out = "Step 1: check Fact 1.\n\n---\n\nFinal Answer: proved"
+    assert extract_final_answer(chat_out, "bgqa_tri", apply_stop_truncation=True) == ""
+    assert extract_final_answer(chat_out, "bgqa_tri", apply_stop_truncation=False) == "proved"
+
+
+def test_mcq_valid_choices_enforcement() -> None:
+    four_opts = parse_valid_choices("A,B,C,D")
+    assert four_opts == ("A", "B", "C", "D")
+    assert extract_final_answer("Final Answer: D", "mcq_letter", valid_choices=four_opts) == "D"
+    assert extract_final_answer("Final Answer: E", "mcq_letter", valid_choices=four_opts) == ""
+
+    three_opts = parse_valid_choices("A,B,C")
+    assert extract_final_answer("Final Answer: D", "mcq_letter", valid_choices=three_opts) == ""
+    assert score_prediction("D", "A", "mcq_letter", valid_choices=three_opts) == 0
+
+    seven_opts = parse_valid_choices("A,B,C,D,E,F,G")
+    assert extract_final_answer("Final Answer: (G)", "mcq_letter", valid_choices=seven_opts) == "G"
+    assert parse_valid_choices("") is None
+
+
 def test_score_prediction_numeric_and_missing() -> None:
     assert score_prediction("1,250.0", "1250", "numeric") == 1
+    assert score_prediction("-0.0", "0", "numeric") == 1
     assert score_prediction("", "1250", "numeric") == 0
     assert score_prediction("(B)", "B", "mcq_letter") == 1
     assert score_prediction("C", "B", "mcq_letter") == 0
@@ -73,6 +154,23 @@ def test_arc_numeric_choice_normalization() -> None:
     )
     assert label_map == {"1": "A", "2": "B", "3": "C", "4": "D"}
     assert "(B) CO2" in q_body
+
+
+def test_bbh_formatting_dedupes_question_and_extracts_choices() -> None:
+    wol_body, wol_choices = format_bbh_question(
+        "Question: Sherrie tells the truth. Does Sherrie tell the truth?",
+        "bool_yn",
+    )
+    assert not wol_body.startswith("Question:")
+    assert wol_body.endswith("Answer with Yes or No.")
+    assert wol_choices == ()
+
+    mcq_body, mcq_choices = format_bbh_question(
+        "Who is first?\nOptions:\n(A) Alice\n(B) Bob\n(C) Carol\n(D) Dan\n(E) Eve",
+        "mcq_letter",
+    )
+    assert mcq_body.endswith("Answer with the option letter.")
+    assert mcq_choices == ("A", "B", "C", "D", "E")
 
 
 def test_boardgameqa_formatting_and_citations() -> None:
@@ -92,3 +190,17 @@ def test_boardgameqa_formatting_and_citations() -> None:
     facts, rules = extract_boardgameqa_citations(trace)
     assert facts == {1, 2}
     assert rules == {1, 4}
+
+
+def test_boardgameqa_preserves_explicit_rule_ids_and_raises_when_missing() -> None:
+    rec = {
+        "facts": ["The dog sees the cat."],
+        "rules": ["Rule3: If X sees Y, then X likes Y."],
+        "preferences": ["Rule 3 is preferred over Rule 2."],
+        "goal": "The dog likes the cat.",
+    }
+    formatted = format_boardgameqa_problem(rec)
+    assert "Rule 3: If X sees Y, then X likes Y." in formatted
+
+    with pytest.raises(ValueError, match="missing structured 'facts' and 'rules'"):
+        format_boardgameqa_problem({"example": "Raw text only Rule1: x"})

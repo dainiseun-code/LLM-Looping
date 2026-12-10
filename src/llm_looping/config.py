@@ -31,6 +31,12 @@ TABFACT_TEST_COMPLEX_SIZE = 1000
 MMLU_ITEMS_PER_SUBJECT = 10  # 57 subjects x 10 = 570
 VAL_PER_TASK_SIZE = 250  # 500 total
 
+# Locked dataset provenance (no silent fallbacks)
+BBH_DATASET_REPO = "maveriq/bigbenchhard"
+BBH_DATASET_REVISION = "a493490a030bfe06c7baa2db022263afbfa04cfb"
+TABFACT_DATASET_REPO = "wenhu/tab_fact"
+TABFACT_DATASET_REVISION = "refs/convert/parquet"
+
 # BBH candidate algorithmic subtasks (4 default + 4 backup; finalized at Step 1 lock)
 BBH_DEFAULT_SUBTASKS: tuple[str, ...] = (
     "tracking_shuffled_objects_five_objects",
@@ -88,6 +94,7 @@ CANDIDATE_ITEMS_SCHEMA: dict[str, pl.DataType] = {
     "benchmark": pl.Utf8(),
     "subtask": pl.Utf8(),
     "answer_type": pl.Utf8(),
+    "valid_choices": pl.Utf8(),
     "question_body": pl.Utf8(),
     "y_true": pl.Utf8(),
     "prompt_0shot_plain": pl.Utf8(),
@@ -99,6 +106,7 @@ CANDIDATE_ITEMS_SCHEMA: dict[str, pl.DataType] = {
     "tokens_fewshot_plain": pl.Int64(),
     "rule_depth": pl.Int64(),
     "bgqa_subset": pl.Utf8(),
+    "table_id": pl.Utf8(),
     "table_rows": pl.Int64(),
     "mmlu_subject": pl.Utf8(),
 }

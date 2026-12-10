@@ -17,10 +17,14 @@ from datasets import Dataset, load_dataset
 from llm_looping.config import (
     BBH_ALL_CANDIDATES,
     BBH_ANSWER_TYPES,
+    BBH_DATASET_REPO,
+    BBH_DATASET_REVISION,
     BOARDGAMEQA_TEST_SIZE,
     DEFAULT_CACHE_DIR,
     DEFAULT_SEED,
     MMLU_ITEMS_PER_SUBJECT,
+    TABFACT_DATASET_REPO,
+    TABFACT_DATASET_REVISION,
     TABFACT_TEST_COMPLEX_SIZE,
 )
 from llm_looping.data.parsing import canonicalize_answer
@@ -36,7 +40,124 @@ BBH_COT_PROMPT_URL_TEMPLATE = (
 
 _DEPTH_RE = re.compile(r"depth(\d+)", re.IGNORECASE)
 _CALC_TAG_RE = re.compile(r"<<[^>]+>>")
+_RULE_PREFIX_RE = re.compile(r"^Rule\s*(\d+)\s*:\s*(.+)$", re.IGNORECASE | re.DOTALL)
+_BBH_OPTION_LETTER_RE = re.compile(r"^\(([A-G])\)\s", re.MULTILINE)
+_LEADING_QUESTION_PREFIX_RE = re.compile(r"^Question\s*:\s*", re.IGNORECASE)
 _CHOICE_NUM_TO_LETTER = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
+
+_BBH_FORMAT_CUES: dict[str, str] = {
+    "mcq_letter": "Answer with the option letter.",
+    "bool_tf": "Answer with True or False.",
+    "bool_yn": "Answer with Yes or No.",
+    "dyck": "Output only the space-separated closing brackets.",
+}
+
+# Verified non-test 3-shot worked CoT exemplars (TabFact val, ARC-C val, MMLU dev)
+_TABFACT_EXEMPLAR_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "2-1856192-2.html.csv",
+        "rank 4th and 5th have 0 gold and 1 silver each",
+        "entailed",
+        (
+            "Locate the rows for rank 4 and rank 5 in the table. "
+            "In row rank 4, gold is 0 and silver is 1. "
+            "In row rank 5, gold is 0 and silver is 1. "
+            "Both rows have 0 gold and 1 silver each, so the statement matches the table."
+        ),
+    ),
+    (
+        "2-14076980-1.html.csv",
+        "4 group play 5 game",
+        "refuted",
+        (
+            'Count the data rows where the "games" column equals 5. '
+            "There are 6 rows in the table (with points 10, 8, 6, 3, 3, and 0), "
+            "and every one of those 6 rows has games = 5. "
+            "Since 6 groups played 5 games rather than 4, the statement contradicts the table."
+        ),
+    ),
+    (
+        "2-1818918-3.html.csv",
+        "in 2006 they have 1 win and 1 loss",
+        "entailed",
+        (
+            "Find the row for year 2006 in the table: "
+            "year = 2006, result = runner - up, matches = 2, wins = 1, draws = 0, losses = 1. "
+            "The wins column is 1 and the losses column is 1, directly supporting the statement."
+        ),
+    ),
+)
+
+_ARC_EXEMPLAR_SPECS: tuple[tuple[str, str, str], ...] = (
+    (
+        "Mercury_7103180",
+        "B",
+        (
+            "Compare plant density across the four biomes. "
+            "Deserts are too dry and tundra is too cold for dense plant growth, "
+            "while grasslands support mostly grasses with few trees. "
+            "Forests receive enough moisture and warmth to sustain dense layers of trees, "
+            "shrubs, and undergrowth, giving them the most vegetation."
+        ),
+    ),
+    (
+        "Mercury_7018445",
+        "D",
+        (
+            "Sound is a mechanical wave that travels fastest through stiff, tightly bonded "
+            "solids and slowest through gases. Air is a gas (slowest), water is a liquid "
+            "(faster than air), cork is a porous low-stiffness solid, and steel is a rigid, "
+            "elastic metallic solid where vibrations propagate most rapidly."
+        ),
+    ),
+    (
+        "NYSEDREGENTS_2014_4_4",
+        "A",
+        (
+            "Check the physical properties of each state of matter. "
+            "A solid has both a definite shape and a definite volume. "
+            "A liquid has a definite volume but takes the shape of its container. "
+            "A gas expands to fill its container, so it has neither a definite volume "
+            "nor a definite shape."
+        ),
+    ),
+)
+
+_MMLU_EXEMPLAR_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "abstract_algebra",
+        "Find the characteristic of the ring 2Z.",
+        "A",
+        (
+            "The characteristic of a ring R is the smallest positive integer n such that "
+            "n*r = 0 for every element r in R, or 0 if no such positive integer exists. "
+            "In 2Z (the even integers under usual addition), for any positive integer n "
+            "we have n*2 = 2n != 0. Since no positive integer annihilates 2Z, "
+            "its characteristic is 0."
+        ),
+    ),
+    (
+        "high_school_microeconomics",
+        "The concentration ratio for a monopoly is",
+        "D",
+        (
+            "The concentration ratio measures the percentage of total market output "
+            "controlled by the largest firms in an industry. "
+            "In a pure monopoly, a single firm supplies the entire market, so its market "
+            "share is 100%. Therefore, the concentration ratio is 100."
+        ),
+    ),
+    (
+        "high_school_computer_science",
+        'What is the output of "abc"[::-1] in Python 3?',
+        "C",
+        (
+            "In Python slicing s[start:stop:step], omitting start and stop selects the "
+            "entire string and a step of -1 iterates from the last character to the first. "
+            'Reversing "abc" produces "cba", which corresponds to option (C).'
+        ),
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +171,7 @@ class BenchmarkItem:
     answer_type: str
     question_body: str
     y_true: str
+    valid_choices: tuple[str, ...] = ()
     rule_depth: int | None = None
     bgqa_subset: str | None = None
     table_id: str | None = None
@@ -85,34 +207,25 @@ def _split_clauses(raw: Any) -> list[str]:
     return parts
 
 
+def _parse_rule_entry(fallback_idx: int, raw_text: str) -> tuple[int, str]:
+    m = _RULE_PREFIX_RE.match(raw_text)
+    if m:
+        return int(m.group(1)), m.group(2).strip()
+    return fallback_idx, raw_text
+
+
 def _split_rules_preserving_ids(raw: Any) -> list[tuple[int, str]]:
     """Split BoardgameQA rules preserving official `Rule<k>:` numbering aligned with `proof`."""
     if raw is None:
         return []
     if isinstance(raw, list):
-        out: list[tuple[int, str]] = []
-        for idx, item in enumerate(raw, start=1):
-            txt = str(item).strip()
-            if not txt:
-                continue
-            m = re.match(r"^Rule\s*(\d+)\s*:\s*(.+)$", txt, re.IGNORECASE | re.DOTALL)
-            if m:
-                out.append((int(m.group(1)), m.group(2).strip()))
-            else:
-                out.append((idx, txt))
-        return out
-    text = str(raw).strip()
-    if not text:
-        return []
-    chunks = [c.strip() for c in re.split(r"(?=(?:^|\s)Rule\s*\d+\s*:)", text) if c.strip()]
-    parsed: list[tuple[int, str]] = []
-    for idx, chunk in enumerate(chunks, start=1):
-        m = re.match(r"^Rule\s*(\d+)\s*:\s*(.+)$", chunk, re.IGNORECASE | re.DOTALL)
-        if m:
-            parsed.append((int(m.group(1)), m.group(2).strip()))
-        else:
-            parsed.append((idx, chunk))
-    return parsed
+        raw_items = [str(item).strip() for item in raw if str(item).strip()]
+    else:
+        text = str(raw).strip()
+        if not text:
+            return []
+        raw_items = [c.strip() for c in re.split(r"(?=(?:^|\s)Rule\s*\d+\s*:)", text) if c.strip()]
+    return [_parse_rule_entry(idx, chunk) for idx, chunk in enumerate(raw_items, start=1)]
 
 
 def _extract_nl_question_from_example(example: str, fallback_goal: str) -> str:
@@ -134,58 +247,29 @@ def format_boardgameqa_problem(record: dict[str, Any]) -> str:
     example_text = str(record.get("example") or "").strip()
     query = _extract_nl_question_from_example(example_text, goal)
 
-    if facts or rules:
-        lines: list[str] = []
-        if facts:
-            lines.append("Facts:")
-            for idx, clause in enumerate(facts, start=1):
-                lines.append(f"Fact {idx}: {clause}")
-        if rules:
-            lines.append("Rules:")
-            for rule_id, clause in rules:
-                lines.append(f"Rule {rule_id}: {clause}")
-        if prefs:
-            lines.append("Rule Preferences:")
-            for idx, clause in enumerate(prefs, start=1):
-                lines.append(f"Preference {idx}: {clause}")
-        if query:
-            lines.append(f"Question: {query}")
-        lines.append("Determine whether the claim is proved, disproved, or unknown.")
-        return "\n".join(lines)
-
-    # Fallback when a record only exposes combined `example` text:
-    # parse its standard "A few players are playing... We know..." / "Rule1:" / question sections.
-    example = str(record.get("example") or "").strip()
-    # Number existing RuleN: / facts deterministically if present
-    rule_matches = list(re.finditer(r"(?:^|\n|\s)(Rule\s*\d+\s*:)", example))
-    if rule_matches:
-        prefix = example[: rule_matches[0].start()].strip()
-        rest = example[rule_matches[0].start() :].strip()
-        # Separate trailing question sentence
-        q_match = re.search(
-            r"(Based on the game state and the rules.*|Can we conclude.*|Is the statement.*)$",
-            rest,
-            re.IGNORECASE | re.DOTALL,
+    if not (facts or rules):
+        raise ValueError(
+            "BoardgameQA record is missing structured 'facts' and 'rules' fields; "
+            "refusing to silently renumber raw example text."
         )
-        rules_block = rest[: q_match.start()].strip() if q_match else rest
-        query_block = q_match.group(1).strip() if q_match else ""
-        fact_clauses = _split_clauses(prefix)
-        rule_chunks = [
-            c.strip() for c in re.split(r"(?=(?:^|\s)Rule\s*\d+\s*:)", rules_block) if c.strip()
-        ]
-        lines = ["Facts:"]
-        for idx, clause in enumerate(fact_clauses, start=1):
-            lines.append(f"Fact {idx}: {clause}")
-        lines.append("Rules:")
-        for idx, chunk in enumerate(rule_chunks, start=1):
-            cleaned = re.sub(r"^Rule\s*\d+\s*:\s*", "", chunk).strip()
-            lines.append(f"Rule {idx}: {cleaned}")
-        if query_block:
-            lines.append(f"Query: {query_block}")
-        lines.append("Determine whether the query is proved, disproved, or unknown.")
-        return "\n".join(lines)
 
-    return f"{example}\nDetermine whether the query is proved, disproved, or unknown."
+    lines: list[str] = []
+    if facts:
+        lines.append("Facts:")
+        for idx, clause in enumerate(facts, start=1):
+            lines.append(f"Fact {idx}: {clause}")
+    if rules:
+        lines.append("Rules:")
+        for rule_id, clause in rules:
+            lines.append(f"Rule {rule_id}: {clause}")
+    if prefs:
+        lines.append("Rule Preferences:")
+        for idx, clause in enumerate(prefs, start=1):
+            lines.append(f"Preference {idx}: {clause}")
+    if query:
+        lines.append(f"Question: {query}")
+    lines.append("Determine whether the claim is proved, disproved, or unknown.")
+    return "\n".join(lines)
 
 
 def _ensure_boardgameqa_extracted(cache_dir: Path) -> Path:
@@ -234,20 +318,28 @@ def inspect_boardgameqa_subsets(cache_dir: Path = DEFAULT_CACHE_DIR) -> dict[str
         valid_rows = _load_json_records(sdir / "valid.json")
         test_rows = _load_json_records(sdir / "test.json")
 
-        # Verify single depth invariant if records carry an explicit depth field
+        # Verify every row across train/valid/test carries structured facts, rules, proof & label
+        expected_labels = (
+            {"proved", "disproved"} if "Binary" in name else {"proved", "disproved", "unknown"}
+        )
+        observed_labels: set[str] = set()
         for split_name, rows in (("train", train_rows), ("valid", valid_rows), ("test", test_rows)):
-            for row in rows[:50]:
-                if "depth" in row and int(row["depth"]) != depth:
+            for row_idx, row in enumerate(rows):
+                if not row.get("facts") or not row.get("rules"):
                     raise RuntimeError(
-                        f"Subset {name} ({split_name}) has mixed depth: {row['depth']} != {depth}"
+                        f"BoardgameQA {name} ({split_name}[{row_idx}]) missing facts/rules"
                     )
-        has_proof = all("proof" in r for r in train_rows[:25])
-        has_label = all("label" in r for r in train_rows[:25])
-        if not has_proof or not has_label:
-            raise RuntimeError(
-                f"BoardgameQA subset {name} missing expected keys (proof={has_proof}, "
-                f"label={has_label}); sample keys={list(train_rows[0].keys())}"
-            )
+                if not str(row.get("proof") or "").strip():
+                    raise RuntimeError(
+                        f"BoardgameQA {name} ({split_name}[{row_idx}]) missing gold proof"
+                    )
+                lbl = canonicalize_answer(str(row.get("label") or ""), "bgqa_tri")
+                if lbl not in expected_labels:
+                    raise RuntimeError(
+                        f"BoardgameQA {name} ({split_name}[{row_idx}]) unexpected label "
+                        f"{row.get('label')!r}; expected {sorted(expected_labels)}"
+                    )
+                observed_labels.add(lbl)
 
         summary[name] = {
             "dir": str(sdir),
@@ -255,6 +347,7 @@ def inspect_boardgameqa_subsets(cache_dir: Path = DEFAULT_CACHE_DIR) -> dict[str
             "train_count": len(train_rows),
             "valid_count": len(valid_rows),
             "test_count": len(test_rows),
+            "labels": sorted(observed_labels),
             "sample_keys": sorted(train_rows[0].keys()),
         }
     return summary
@@ -299,12 +392,17 @@ def load_boardgameqa_test_and_exemplars(
         # Collect compact valid items for 3-shot exemplars (prefer Main subsets)
         if "Main" in subset_name:
             valid_rows = _load_json_records(sdir / "valid.json")
-            for rec in valid_rows[:100]:
+            for v_idx, rec in enumerate(valid_rows[:100]):
                 label = canonicalize_answer(str(rec["label"]), "bgqa_tri")
                 proof = str(rec.get("proof") or "").strip()
                 q_body = format_boardgameqa_problem(rec)
                 if label and proof:
-                    ex = WorkedExemplar(question_body=q_body, cot=proof, y_true=label)
+                    ex = WorkedExemplar(
+                        question_body=q_body,
+                        cot=proof,
+                        y_true=label,
+                        source_id=f"bgqa_{subset_name}_valid_{v_idx}",
+                    )
                     valid_candidates[(depth, label)].append((len(q_body) + len(proof), ex))
 
     # Stratified sample matching the 15-subset training mix (33-34 per subset = 500 total),
@@ -345,10 +443,10 @@ def load_boardgameqa_test_and_exemplars(
 def _load_tabfact_split(split: str) -> Dataset:
     """Load TabFact split using Parquet-native revision compatible with datasets>=3.0."""
     ds = load_dataset(
-        "wenhu/tab_fact",
+        TABFACT_DATASET_REPO,
         data_dir="tab_fact",
         split=split,
-        revision="refs/convert/parquet",
+        revision=TABFACT_DATASET_REVISION,
     )
     assert isinstance(ds, Dataset)
     return ds
@@ -432,61 +530,84 @@ def load_tabfact_test_complex_and_exemplars(
             )
         sampled.extend(picked)
 
-    # Build 3 compact worked exemplars from validation split (<= 8 data rows each)
+    # Build 3 verified worked exemplars from 3 distinct TabFact validation tables
     val_ds = _load_tabfact_split("validation")
-    val_short: dict[str, list[tuple[int, dict[str, Any]]]] = {"entailed": [], "refuted": []}
-    for row in val_ds:
-        label_str = "entailed" if int(row["label"]) == 1 else "refuted"
-        q_body, n_rows = _format_tabfact_question(
-            str(row.get("table_caption") or ""),
-            str(row["table_text"]),
-            str(row["statement"]),
-        )
-        if 2 <= n_rows <= 8:
-            val_short[label_str].append((len(q_body), dict(row)))
+    val_lookup: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+    for v_idx, row in enumerate(val_ds):
+        key = (str(row["table_id"]), str(row["statement"]).strip())
+        if key not in val_lookup:
+            val_lookup[key] = (v_idx, dict(row))
 
-    val_short["entailed"].sort(key=lambda pair: pair[0])
-    val_short["refuted"].sort(key=lambda pair: pair[0])
-
-    exemplar_rows = [
-        ("entailed", val_short["entailed"][0][1]),
-        ("refuted", val_short["refuted"][0][1]),
-        ("entailed", val_short["entailed"][1][1]),
-    ]
+    test_table_ids = {item.table_id for item in sampled if item.table_id}
     exemplars: list[WorkedExemplar] = []
-    for label_str, row in exemplar_rows:
+    seen_ex_tables: set[str] = set()
+    for tid, stmt, expected_label, worked_cot in _TABFACT_EXEMPLAR_SPECS:
+        found = val_lookup.get((tid, stmt))
+        if found is None:
+            raise RuntimeError(
+                f"TabFact validation exemplar not found: table_id={tid!r}, statement={stmt!r}"
+            )
+        v_idx, row = found
+        actual_label = "entailed" if int(row["label"]) == 1 else "refuted"
+        if actual_label != expected_label:
+            raise RuntimeError(
+                f"TabFact exemplar label mismatch for {tid!r}: "
+                f"{actual_label!r} != {expected_label!r}"
+            )
+        if tid in test_table_ids:
+            raise RuntimeError(f"TabFact exemplar table_id {tid!r} overlaps held-out test-complex")
+        if tid in seen_ex_tables:
+            raise RuntimeError(f"Duplicate TabFact exemplar table_id: {tid!r}")
+        seen_ex_tables.add(tid)
         q_body, _ = _format_tabfact_question(
             str(row.get("table_caption") or ""),
             str(row["table_text"]),
             str(row["statement"]),
         )
-        stmt = str(row["statement"]).strip()
-        if label_str == "entailed":
-            cot = (
-                f'Check the rows and columns of the table against the statement: "{stmt}". '
-                "The values in the table directly match and support the claim, so it is entailed."
+        exemplars.append(
+            WorkedExemplar(
+                question_body=q_body,
+                cot=worked_cot,
+                y_true=actual_label,
+                source_id=f"tabfact_valid_{v_idx}",
+                table_id=tid,
             )
-        else:
-            cot = (
-                f'Check the rows and columns of the table against the statement: "{stmt}". '
-                "The values in the table contradict the claim, so it is refuted."
-            )
-        exemplars.append(WorkedExemplar(question_body=q_body, cot=cot, y_true=label_str))
+        )
 
     return sampled, exemplars
 
 
-def _parse_bbh_cot_prompt_file(text: str, answer_type: str) -> list[WorkedExemplar]:
+def format_bbh_question(raw_input: str, answer_type: str) -> tuple[str, tuple[str, ...]]:
+    """Normalize a BBH item/exemplar, strip duplicate `Question:`, extract choices & add cue."""
+    text = _LEADING_QUESTION_PREFIX_RE.sub("", raw_input.strip(), count=1).strip()
+    valid_choices: tuple[str, ...] = ()
+    if answer_type == "mcq_letter":
+        found = _BBH_OPTION_LETTER_RE.findall(text)
+        unique_ordered = tuple(dict.fromkeys(found))
+        if not unique_ordered:
+            raise RuntimeError(f"Could not extract BBH MCQ option letters from: {text[-160:]!r}")
+        valid_choices = unique_ordered
+    cue = _BBH_FORMAT_CUES[answer_type]
+    return f"{text}\n{cue}", valid_choices
+
+
+def _parse_bbh_cot_prompt_file(
+    text: str,
+    answer_type: str,
+    *,
+    subtask: str = "bbh",
+) -> list[WorkedExemplar]:
     """Parse Suzgun et al. BIG-Bench-Hard 3-shot cot-prompts/<task>.txt into WorkedExemplars."""
     # Blocks begin with "\n\nQ: " (after the task header ending with "-----")
     body = text.split("-----", maxsplit=1)[-1].strip()
     raw_blocks = re.split(r"\n\n(?=Q:\s)", body)
     exemplars: list[WorkedExemplar] = []
-    for block in raw_blocks:
+    for ex_idx, block in enumerate(raw_blocks):
         if "A:" not in block:
             continue
         q_part, a_part = block.split("\nA:", maxsplit=1)
-        question_body = re.sub(r"^Q:\s*", "", q_part.strip()).strip()
+        raw_q = re.sub(r"^Q:\s*", "", q_part.strip()).strip()
+        question_body, valid_choices = format_bbh_question(raw_q, answer_type)
         ans_text = a_part.strip()
         ans_text = re.sub(r"^Let's think step by step\.\s*", "", ans_text).strip()
         # Extract the answer after "So the answer is ..."
@@ -494,27 +615,42 @@ def _parse_bbh_cot_prompt_file(text: str, answer_type: str) -> list[WorkedExempl
         if not m:
             raise RuntimeError(f"Could not parse BBH exemplar answer in block: {ans_text[-120:]!r}")
         raw_ans = m.group(1).strip().rstrip(".")
-        y_true = canonicalize_answer(raw_ans, answer_type)
+        y_true = canonicalize_answer(
+            raw_ans,
+            answer_type,
+            valid_choices=valid_choices or None,
+        )
         if not y_true:
             raise RuntimeError(
                 f"Could not canonicalize BBH exemplar answer {raw_ans!r} for {answer_type}"
             )
-        exemplars.append(WorkedExemplar(question_body=question_body, cot=ans_text, y_true=y_true))
+        exemplars.append(
+            WorkedExemplar(
+                question_body=question_body,
+                cot=ans_text,
+                y_true=y_true,
+                source_id=f"bbh_cot_prompt_{subtask}_{ex_idx}",
+            )
+        )
     if len(exemplars) < 3:
         raise RuntimeError(f"Expected 3 BBH exemplars, parsed {len(exemplars)}")
     return exemplars[:3]
 
 
 def _load_bbh_subtask_dataset(subtask: str) -> Dataset:
-    for repo in ("maveriq/bigbenchhard", "lukaemon/bbh"):
-        for split in ("train", "test"):
-            try:
-                ds = load_dataset(repo, subtask, split=split)
-                if isinstance(ds, Dataset) and len(ds) > 0:
-                    return ds
-            except Exception:
-                continue
-    raise RuntimeError(f"Unable to load BBH subtask {subtask!r} from Hugging Face")
+    """Load BBH strictly from pinned `maveriq/bigbenchhard` Parquet revision (no fallback)."""
+    ds = load_dataset(
+        BBH_DATASET_REPO,
+        data_dir=subtask,
+        split="train",
+        revision=BBH_DATASET_REVISION,
+    )
+    if not isinstance(ds, Dataset) or len(ds) == 0:
+        raise RuntimeError(
+            f"Expected non-empty Dataset from {BBH_DATASET_REPO} "
+            f"(data_dir={subtask!r}, revision={BBH_DATASET_REVISION!r})"
+        )
+    return ds
 
 
 def load_bbh_candidates_and_exemplars(
@@ -536,17 +672,22 @@ def load_bbh_candidates_and_exemplars(
         exemplars = _parse_bbh_cot_prompt_file(
             prompt_file.read_text(encoding="utf-8"),
             answer_type=answer_type,
+            subtask=subtask,
         )
         exemplar_questions = {ex.question_body.strip() for ex in exemplars}
         exemplars_by_subtask[subtask] = exemplars
 
         for idx, row in enumerate(ds):
-            q_body = str(row["input"]).strip()
+            q_body, valid_choices = format_bbh_question(str(row["input"]), answer_type)
             if q_body in exemplar_questions:
                 raise RuntimeError(
                     f"BBH overlap detected between 3-shot exemplar and test: {subtask}"
                 )
-            y_true = canonicalize_answer(str(row["target"]), answer_type)
+            y_true = canonicalize_answer(
+                str(row["target"]),
+                answer_type,
+                valid_choices=valid_choices or None,
+            )
             if not y_true:
                 raise RuntimeError(
                     f"Unparseable BBH target {row['target']!r} for {subtask} ({answer_type})"
@@ -560,6 +701,7 @@ def load_bbh_candidates_and_exemplars(
                     answer_type=answer_type,
                     question_body=q_body,
                     y_true=y_true,
+                    valid_choices=valid_choices,
                 )
             )
 
@@ -590,6 +732,7 @@ def load_arc_challenge_test_and_exemplars() -> tuple[list[BenchmarkItem], list[W
         q_body, label_map = _format_arc_question(str(row["question"]), row["choices"])
         raw_key = str(row["answerKey"]).strip()
         y_true = label_map.get(raw_key, _CHOICE_NUM_TO_LETTER.get(raw_key, raw_key.upper()))
+        valid_choices = tuple(dict.fromkeys(label_map.values()))
         items.append(
             BenchmarkItem(
                 item_id=f"arc_c_{row['id']}_{idx}",
@@ -599,36 +742,35 @@ def load_arc_challenge_test_and_exemplars() -> tuple[list[BenchmarkItem], list[W
                 answer_type="mcq_letter",
                 question_body=q_body,
                 y_true=y_true,
+                valid_choices=valid_choices,
             )
         )
 
     val_ds = load_dataset("allenai/ai2_arc", "ARC-Challenge", split="validation")
     assert isinstance(val_ds, Dataset)
-    val_cands: list[tuple[int, str, str, str]] = []
-    for row in val_ds:
+    val_by_id: dict[str, dict[str, Any]] = {str(row["id"]): dict(row) for row in val_ds}
+
+    exemplars: list[WorkedExemplar] = []
+    for rec_id, expected_letter, worked_cot in _ARC_EXEMPLAR_SPECS:
+        row = val_by_id.get(rec_id)
+        if row is None:
+            raise RuntimeError(f"ARC-Challenge validation exemplar id not found: {rec_id!r}")
         q_body, label_map = _format_arc_question(str(row["question"]), row["choices"])
         raw_key = str(row["answerKey"]).strip()
         y_true = label_map.get(raw_key, _CHOICE_NUM_TO_LETTER.get(raw_key, raw_key.upper()))
-        choice_texts = dict(
-            zip(
-                [
-                    _CHOICE_NUM_TO_LETTER.get(str(x).strip(), str(x).strip().upper())
-                    for x in row["choices"]["label"]
-                ],
-                row["choices"]["text"],
-                strict=True,
+        if y_true != expected_letter:
+            raise RuntimeError(
+                f"ARC-Challenge exemplar {rec_id!r} label mismatch: "
+                f"{y_true!r} != {expected_letter!r}"
+            )
+        exemplars.append(
+            WorkedExemplar(
+                question_body=q_body,
+                cot=worked_cot,
+                y_true=y_true,
+                source_id=f"arc_c_val_{rec_id}",
             )
         )
-        val_cands.append((len(q_body), q_body, y_true, str(choice_texts.get(y_true, ""))))
-    val_cands.sort(key=lambda t: t[0])
-
-    exemplars: list[WorkedExemplar] = []
-    for _, q_body, y_true, ans_text in val_cands[:3]:
-        cot = (
-            "Evaluate each option using core science principles. "
-            f'Option ({y_true}) — "{ans_text.strip()}" — directly explains the phenomenon.'
-        )
-        exemplars.append(WorkedExemplar(question_body=q_body, cot=cot, y_true=y_true))
     return items, exemplars
 
 
@@ -658,13 +800,18 @@ def load_gsm8k_test_and_exemplars() -> tuple[list[BenchmarkItem], list[WorkedExe
     train_ds = load_dataset("openai/gsm8k", "main", split="train")
     assert isinstance(train_ds, Dataset)
     train_cands: list[tuple[int, WorkedExemplar]] = []
-    for row in list(train_ds)[:200]:
+    for t_idx, row in enumerate(list(train_ds)[:200]):
         parts = str(row["answer"]).split("####")
         cot_raw = _CALC_TAG_RE.sub("", parts[0]).strip()
         y_true = canonicalize_answer(parts[-1].strip(), "numeric")
         q_body = f"{str(row['question']).strip()}\nSolve for the exact numeric answer."
         if y_true and cot_raw:
-            ex = WorkedExemplar(question_body=q_body, cot=cot_raw, y_true=y_true)
+            ex = WorkedExemplar(
+                question_body=q_body,
+                cot=cot_raw,
+                y_true=y_true,
+                source_id=f"gsm8k_train_{t_idx}",
+            )
             train_cands.append((len(q_body) + len(cot_raw), ex))
     train_cands.sort(key=lambda pair: pair[0])
     return items, [ex for _, ex in train_cands[:3]]
@@ -684,7 +831,7 @@ def load_mmlu_test_and_exemplars(
     items_per_subject: int = MMLU_ITEMS_PER_SUBJECT,
     seed: int = DEFAULT_SEED,
 ) -> tuple[list[BenchmarkItem], list[WorkedExemplar]]:
-    """Load stratified MMLU test (10 items x 57 subjects = 570 items) + 3 compact dev exemplars."""
+    """Load stratified MMLU test (10 items x 57 subjects = 570 items) + 3 worked dev exemplars."""
     test_ds = load_dataset("cais/mmlu", "all", split="test")
     assert isinstance(test_ds, Dataset)
     letters = ("A", "B", "C", "D")
@@ -713,25 +860,40 @@ def load_mmlu_test_and_exemplars(
                     answer_type="mcq_letter",
                     question_body=q_body,
                     y_true=y_true,
+                    valid_choices=letters,
                     mmlu_subject=subj,
                 )
             )
 
     dev_ds = load_dataset("cais/mmlu", "all", split="dev")
     assert isinstance(dev_ds, Dataset)
-    dev_cands: list[tuple[int, WorkedExemplar]] = []
-    for row in dev_ds:
-        subj = str(row["subject"])
+    dev_lookup: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+    for d_idx, row in enumerate(dev_ds):
+        key = (str(row["subject"]), str(row["question"]).strip())
+        if key not in dev_lookup:
+            dev_lookup[key] = (d_idx, dict(row))
+
+    exemplars: list[WorkedExemplar] = []
+    for subj, question_text, expected_letter, worked_cot in _MMLU_EXEMPLAR_SPECS:
+        found = dev_lookup.get((subj, question_text))
+        if found is None:
+            raise RuntimeError(
+                f"MMLU dev exemplar not found: subject={subj!r}, question={question_text!r}"
+            )
+        d_idx, row = found
         choices = list(row["choices"])
         q_body = _format_mmlu_question(str(row["question"]), choices, subj)
-        ans_idx = int(row["answer"])
-        y_true = letters[ans_idx]
-        cot = (
-            f"Recall the key fact for {subj.replace('_', ' ')}. "
-            f'Option ({y_true}) — "{choices[ans_idx].strip()}" — is the correct choice.'
+        y_true = letters[int(row["answer"])]
+        if y_true != expected_letter:
+            raise RuntimeError(
+                f"MMLU exemplar ({subj!r}) label mismatch: {y_true!r} != {expected_letter!r}"
+            )
+        exemplars.append(
+            WorkedExemplar(
+                question_body=q_body,
+                cot=worked_cot,
+                y_true=y_true,
+                source_id=f"mmlu_dev_{subj}_{d_idx}",
+            )
         )
-        dev_cands.append(
-            (len(q_body), WorkedExemplar(question_body=q_body, cot=cot, y_true=y_true))
-        )
-    dev_cands.sort(key=lambda pair: pair[0])
-    return items, [ex for _, ex in dev_cands[:3]]
+    return items, exemplars

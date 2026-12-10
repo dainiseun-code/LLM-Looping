@@ -21,6 +21,8 @@ from transformers import AutoConfig, AutoTokenizer
 
 from llm_looping.config import (
     BASE_1B_ID,
+    BBH_DATASET_REPO,
+    BBH_DATASET_REVISION,
     CANDIDATE_ITEMS_SCHEMA,
     DEFAULT_FEW_SHOT_K,
     EXPECTED_1B_HIDDEN_SIZE,
@@ -31,6 +33,8 @@ from llm_looping.config import (
     MAX_CONTEXT_TOKENS,
     MAX_NEW_TOKENS,
     REF_7B_ID,
+    TABFACT_DATASET_REPO,
+    TABFACT_DATASET_REVISION,
 )
 from llm_looping.data.benchmarks import (
     BenchmarkItem,
@@ -130,6 +134,7 @@ def main() -> None:
     rows: list[dict[str, Any]] = []
     audit_by_benchmark: dict[str, Any] = {}
     locked_shots: dict[str, int] = {}
+    exemplar_provenance: dict[str, Any] = {}
 
     for bench_name, items, ex_source in benchmark_groups:
         # Try DEFAULT_FEW_SHOT_K (3), stepping down to 2 if any item overflows 4096 - 768
@@ -158,6 +163,23 @@ def main() -> None:
             )
 
         locked_shots[bench_name] = chosen_k
+        if isinstance(ex_source, dict):
+            exemplar_provenance[bench_name] = {
+                subtask: [
+                    {"source_id": ex.source_id, "y_true": ex.y_true} for ex in ex_list[:chosen_k]
+                ]
+                for subtask, ex_list in sorted(ex_source.items())
+            }
+        else:
+            exemplar_provenance[bench_name] = [
+                {
+                    "source_id": ex.source_id,
+                    "table_id": ex.table_id,
+                    "y_true": ex.y_true,
+                }
+                for ex in ex_source[:chosen_k]
+            ]
+
         zero_plain_prompts = [format_plain_zero_shot(it.question_body) for it in items]
         zero_plain_lens = [
             len(tok_1b.encode(p, add_special_tokens=True)) for p in zero_plain_prompts
@@ -201,6 +223,7 @@ def main() -> None:
                     "benchmark": item.benchmark,
                     "subtask": item.subtask,
                     "answer_type": item.answer_type,
+                    "valid_choices": ",".join(item.valid_choices),
                     "question_body": item.question_body,
                     "y_true": item.y_true,
                     "prompt_0shot_plain": p0,
@@ -212,6 +235,7 @@ def main() -> None:
                     "tokens_fewshot_plain": lf,
                     "rule_depth": item.rule_depth,
                     "bgqa_subset": item.bgqa_subset,
+                    "table_id": item.table_id,
                     "table_rows": item.table_rows,
                     "mmlu_subject": item.mmlu_subject,
                 }
@@ -228,10 +252,17 @@ def main() -> None:
 
     audit_report = {
         "model_metadata": model_meta,
+        "dataset_provenance": {
+            "bbh_repo": BBH_DATASET_REPO,
+            "bbh_revision": BBH_DATASET_REVISION,
+            "tabfact_repo": TABFACT_DATASET_REPO,
+            "tabfact_revision": TABFACT_DATASET_REVISION,
+        },
         "max_context_tokens": MAX_CONTEXT_TOKENS,
         "max_new_tokens": MAX_NEW_TOKENS,
         "total_candidate_items": df.height,
         "locked_fewshot_k_by_benchmark": locked_shots,
+        "exemplar_provenance": exemplar_provenance,
         "boardgameqa_subset_count": len(bgqa_subsets),
         "boardgameqa_test_depth_counts": dict(sorted(depth_counts.items())),
         "boardgameqa_subsets": bgqa_subsets,
