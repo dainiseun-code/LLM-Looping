@@ -1,10 +1,465 @@
-"""LoopedOLMo2 (4 Prelude -> 8 Core x k -> 4 Coda) architecture wrapper (Milestone 3)."""
+"""LoopedOLMo2 (`4 Prelude -> 8 Core x k -> 4 Coda`) retrofit with Option 1 stabilizers.
+
+Architecture specification (`docs/decisions.md` §5, `docs/implementation-plan.md` §3A):
+- Partition `num_hidden_layers` into `Prelude` (1x), `Core` (x k), and `Coda` (1x).
+- Prelude: `e = Prelude(x_embed)`.
+- Pass 1 (`i = 1`, no pass-1 step embedding): `h^(1) = Core(e)`.
+- Passes `i = 2..k`:
+    `x_in^(i) = h^(i-1) + beta * e + step_emb`
+    `alpha = tanh(a)`
+    `h^(i) = h^(i-1) + alpha * (Core(x_in^(i)) - x_in^(i))`
+  where `a`, `beta`, `step_emb` in R^d are zero-initialized (no `[0, 1]` clamp on `alpha`).
+- Coda: `logits = lm_head(norm(Coda(h^(k))))`.
+"""
 
 from __future__ import annotations
 
+import inspect
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
-class LoopedOLMo2:
-    """Placeholder for Milestone 3 looped OLMo-2 retrofit."""
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
+from transformers import Olmo2ForCausalLM
+from transformers.cache_utils import DynamicCache
+from transformers.masking_utils import create_causal_mask
 
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        raise NotImplementedError("LoopedOLMo2 will be implemented in Milestone 3.")
+from llm_looping.models.kv_cache import PerLoopKVCache
+
+LOOP_CONFIG_FILENAME = "loop_config.json"
+LOOP_STABILIZERS_FILENAME = "loop_stabilizers.pt"
+
+
+@dataclass(frozen=True)
+class LoopPartition:
+    """Validated `(prelude, core, coda)` layer partition for a pure-attention OLMo-2 model."""
+
+    prelude_layers: int = 4
+    core_layers: int = 8
+    coda_layers: int = 4
+
+    def validate(self, num_hidden_layers: int) -> None:
+        if self.prelude_layers < 1 or self.core_layers < 1 or self.coda_layers < 1:
+            raise ValueError(
+                f"All partition blocks (prelude, core, coda) must have >= 1 layer; got {self}."
+            )
+        total = self.prelude_layers + self.core_layers + self.coda_layers
+        if total != num_hidden_layers:
+            raise ValueError(
+                f"LoopPartition sum ({total}) != model num_hidden_layers ({num_hidden_layers}): "
+                f"{self}"
+            )
+
+    @property
+    def core_start(self) -> int:
+        return self.prelude_layers
+
+    @property
+    def core_end(self) -> int:
+        return self.prelude_layers + self.core_layers
+
+
+@dataclass
+class LoopedOLMo2Output:
+    """Structured forward output from `LoopedOLMo2`."""
+
+    logits: torch.Tensor
+    loss: torch.Tensor | None = None
+    kv_cache: PerLoopKVCache | None = None
+    prelude_hidden: torch.Tensor | None = None
+    loop_hiddens: tuple[torch.Tensor, ...] | None = None
+
+
+def _detect_decoder_cache_kwarg(decoder_layer: nn.Module) -> str:
+    params = inspect.signature(decoder_layer.forward).parameters
+    return "cache" if "cache" in params else "past_key_values"
+
+
+def _build_causal_mask(
+    *,
+    config: Any,
+    inputs_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    cache: DynamicCache | None,
+    position_ids: torch.Tensor,
+) -> torch.Tensor | None:
+    sig_params = inspect.signature(create_causal_mask).parameters
+    if "cache" in sig_params:
+        mask: Any = create_causal_mask(
+            config=config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            cache=cache,
+            position_ids=position_ids,
+        )
+        return mask
+    cache_position = position_ids[0] if position_ids.ndim == 2 else position_ids
+    mask = create_causal_mask(
+        config=config,
+        input_embeds=inputs_embeds,
+        attention_mask=attention_mask,
+        cache_position=cache_position,
+        past_key_values=cache,
+        position_ids=position_ids,
+    )
+    return mask
+
+
+class LoopedOLMo2(nn.Module):
+    """Recurrent-depth wrapper around a pretrained `Olmo2ForCausalLM`."""
+
+    def __init__(
+        self,
+        base_model: Olmo2ForCausalLM,
+        *,
+        partition: LoopPartition | None = None,
+        loop_gradient_checkpointing: bool = False,
+    ) -> None:
+        super().__init__()
+        self.base_model = base_model
+        self.config = base_model.config
+        self.partition = partition if partition is not None else LoopPartition()
+        self.partition.validate(int(self.config.num_hidden_layers))
+        self.loop_gradient_checkpointing = loop_gradient_checkpointing
+
+        hidden_size = int(self.config.hidden_size)
+        # Option 1 stabilizers (all zero-initialized -> exact pretrained identity at step 0)
+        self.loop_gate_a = nn.Parameter(torch.zeros(hidden_size, dtype=torch.float32))
+        self.prelude_anchor_beta = nn.Parameter(torch.zeros(hidden_size, dtype=torch.float32))
+        self.refinement_step_emb = nn.Parameter(torch.zeros(hidden_size, dtype=torch.float32))
+
+        self._cache_kwarg = _detect_decoder_cache_kwarg(self.base_model.model.layers[0])
+
+    @property
+    def prelude(self) -> nn.ModuleList:
+        return self.base_model.model.layers[: self.partition.core_start]
+
+    @property
+    def core(self) -> nn.ModuleList:
+        return self.base_model.model.layers[self.partition.core_start : self.partition.core_end]
+
+    @property
+    def coda(self) -> nn.ModuleList:
+        return self.base_model.model.layers[self.partition.core_end :]
+
+    @property
+    def alpha(self) -> torch.Tensor:
+        """Bounded signed residual-delta gate `tanh(a)` in `(-1, 1)` (never clamped to `[0, 1]`)."""
+        return torch.tanh(self.loop_gate_a)
+
+    def stabilizer_parameters(self) -> dict[str, nn.Parameter]:
+        """Return the 3 Option 1 stabilizer parameters keyed by canonical name."""
+        return {
+            "loop_gate_a": self.loop_gate_a,
+            "prelude_anchor_beta": self.prelude_anchor_beta,
+            "refinement_step_emb": self.refinement_step_emb,
+        }
+
+    def stabilizer_stats(self, hidden_norm: float | None = None) -> dict[str, float]:
+        """Return scalar summary telemetry for training logs and pilot gates."""
+        with torch.no_grad():
+            alpha_abs = self.alpha.detach().float().abs()
+            beta_abs = self.prelude_anchor_beta.detach().float().abs()
+            step_norm = float(self.refinement_step_emb.detach().float().norm().item())
+            stats = {
+                "mean_abs_alpha": float(alpha_abs.mean().item()),
+                "max_abs_alpha": float(alpha_abs.max().item()),
+                "mean_abs_beta": float(beta_abs.mean().item()),
+                "max_abs_beta": float(beta_abs.max().item()),
+                "step_emb_norm": step_norm,
+            }
+            if hidden_norm is not None and hidden_norm > 0.0:
+                stats["step_emb_norm_ratio"] = step_norm / hidden_norm
+            return stats
+
+    def _run_layer_block(
+        self,
+        layers: nn.ModuleList,
+        hidden_states: torch.Tensor,
+        *,
+        causal_mask: torch.Tensor | None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        position_ids: torch.Tensor,
+        cache: DynamicCache | None,
+        use_cache: bool,
+    ) -> torch.Tensor:
+        h = hidden_states
+        for layer in layers:
+            layer_kwargs: dict[str, Any] = {
+                "attention_mask": causal_mask,
+                "position_embeddings": position_embeddings,
+                "position_ids": position_ids,
+                "use_cache": use_cache,
+                self._cache_kwarg: cache,
+            }
+            out = layer(h, **layer_kwargs)
+            h = out[0] if isinstance(out, tuple) else out
+        return h
+
+    def _run_core_pass(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        causal_mask: torch.Tensor | None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        position_ids: torch.Tensor,
+        cache: DynamicCache | None,
+        use_cache: bool,
+    ) -> torch.Tensor:
+        should_checkpoint = (
+            self.loop_gradient_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+            and not use_cache
+        )
+        if not should_checkpoint:
+            return self._run_layer_block(
+                self.core,
+                hidden_states,
+                causal_mask=causal_mask,
+                position_embeddings=position_embeddings,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+            )
+
+        cos, sin = position_embeddings
+
+        def _core_fn(
+            h_in: torch.Tensor,
+            cos_in: torch.Tensor,
+            sin_in: torch.Tensor,
+            pos_in: torch.Tensor,
+        ) -> torch.Tensor:
+            return self._run_layer_block(
+                self.core,
+                h_in,
+                causal_mask=causal_mask,
+                position_embeddings=(cos_in, sin_in),
+                position_ids=pos_in,
+                cache=None,
+                use_cache=False,
+            )
+
+        out: Any = grad_checkpoint(
+            _core_fn,
+            hidden_states,
+            cos,
+            sin,
+            position_ids,
+            use_reentrant=False,
+        )
+        assert isinstance(out, torch.Tensor)
+        return out
+
+    def decode_from_core_state(
+        self,
+        core_hidden: torch.Tensor,
+        *,
+        causal_mask: torch.Tensor | None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        position_ids: torch.Tensor,
+        cache: DynamicCache | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor:
+        """Run Coda + final RMSNorm + LM head on a core output state `h^(i)`."""
+        coda_out = self._run_layer_block(
+            self.coda,
+            core_hidden,
+            causal_mask=causal_mask,
+            position_embeddings=position_embeddings,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+        )
+        normed: torch.Tensor = self.base_model.model.norm(coda_out)
+        logits: torch.Tensor = self.base_model.lm_head(normed)
+        return logits
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None = None,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+        num_loops: int = 1,
+        kv_cache: PerLoopKVCache | None = None,
+        use_cache: bool = False,
+        return_loop_hiddens: bool = False,
+    ) -> LoopedOLMo2Output:
+        """Run `Prelude -> Core (x num_loops) -> Coda -> lm_head` with optional per-loop cache."""
+        if num_loops < 1:
+            raise ValueError(f"num_loops must be >= 1, got {num_loops}")
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError("Specify exactly one of `input_ids` or `inputs_embeds`.")
+        if use_cache and self.loop_gradient_checkpointing and self.training:
+            raise ValueError("Cannot combine `use_cache=True` with training gradient checkpointing")
+
+        if inputs_embeds is None:
+            assert input_ids is not None
+            inputs_embeds = self.base_model.model.embed_tokens(input_ids)
+        assert isinstance(inputs_embeds, torch.Tensor)
+
+        if use_cache and kv_cache is None:
+            kv_cache = PerLoopKVCache()
+
+        active_cache = kv_cache if use_cache else None
+        prelude_coda_cache = active_cache.cache_for_prelude_coda() if active_cache else None
+
+        if position_ids is None:
+            past_seen = active_cache.get_seq_length() if active_cache is not None else 0
+            seq_len = inputs_embeds.shape[1]
+            position_ids = (
+                torch.arange(seq_len, device=inputs_embeds.device, dtype=torch.long) + past_seen
+            ).unsqueeze(0)
+
+        causal_mask = _build_causal_mask(
+            config=self.config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            cache=prelude_coda_cache,
+            position_ids=position_ids,
+        )
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] = self.base_model.model.rotary_emb(
+            inputs_embeds, position_ids=position_ids
+        )
+
+        # 1. Prelude (1x)
+        prelude_e = self._run_layer_block(
+            self.prelude,
+            inputs_embeds,
+            causal_mask=causal_mask,
+            position_embeddings=position_embeddings,
+            position_ids=position_ids,
+            cache=prelude_coda_cache,
+            use_cache=use_cache,
+        )
+
+        # 2. Core Pass 1 (i = 1, unmodified pretrained identity: h^(1) = Core(e))
+        step1_cache = active_cache.cache_for_core_step(1) if active_cache is not None else None
+        h = self._run_core_pass(
+            prelude_e,
+            causal_mask=causal_mask,
+            position_embeddings=position_embeddings,
+            position_ids=position_ids,
+            cache=step1_cache,
+            use_cache=use_cache,
+        )
+        collected_hiddens: list[torch.Tensor] | None = [h] if return_loop_hiddens else None
+
+        # 3. Core Passes i = 2..k (bounded residual-delta gate + prelude anchor + shared step_emb)
+        if num_loops > 1:
+            beta = self.prelude_anchor_beta.to(dtype=h.dtype)
+            step_emb = self.refinement_step_emb.to(dtype=h.dtype)
+            alpha = self.alpha.to(dtype=h.dtype)
+
+            for step_idx in range(2, num_loops + 1):
+                x_in = h + beta * prelude_e + step_emb
+                step_cache = (
+                    active_cache.cache_for_core_step(step_idx) if active_cache is not None else None
+                )
+                core_out = self._run_core_pass(
+                    x_in,
+                    causal_mask=causal_mask,
+                    position_embeddings=position_embeddings,
+                    position_ids=position_ids,
+                    cache=step_cache,
+                    use_cache=use_cache,
+                )
+                h = h + alpha * (core_out - x_in)
+                if collected_hiddens is not None:
+                    collected_hiddens.append(h)
+
+        # 4. Coda (1x) + final norm + LM head
+        logits = self.decode_from_core_state(
+            h,
+            causal_mask=causal_mask,
+            position_embeddings=position_embeddings,
+            position_ids=position_ids,
+            cache=prelude_coda_cache,
+            use_cache=use_cache,
+        )
+
+        loss: torch.Tensor | None = None
+        if labels is not None:
+            shift_logits = logits[:, :-1, :].float().contiguous()
+            shift_labels = labels[:, 1:].contiguous()
+            loss = F.cross_entropy(
+                shift_logits.view(-1, shift_logits.size(-1)),
+                shift_labels.view(-1),
+                ignore_index=-100,
+            )
+
+        return LoopedOLMo2Output(
+            logits=logits,
+            loss=loss,
+            kv_cache=active_cache,
+            prelude_hidden=prelude_e if return_loop_hiddens else None,
+            loop_hiddens=tuple(collected_hiddens) if collected_hiddens is not None else None,
+        )
+
+    def save_pretrained(self, save_dir: Path | str) -> None:
+        """Save HF backbone weights plus Option 1 stabilizers and loop partition metadata."""
+        out_dir = Path(save_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.base_model.save_pretrained(out_dir)
+        loop_cfg = {
+            "prelude_layers": self.partition.prelude_layers,
+            "core_layers": self.partition.core_layers,
+            "coda_layers": self.partition.coda_layers,
+        }
+        (out_dir / LOOP_CONFIG_FILENAME).write_text(
+            json.dumps(loop_cfg, indent=2) + "\n", encoding="utf-8"
+        )
+        stabilizer_state = {
+            name: param.detach().cpu() for name, param in self.stabilizer_parameters().items()
+        }
+        torch.save(stabilizer_state, out_dir / LOOP_STABILIZERS_FILENAME)
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_dir: Path | str,
+        *,
+        partition: LoopPartition | None = None,
+        loop_gradient_checkpointing: bool = False,
+        torch_dtype: torch.dtype | None = None,
+    ) -> LoopedOLMo2:
+        """Load a `LoopedOLMo2` checkpoint (or retrofit a raw HF OLMo-2 checkpoint)."""
+        path = Path(model_dir)
+        load_kwargs: dict[str, Any] = {}
+        if torch_dtype is not None:
+            load_kwargs["dtype"] = torch_dtype
+        base_model = Olmo2ForCausalLM.from_pretrained(str(model_dir), **load_kwargs)
+
+        resolved_partition = partition
+        cfg_file = path / LOOP_CONFIG_FILENAME
+        if resolved_partition is None and cfg_file.exists():
+            raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            resolved_partition = LoopPartition(
+                prelude_layers=int(raw_cfg["prelude_layers"]),
+                core_layers=int(raw_cfg["core_layers"]),
+                coda_layers=int(raw_cfg["coda_layers"]),
+            )
+
+        wrapped = cls(
+            base_model,
+            partition=resolved_partition,
+            loop_gradient_checkpointing=loop_gradient_checkpointing,
+        )
+
+        stab_file = path / LOOP_STABILIZERS_FILENAME
+        if stab_file.exists():
+            state = torch.load(stab_file, map_location="cpu", weights_only=True)
+            with torch.no_grad():
+                for name, param in wrapped.stabilizer_parameters().items():
+                    if name not in state:
+                        raise KeyError(f"Missing stabilizer {name!r} in {stab_file}")
+                    param.copy_(state[name].to(device=param.device, dtype=param.dtype))
+        return wrapped
