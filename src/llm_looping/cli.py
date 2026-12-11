@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
@@ -43,14 +44,20 @@ from llm_looping.eval.runner import (
     stage1_shard_path,
 )
 from llm_looping.train.trainer import (
-    VALID_MODEL_TYPES,
-    ModelType,
     TrainingConfig,
     run_stabilizer_pilot,
     run_training,
 )
 
 app = typer.Typer(help="LLM-Looping: Looped OLMo-2-1B retrofit & offline CoT distillation.")
+
+
+class ModelArm(StrEnum):
+    """Supported Stage 4 trainable model arms."""
+
+    m3 = "m3"
+    m4 = "m4"
+    m5 = "m5"
 
 
 @app.command("eval-baseline")
@@ -269,6 +276,10 @@ def pilot(
         Path, typer.Option(..., help="Path to verified stage2_cot_train.parquet")
     ],
     val_parquet: Annotated[Path, typer.Option(..., help="Path to verified stage2_cot_val.parquet")],
+    metrics_path: Annotated[
+        Path | None,
+        typer.Option(help="Optional JSONL path for train_metrics (defaults to output_dir)"),
+    ] = None,
     model_id: Annotated[str, typer.Option(help="Base student HF model ID or path")] = BASE_1B_ID,
     seed: Annotated[int, typer.Option(help="Random seed")] = STAGE4_PRIMARY_SEED,
     target_steps: Annotated[
@@ -318,6 +329,7 @@ def pilot(
         train_parquet=train_parquet,
         val_parquet=val_parquet,
         model_id_or_path=model_id,
+        metrics_path=metrics_path,
         seed=seed,
         target_steps=target_steps,
         data_fraction=data_fraction,
@@ -337,7 +349,7 @@ def pilot(
 @app.command("train")
 def train(
     model_type: Annotated[
-        str, typer.Option(..., help="Model arm to train: m3 (standard FT), m4 (neutral), or m5")
+        ModelArm, typer.Option(..., help="Model arm to train: m3 (standard FT), m4 (neutral), m5")
     ],
     output_dir: Annotated[
         Path, typer.Option(..., help="Output directory for epoch checkpoints and metrics")
@@ -348,6 +360,10 @@ def train(
     val_parquet: Annotated[
         Path, typer.Option(..., help="Stage 2 val Parquet (CoT for m3/m5, neutral for m4)")
     ],
+    metrics_path: Annotated[
+        Path | None,
+        typer.Option(help="Optional JSONL path for train_metrics (defaults to output_dir)"),
+    ] = None,
     val_prompts_parquet: Annotated[
         Path | None,
         typer.Option(help="Optional stage2_val_prompts.parquet for epoch dev-EM checks"),
@@ -422,17 +438,12 @@ def train(
     dev_em_loop_k: Annotated[int, typer.Option(help="Loop depth k for looped dev-EM check")] = 3,
 ) -> None:
     """Run matched Stage 4 full fine-tuning for M3, M4, or M5 with Drive-safe resume."""
-    normalized = model_type.strip().lower()
-    if normalized not in VALID_MODEL_TYPES:
-        raise typer.BadParameter(
-            f"Unsupported --model-type {model_type!r}; expected one of {VALID_MODEL_TYPES}."
-        )
-    typed_model: ModelType = "m3" if normalized == "m3" else ("m4" if normalized == "m4" else "m5")
     cfg = TrainingConfig(
-        model_type=typed_model,
+        model_type=model_type.value,
         output_dir=output_dir,
         train_parquet=train_parquet,
         val_parquet=val_parquet,
+        metrics_path=metrics_path,
         val_prompts_parquet=val_prompts_parquet,
         model_id_or_path=model_id,
         seed=seed,

@@ -28,17 +28,20 @@ TRAIN_METRICS_FILENAME = "train_metrics.jsonl"
 
 @dataclass
 class TrainingResumeState:
-    """Exact progress cursor and RNG snapshots required for deterministic checkpoint resume."""
+    """Exact progress cursor and telemetry required for deterministic checkpoint resume."""
 
     model_type: str
     seed: int
     epoch: int
-    next_microbatch_idx: int
+    next_step_in_epoch: int
     global_step: int
     total_steps: int
     supervised_tokens_seen: int
     cumulative_k_counts: dict[str, int] = field(default_factory=dict)
     grad_norms_history: list[float] = field(default_factory=list)
+    had_non_finite: bool = False
+    latest_val_metrics: dict[str, Any] = field(default_factory=dict)
+    epoch_val_history: list[dict[str, Any]] = field(default_factory=list)
 
 
 class MetricsLogger:
@@ -68,12 +71,8 @@ class MetricsLogger:
         return records
 
 
-def capture_rng_states(
-    *,
-    k_sampler_rng: random.Random,
-    shuffle_rng: random.Random,
-) -> dict[str, Any]:
-    """Capture Python, NumPy, PyTorch CPU/CUDA, and dedicated trainer RNG states."""
+def capture_rng_states(*, k_sampler_rng: random.Random) -> dict[str, Any]:
+    """Capture Python, NumPy, PyTorch CPU/CUDA, and dedicated loop-`k` RNG states."""
     cuda_states: list[torch.Tensor] | None = None
     if torch.cuda.is_available():
         cuda_states = [s.detach().cpu() for s in torch.cuda.get_rng_state_all()]
@@ -83,7 +82,6 @@ def capture_rng_states(
         "torch_cpu": torch.get_rng_state().detach().cpu(),
         "torch_cuda": cuda_states,
         "k_sampler_rng": k_sampler_rng.getstate(),
-        "shuffle_rng": shuffle_rng.getstate(),
     }
 
 
@@ -91,7 +89,6 @@ def restore_rng_states(
     rng_bundle: dict[str, Any],
     *,
     k_sampler_rng: random.Random,
-    shuffle_rng: random.Random,
 ) -> None:
     """Restore all captured RNG states in place."""
     random.setstate(rng_bundle["python_random"])
@@ -103,7 +100,6 @@ def restore_rng_states(
     if cuda_states is not None and torch.cuda.is_available():
         torch.cuda.set_rng_state_all([s.to(dtype=torch.uint8, device="cpu") for s in cuda_states])
     k_sampler_rng.setstate(rng_bundle["k_sampler_rng"])
-    shuffle_rng.setstate(rng_bundle["shuffle_rng"])
 
 
 def _save_model_weights(
@@ -147,7 +143,6 @@ def save_checkpoint(
     optimizer: Optimizer | None = None,
     scheduler: LRScheduler | None = None,
     k_sampler_rng: random.Random | None = None,
-    shuffle_rng: random.Random | None = None,
     tokenizer: Any | None = None,
     val_metrics: dict[str, Any] | None = None,
     include_resume_state: bool = True,
@@ -174,18 +169,13 @@ def save_checkpoint(
                 raise ValueError(
                     "optimizer and scheduler are required when include_resume_state=True"
                 )
-            if k_sampler_rng is None or shuffle_rng is None:
-                raise ValueError(
-                    "k_sampler_rng and shuffle_rng are required when include_resume_state=True"
-                )
+            if k_sampler_rng is None:
+                raise ValueError("k_sampler_rng is required when include_resume_state=True")
             payload: dict[str, Any] = {
                 "resume_state": asdict(resume_state),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scheduler_state_dict": scheduler.state_dict(),
-                "rng_states": capture_rng_states(
-                    k_sampler_rng=k_sampler_rng,
-                    shuffle_rng=shuffle_rng,
-                ),
+                "rng_states": capture_rng_states(k_sampler_rng=k_sampler_rng),
             }
             torch.save(payload, stage_dir / RESUME_STATE_FILENAME)
 
@@ -218,11 +208,16 @@ def find_latest_resume_checkpoint(output_dir: Path) -> Path | None:
 
 
 def _move_optimizer_state_to_device(optimizer: Optimizer, device: torch.device) -> None:
+    """Move optimizer state tensors to `device`, preserving PyTorch AdamW CPU scalar `step`."""
     for state in optimizer.state.values():
         if not isinstance(state, dict):
             continue
         for key, val in list(state.items()):
-            if isinstance(val, torch.Tensor):
+            if not isinstance(val, torch.Tensor):
+                continue
+            if key == "step" and val.ndim == 0:
+                state[key] = val.to(device="cpu")
+            else:
                 state[key] = val.to(device=device)
 
 
@@ -233,7 +228,6 @@ def load_resume_checkpoint(
     optimizer: Optimizer,
     scheduler: LRScheduler,
     k_sampler_rng: random.Random,
-    shuffle_rng: random.Random,
     device: torch.device,
 ) -> TrainingResumeState:
     """Restore model weights, stabilizers, optimizer, scheduler, and exact RNG states."""
@@ -241,7 +235,7 @@ def load_resume_checkpoint(
     if not resume_file.exists():
         raise FileNotFoundError(f"Missing resume state file: {resume_file}")
 
-    # Load model weights & stabilizers into the live model instance so optimizer param refs survive
+    # Load model weights & stabilizers into live instance so optimizer parameter refs survive
     if isinstance(model, LoopedOLMo2):
         reloaded = LoopedOLMo2.from_pretrained(
             checkpoint_dir,
@@ -268,18 +262,14 @@ def load_resume_checkpoint(
     optimizer.load_state_dict(payload["optimizer_state_dict"])
     _move_optimizer_state_to_device(optimizer, device)
     scheduler.load_state_dict(payload["scheduler_state_dict"])
-    restore_rng_states(
-        payload["rng_states"],
-        k_sampler_rng=k_sampler_rng,
-        shuffle_rng=shuffle_rng,
-    )
+    restore_rng_states(payload["rng_states"], k_sampler_rng=k_sampler_rng)
 
     raw_state = payload["resume_state"]
     return TrainingResumeState(
         model_type=str(raw_state["model_type"]),
         seed=int(raw_state["seed"]),
         epoch=int(raw_state["epoch"]),
-        next_microbatch_idx=int(raw_state["next_microbatch_idx"]),
+        next_step_in_epoch=int(raw_state["next_step_in_epoch"]),
         global_step=int(raw_state["global_step"]),
         total_steps=int(raw_state["total_steps"]),
         supervised_tokens_seen=int(raw_state["supervised_tokens_seen"]),
@@ -287,4 +277,7 @@ def load_resume_checkpoint(
             str(k): int(v) for k, v in raw_state.get("cumulative_k_counts", {}).items()
         },
         grad_norms_history=[float(x) for x in raw_state.get("grad_norms_history", [])],
+        had_non_finite=bool(raw_state.get("had_non_finite", False)),
+        latest_val_metrics=dict(raw_state.get("latest_val_metrics", {})),
+        epoch_val_history=list(raw_state.get("epoch_val_history", [])),
     )

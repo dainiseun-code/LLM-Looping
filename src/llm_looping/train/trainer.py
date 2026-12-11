@@ -46,12 +46,14 @@ from llm_looping.config import (
     STAGE4_NUM_EPOCHS,
     STAGE4_PRIMARY_SEED,
     STAGE4_TRAIN_LOOP_KS,
+    STAGE4_VAL_EVERY_EPOCHS,
     STAGE4_WARMUP_RATIO,
     STAGE4_WEIGHT_DECAY,
 )
 from llm_looping.data.cot_gen import EncodingTokenizer, atomic_write_json, tokenize_sft_example
 from llm_looping.data.neutral_match import build_neutral_labels
 from llm_looping.data.parsing import extract_final_answer, score_prediction, truncate_at_stop
+from llm_looping.data.prompts import STOP_SEQUENCES
 from llm_looping.models.kv_cache import PerLoopKVCache
 from llm_looping.models.looped_olmo2 import LoopedOLMo2, LoopPartition
 from llm_looping.train.checkpointing import (
@@ -95,6 +97,15 @@ class Stage4DatasetStats:
 
 
 @dataclass(frozen=True)
+class _TrainRunResult:
+    """Internal typed result returned by `_train_with_loaded_components`."""
+
+    summary: dict[str, Any]
+    grad_norms: list[float]
+    warmup_steps: int
+
+
+@dataclass(frozen=True)
 class TrainingConfig:
     """Matched Stage 4 training & Milestone 3.5 pilot hyperparameters."""
 
@@ -103,6 +114,7 @@ class TrainingConfig:
     train_parquet: Path
     val_parquet: Path
     model_id_or_path: str = BASE_1B_ID
+    metrics_path: Path | None = None
     val_prompts_parquet: Path | None = None
     seed: int = STAGE4_PRIMARY_SEED
     num_epochs: int = STAGE4_NUM_EPOCHS
@@ -119,6 +131,7 @@ class TrainingConfig:
     min_lr_ratio: float = STAGE4_MIN_LR_RATIO
     max_grad_norm: float = STAGE4_MAX_GRAD_NORM
     train_loop_ks: tuple[int, ...] = STAGE4_TRAIN_LOOP_KS
+    val_every_epochs: float = STAGE4_VAL_EVERY_EPOCHS
     bf16: bool = True
     use_8bit_adam: bool | None = None
     gradient_checkpointing: bool = True
@@ -142,6 +155,34 @@ def _count_shifted_supervised(labels: Sequence[int]) -> int:
     return sum(1 for tok in labels[1:] if tok != -100)
 
 
+def _truncate_and_build_example(
+    *,
+    item_id: str,
+    input_ids: list[int],
+    labels: list[int],
+    prompt_len: int,
+    max_seq_len: int,
+    stratum: str,
+) -> tuple[Stage4Example | None, bool]:
+    """Truncate `(input_ids, labels)` to `max_seq_len` and drop zero-supervised rows."""
+    was_truncated = len(input_ids) > max_seq_len
+    if was_truncated:
+        input_ids = input_ids[:max_seq_len]
+        labels = labels[:max_seq_len]
+    sup_count = _count_shifted_supervised(labels)
+    if sup_count == 0:
+        return None, was_truncated
+    example = Stage4Example(
+        item_id=item_id,
+        input_ids=tuple(int(t) for t in input_ids),
+        labels=tuple(int(t) for t in labels),
+        prompt_tokens=min(prompt_len, len(input_ids)),
+        supervised_tokens=sup_count,
+        stratum=stratum,
+    )
+    return example, was_truncated
+
+
 def load_stage4_examples(
     parquet_path: Path,
     *,
@@ -156,6 +197,8 @@ def load_stage4_examples(
         )
     if max_seq_len < 2:
         raise ValueError(f"max_seq_len must be >= 2, got {max_seq_len}")
+    if model_type in ("m3", "m5") and tokenizer is None:
+        raise ValueError(f"tokenizer is required when loading CoT dataset for {model_type!r}")
 
     df = pl.read_parquet(parquet_path)
     examples: list[Stage4Example] = []
@@ -164,68 +207,42 @@ def load_stage4_examples(
     total_tokens = 0
     supervised_tokens = 0
 
-    if model_type in ("m3", "m5"):
-        if tokenizer is None:
-            raise ValueError(f"tokenizer is required when loading CoT dataset for {model_type!r}")
-        for row in df.iter_rows(named=True):
-            prompt_text = str(row["prompt_text"])
-            completion_text = str(row["completion_text"])
-            input_ids, prompt_len, _ = tokenize_sft_example(
-                prompt_text,
-                completion_text,
+    for row in df.iter_rows(named=True):
+        if model_type in ("m3", "m5"):
+            assert tokenizer is not None
+            raw_ids, prompt_len, _ = tokenize_sft_example(
+                str(row["prompt_text"]),
+                str(row["completion_text"]),
                 tokenizer,
                 append_eos=True,
             )
-            labels = [-100] * prompt_len + list(input_ids[prompt_len:])
-            if len(input_ids) > max_seq_len:
-                truncated_rows += 1
-                input_ids = input_ids[:max_seq_len]
-                labels = labels[:max_seq_len]
-            sup_count = _count_shifted_supervised(labels)
-            if sup_count == 0:
-                dropped_zero += 1
-                continue
+            labels = [-100] * prompt_len + list(raw_ids[prompt_len:])
             bench = str(row.get("benchmark", "cot"))
             depth = row.get("rule_depth")
             y_true = str(row.get("y_true", ""))
             stratum = f"{bench}:d{depth}:{y_true}" if depth is not None else f"{bench}:{y_true}"
-            examples.append(
-                Stage4Example(
-                    item_id=str(row["item_id"]),
-                    input_ids=tuple(int(t) for t in input_ids),
-                    labels=tuple(int(t) for t in labels),
-                    prompt_tokens=min(prompt_len, len(input_ids)),
-                    supervised_tokens=sup_count,
-                    stratum=stratum,
-                )
-            )
-            total_tokens += len(input_ids)
-            supervised_tokens += sup_count
-    else:
-        for row in df.iter_rows(named=True):
+        else:
             raw_ids = [int(t) for t in row["input_ids"]]
             prompt_len = int(row["prompt_tokens"])
             labels = build_neutral_labels(raw_ids, prompt_len)
-            if len(raw_ids) > max_seq_len:
-                truncated_rows += 1
-                raw_ids = raw_ids[:max_seq_len]
-                labels = labels[:max_seq_len]
-            sup_count = _count_shifted_supervised(labels)
-            if sup_count == 0:
-                dropped_zero += 1
-                continue
-            examples.append(
-                Stage4Example(
-                    item_id=str(row["item_id"]),
-                    input_ids=tuple(raw_ids),
-                    labels=tuple(labels),
-                    prompt_tokens=min(prompt_len, len(raw_ids)),
-                    supervised_tokens=sup_count,
-                    stratum="neutral",
-                )
-            )
-            total_tokens += len(raw_ids)
-            supervised_tokens += sup_count
+            stratum = "neutral"
+
+        example, was_truncated = _truncate_and_build_example(
+            item_id=str(row["item_id"]),
+            input_ids=raw_ids,
+            labels=labels,
+            prompt_len=prompt_len,
+            max_seq_len=max_seq_len,
+            stratum=stratum,
+        )
+        if was_truncated:
+            truncated_rows += 1
+        if example is None:
+            dropped_zero += 1
+            continue
+        examples.append(example)
+        total_tokens += len(example.input_ids)
+        supervised_tokens += example.supervised_tokens
 
     stats = Stage4DatasetStats(
         total_rows_read=df.height,
@@ -470,7 +487,7 @@ def compute_supervised_loss(
     logits: torch.Tensor,
     labels: torch.Tensor,
 ) -> tuple[torch.Tensor, float, int]:
-    """Compute fp32 shifted cross-entropy over non-`-100` tokens, safe when 0 tokens are valid."""
+    """Compute fp32 shifted CE sum and valid count over non-`-100` tokens (safe at 0 tokens)."""
     shift_logits = logits[:, :-1, :].float().contiguous()
     shift_labels = labels[:, 1:].contiguous()
     valid_count = int((shift_labels != -100).sum().item())
@@ -483,8 +500,7 @@ def compute_supervised_loss(
         ignore_index=-100,
         reduction="sum",
     )
-    mean_loss = loss_sum / float(valid_count)
-    return mean_loss, float(loss_sum.detach().item()), valid_count
+    return loss_sum, float(loss_sum.detach().item()), valid_count
 
 
 def _autocast_context(device: torch.device, bf16: bool) -> contextlib.AbstractContextManager[Any]:
@@ -503,6 +519,7 @@ def _forward_model(
     num_loops: int,
     capture_hidden_norm: bool = False,
 ) -> tuple[torch.Tensor, float, int, float | None]:
+    """Run forward pass and return `(loss_sum_tensor, loss_sum_float, valid_tokens, h1_norm)`."""
     hidden_norm: float | None = None
     if isinstance(model, LoopedOLMo2):
         out = model(
@@ -531,8 +548,8 @@ def _forward_model(
     else:
         raise TypeError(f"Unsupported model class: {type(model).__name__}")
 
-    loss, loss_sum, valid_tokens = compute_supervised_loss(logits, labels)
-    return loss, loss_sum, valid_tokens, hidden_norm
+    loss_sum_t, loss_sum_val, valid_tokens = compute_supervised_loss(logits, labels)
+    return loss_sum_t, loss_sum_val, valid_tokens, hidden_norm
 
 
 def _extract_group_lrs(optimizer: Optimizer) -> dict[str, float | None]:
@@ -634,51 +651,56 @@ def _greedy_generate_single(
     device: torch.device,
     bf16: bool,
     num_loops: int,
+    tokenizer: Any | None = None,
+    stop_sequences: Sequence[str] = (),
 ) -> list[int]:
-    """Deterministic single-item greedy decoding supporting both LoopedOLMo2 and base OLMo-2."""
+    """Deterministic single-item greedy decoding with KV cache and optional stop strings."""
     if not prompt_ids:
         return []
+    is_looped = isinstance(model, LoopedOLMo2)
+    if not is_looped and not isinstance(model, Olmo2ForCausalLM):
+        raise TypeError(f"Unsupported model class for greedy generation: {type(model).__name__}")
+
+    kv_cache: Any = PerLoopKVCache() if is_looped else None
+    cache_kwarg = (
+        "cache"
+        if not is_looped and "cache" in inspect.signature(model.forward).parameters
+        else "past_key_values"
+    )
     generated: list[int] = []
     cur_ids = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
 
-    if isinstance(model, LoopedOLMo2):
-        kv_cache = PerLoopKVCache()
-        for _ in range(max_new_tokens):
-            with _autocast_context(device, bf16):
+    for _ in range(max_new_tokens):
+        with _autocast_context(device, bf16):
+            if is_looped:
                 out = model(
                     input_ids=cur_ids,
                     num_loops=num_loops,
                     kv_cache=kv_cache,
                     use_cache=True,
                 )
-            next_tok = int(out.logits[0, -1].argmax(dim=-1).item())
-            if eos_token_id is not None and next_tok == eos_token_id:
-                break
-            generated.append(next_tok)
-            cur_ids = torch.tensor([[next_tok]], dtype=torch.long, device=device)
-        return generated
-
-    if isinstance(model, Olmo2ForCausalLM):
-        sig_params = inspect.signature(model.forward).parameters
-        cache_kwarg = "cache" if "cache" in sig_params else "past_key_values"
-        past_cache: Any = None
-        for _ in range(max_new_tokens):
-            fwd_kwargs: dict[str, Any] = {"input_ids": cur_ids, "use_cache": True}
-            if past_cache is not None:
-                fwd_kwargs[cache_kwarg] = past_cache
-            with _autocast_context(device, bf16):
+                logits = out.logits
+            else:
+                fwd_kwargs: dict[str, Any] = {"input_ids": cur_ids, "use_cache": True}
+                if kv_cache is not None:
+                    fwd_kwargs[cache_kwarg] = kv_cache
                 base_out = model(**fwd_kwargs)
-            past_cache = getattr(base_out, "past_key_values", None)
-            if past_cache is None:
-                past_cache = getattr(base_out, "cache", None)
-            next_tok = int(base_out.logits[0, -1].argmax(dim=-1).item())
-            if eos_token_id is not None and next_tok == eos_token_id:
-                break
-            generated.append(next_tok)
-            cur_ids = torch.tensor([[next_tok]], dtype=torch.long, device=device)
-        return generated
+                kv_cache = getattr(base_out, "past_key_values", None)
+                if kv_cache is None:
+                    kv_cache = getattr(base_out, "cache", None)
+                logits = base_out.logits
 
-    raise TypeError(f"Unsupported model class for greedy generation: {type(model).__name__}")
+        next_tok = int(logits[0, -1].argmax(dim=-1).item())
+        if eos_token_id is not None and next_tok == eos_token_id:
+            break
+        generated.append(next_tok)
+        if stop_sequences and tokenizer is not None:
+            decoded_tail = str(tokenizer.decode(generated[-16:], skip_special_tokens=True))
+            if any(stop in decoded_tail for stop in stop_sequences):
+                break
+        cur_ids = torch.tensor([[next_tok]], dtype=torch.long, device=device)
+
+    return generated
 
 
 def evaluate_dev_exact_match(
@@ -704,7 +726,6 @@ def evaluate_dev_exact_match(
     apply_stop = model_type == "m4"
     effective_k = loop_k if isinstance(model, LoopedOLMo2) else 1
 
-    # Stratified subsample across benchmarks if max_items < df.height
     rows = df.to_dicts()
     if max_items > 0 and max_items < len(rows):
         by_bench: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -725,6 +746,7 @@ def evaluate_dev_exact_match(
     by_bench_correct: dict[str, int] = defaultdict(int)
     by_bench_total: dict[str, int] = defaultdict(int)
     parse_fails = 0
+    stop_seqs: Sequence[str] = STOP_SEQUENCES if apply_stop else ()
 
     try:
         with torch.no_grad():
@@ -739,6 +761,8 @@ def evaluate_dev_exact_match(
                     device=device,
                     bf16=bf16,
                     num_loops=effective_k,
+                    tokenizer=tokenizer,
+                    stop_sequences=stop_seqs,
                 )
                 raw_text = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
                 clipped = truncate_at_stop(raw_text) if apply_stop else raw_text
@@ -792,6 +816,20 @@ def _iter_epoch_step_windows(
         microbatches[start : start + grad_accum_steps]
         for start in range(0, len(microbatches), grad_accum_steps)
     ]
+
+
+def _compute_mid_epoch_val_steps(steps_in_epoch: int, val_every_epochs: float) -> set[int]:
+    """Return 1-indexed intra-epoch step counts where intermediate validation should run."""
+    if steps_in_epoch <= 1 or val_every_epochs <= 0.0 or val_every_epochs >= 1.0:
+        return set()
+    targets: set[int] = set()
+    frac = val_every_epochs
+    while frac < 1.0 - 1e-9:
+        step_pos = round(frac * steps_in_epoch)
+        if 1 <= step_pos < steps_in_epoch:
+            targets.add(step_pos)
+        frac += val_every_epochs
+    return targets
 
 
 def _seed_everything(seed: int) -> None:
@@ -911,9 +949,11 @@ def _train_with_loaded_components(
     val_examples: Sequence[Stage4Example],
     val_stats: Stage4DatasetStats,
     device: torch.device,
-) -> dict[str, Any]:
+) -> _TrainRunResult:
     if not train_examples:
         raise ValueError("Training dataset is empty after max_seq_len filtering.")
+    if cfg.run_dev_em and cfg.val_prompts_parquet is None:
+        raise ValueError("run_dev_em=True requires val_prompts_parquet to be set.")
 
     pad_token_id = int(
         getattr(tokenizer, "pad_token_id", None)
@@ -936,7 +976,6 @@ def _train_with_loaded_components(
 
     _seed_everything(cfg.seed)
     k_sampler_rng = random.Random(cfg.seed + 17)
-    shuffle_rng = random.Random(cfg.seed + 31)
 
     optimizer = build_optimizer(
         model,
@@ -956,7 +995,12 @@ def _train_with_loaded_components(
     )
 
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
-    metrics_logger = MetricsLogger(cfg.output_dir / TRAIN_METRICS_FILENAME)
+    resolved_metrics_path = (
+        cfg.metrics_path
+        if cfg.metrics_path is not None
+        else (cfg.output_dir / TRAIN_METRICS_FILENAME)
+    )
+    metrics_logger = MetricsLogger(resolved_metrics_path)
 
     start_epoch = 0
     start_step_in_epoch = 0
@@ -966,6 +1010,9 @@ def _train_with_loaded_components(
         {str(k): 0 for k in cfg.train_loop_ks} if is_looped else {"1": 0}
     )
     grad_norms_history: list[float] = []
+    had_non_finite = False
+    latest_val_metrics: dict[str, Any] = {}
+    epoch_val_history: list[dict[str, Any]] = []
     resumed_from: str | None = None
 
     if cfg.resume:
@@ -977,26 +1024,38 @@ def _train_with_loaded_components(
                 optimizer=optimizer,
                 scheduler=scheduler,
                 k_sampler_rng=k_sampler_rng,
-                shuffle_rng=shuffle_rng,
                 device=device,
             )
+            if loaded_state.model_type != cfg.model_type:
+                raise ValueError(
+                    f"Resume checkpoint model_type={loaded_state.model_type!r} != "
+                    f"configured {cfg.model_type!r}"
+                )
+            if loaded_state.seed != cfg.seed:
+                raise ValueError(
+                    f"Resume checkpoint seed={loaded_state.seed} != configured {cfg.seed}"
+                )
+            if loaded_state.total_steps != schedule_total_steps:
+                raise ValueError(
+                    f"Resume checkpoint total_steps={loaded_state.total_steps} != "
+                    f"configured schedule_total_steps={schedule_total_steps}"
+                )
             start_epoch = loaded_state.epoch
-            start_step_in_epoch = loaded_state.next_microbatch_idx
+            start_step_in_epoch = loaded_state.next_step_in_epoch
             global_step = loaded_state.global_step
             supervised_tokens_seen = loaded_state.supervised_tokens_seen
             cumulative_k_counts.update(loaded_state.cumulative_k_counts)
             grad_norms_history = list(loaded_state.grad_norms_history)
+            had_non_finite = loaded_state.had_non_finite
+            latest_val_metrics = dict(loaded_state.latest_val_metrics)
+            epoch_val_history = list(loaded_state.epoch_val_history)
             resumed_from = str(resume_dir)
 
-    latest_val_metrics: dict[str, Any] = {}
-    epoch_val_history: list[dict[str, Any]] = []
-    had_non_finite = False
-
-    # Windowed train-loss accumulators for train_metrics.jsonl
+    # Exact token-weighted windowed train-loss accumulators
     win_loss_sum = 0.0
-    win_loss_count = 0
+    win_valid_tokens = 0
     win_k_loss_sum: dict[int, float] = defaultdict(float)
-    win_k_loss_count: dict[int, int] = defaultdict(int)
+    win_k_valid_tokens: dict[int, int] = defaultdict(int)
     win_k_counts: dict[str, int] = defaultdict(int)
 
     def _make_state(ep: int, next_step_idx: int) -> TrainingResumeState:
@@ -1004,12 +1063,28 @@ def _train_with_loaded_components(
             model_type=cfg.model_type,
             seed=cfg.seed,
             epoch=ep,
-            next_microbatch_idx=next_step_idx,
+            next_step_in_epoch=next_step_idx,
             global_step=global_step,
             total_steps=schedule_total_steps,
             supervised_tokens_seen=supervised_tokens_seen,
             cumulative_k_counts=dict(cumulative_k_counts),
             grad_norms_history=list(grad_norms_history),
+            had_non_finite=had_non_finite,
+            latest_val_metrics=dict(latest_val_metrics),
+            epoch_val_history=list(epoch_val_history),
+        )
+
+    def _save_latest_checkpoint(ep: int, next_step_idx: int) -> None:
+        save_checkpoint(
+            checkpoint_dir=cfg.output_dir / LATEST_CHECKPOINT_DIRNAME,
+            model=model,
+            resume_state=_make_state(ep, next_step_idx),
+            optimizer=optimizer,
+            scheduler=scheduler,
+            k_sampler_rng=k_sampler_rng,
+            tokenizer=tokenizer,
+            val_metrics=latest_val_metrics or None,
+            include_resume_state=True,
         )
 
     def _run_val_and_log(
@@ -1076,7 +1151,7 @@ def _train_with_loaded_components(
         step_offset = start_step_in_epoch if epoch_idx == start_epoch else 0
         if step_offset >= len(windows):
             continue
-        half_epoch_step_idx = len(windows) // 2
+        mid_epoch_val_steps = _compute_mid_epoch_val_steps(len(windows), cfg.val_every_epochs)
 
         for win_idx in range(step_offset, len(windows)):
             if global_step >= target_stop_step:
@@ -1084,8 +1159,8 @@ def _train_with_loaded_components(
                 break
 
             window = windows[win_idx]
+            window_valid_tokens = sum(ex.supervised_tokens for mb in window for ex in mb)
             optimizer.zero_grad(set_to_none=True)
-            accum_denom = float(len(window))
             should_log_step = (global_step + 1) % max(1, cfg.log_every_steps) == 0 or (
                 global_step + 1
             ) == target_stop_step
@@ -1102,7 +1177,7 @@ def _train_with_loaded_components(
                 )
                 capture_h = is_looped and should_log_step and mb_idx == len(window) - 1
                 with _autocast_context(device, cfg.bf16):
-                    mb_loss, _, mb_valid, h_norm = _forward_model(
+                    mb_loss_sum_t, mb_loss_sum_val, mb_valid, h_norm = _forward_model(
                         model,
                         input_ids=input_ids,
                         attention_mask=attn_mask,
@@ -1114,15 +1189,15 @@ def _train_with_loaded_components(
                 if h_norm is not None:
                     step_hidden_norm = h_norm
 
-                if mb_valid > 0:
-                    loss_val = float(mb_loss.detach().item())
-                    if not math.isfinite(loss_val):
+                if mb_valid > 0 and window_valid_tokens > 0:
+                    if not math.isfinite(mb_loss_sum_val):
                         had_non_finite = True
-                    (mb_loss / accum_denom).backward()
-                    win_loss_sum += loss_val
-                    win_loss_count += 1
-                    win_k_loss_sum[k] += loss_val
-                    win_k_loss_count[k] += 1
+                    # Exact token-weighted effective-batch CE: sum(loss_i) / sum(valid_tokens_i)
+                    (mb_loss_sum_t / float(window_valid_tokens)).backward()
+                    win_loss_sum += mb_loss_sum_val
+                    win_valid_tokens += mb_valid
+                    win_k_loss_sum[k] += mb_loss_sum_val
+                    win_k_valid_tokens[k] += mb_valid
                     supervised_tokens_seen += mb_valid
 
                 k_key = str(k)
@@ -1153,21 +1228,23 @@ def _train_with_loaded_components(
                     "epoch": epoch_idx + 1,
                     "epoch_fraction": round(epoch_fraction, 4),
                     "train_loss": (
-                        win_loss_sum / float(win_loss_count) if win_loss_count > 0 else float("nan")
+                        win_loss_sum / float(win_valid_tokens)
+                        if win_valid_tokens > 0
+                        else float("nan")
                     ),
                     "train_loss_k1": (
-                        win_k_loss_sum[1] / float(win_k_loss_count[1])
-                        if win_k_loss_count[1] > 0
+                        win_k_loss_sum[1] / float(win_k_valid_tokens[1])
+                        if win_k_valid_tokens[1] > 0
                         else None
                     ),
                     "train_loss_k2": (
-                        win_k_loss_sum[2] / float(win_k_loss_count[2])
-                        if win_k_loss_count[2] > 0
+                        win_k_loss_sum[2] / float(win_k_valid_tokens[2])
+                        if win_k_valid_tokens[2] > 0
                         else None
                     ),
                     "train_loss_k3": (
-                        win_k_loss_sum[3] / float(win_k_loss_count[3])
-                        if win_k_loss_count[3] > 0
+                        win_k_loss_sum[3] / float(win_k_valid_tokens[3])
+                        if win_k_valid_tokens[3] > 0
                         else None
                     ),
                     "grad_norm": grad_norm_val,
@@ -1180,20 +1257,16 @@ def _train_with_loaded_components(
                     train_rec.update(model.stabilizer_stats(hidden_norm=step_hidden_norm))
                 metrics_logger.log(train_rec)
                 win_loss_sum = 0.0
-                win_loss_count = 0
+                win_valid_tokens = 0
                 win_k_loss_sum.clear()
-                win_k_loss_count.clear()
+                win_k_valid_tokens.clear()
                 win_k_counts.clear()
 
             is_epoch_end = (win_idx + 1) == len(windows)
-            is_half_epoch = (
-                half_epoch_step_idx > 0
-                and (win_idx + 1) == half_epoch_step_idx
-                and not is_epoch_end
-            )
+            is_mid_epoch_val = (win_idx + 1) in mid_epoch_val_steps and not is_epoch_end
             is_final_target = global_step >= target_stop_step
 
-            if is_half_epoch and not is_final_target:
+            if is_mid_epoch_val and not is_final_target:
                 latest_val_metrics = _run_val_and_log(
                     epoch_idx + 1,
                     epoch_fraction,
@@ -1216,18 +1289,7 @@ def _train_with_loaded_components(
                         val_metrics=latest_val_metrics,
                         include_resume_state=False,
                     )
-                save_checkpoint(
-                    checkpoint_dir=cfg.output_dir / LATEST_CHECKPOINT_DIRNAME,
-                    model=model,
-                    resume_state=_make_state(next_ep, next_win),
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    k_sampler_rng=k_sampler_rng,
-                    shuffle_rng=shuffle_rng,
-                    tokenizer=tokenizer,
-                    val_metrics=latest_val_metrics,
-                    include_resume_state=True,
-                )
+                _save_latest_checkpoint(next_ep, next_win)
             elif is_final_target or (
                 cfg.save_every_steps > 0 and global_step % cfg.save_every_steps == 0
             ):
@@ -1237,18 +1299,7 @@ def _train_with_loaded_components(
                         epoch_fraction,
                         include_dev_em=False,
                     )
-                save_checkpoint(
-                    checkpoint_dir=cfg.output_dir / LATEST_CHECKPOINT_DIRNAME,
-                    model=model,
-                    resume_state=_make_state(next_ep, next_win),
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    k_sampler_rng=k_sampler_rng,
-                    shuffle_rng=shuffle_rng,
-                    tokenizer=tokenizer,
-                    val_metrics=latest_val_metrics or None,
-                    include_resume_state=True,
-                )
+                _save_latest_checkpoint(next_ep, next_win)
 
             if is_final_target:
                 stop_requested = True
@@ -1286,18 +1337,19 @@ def _train_with_loaded_components(
         "epoch_val_history": epoch_val_history,
         "grad_norms_count": len(grad_norms_history),
         "grad_norms_max": max(grad_norms_history) if grad_norms_history else 0.0,
-        "metrics_jsonl": str(cfg.output_dir / TRAIN_METRICS_FILENAME),
+        "metrics_jsonl": str(resolved_metrics_path),
     }
     atomic_write_json(summary, cfg.output_dir / TRAIN_SUMMARY_FILENAME)
-    return {
-        "summary": summary,
-        "grad_norms": grad_norms_history,
-        "warmup_steps": (
-            max(1, round(schedule_total_steps * cfg.warmup_ratio))
-            if schedule_total_steps > 1 and cfg.warmup_ratio > 0.0
-            else 0
-        ),
-    }
+    warmup_steps = (
+        max(1, round(schedule_total_steps * cfg.warmup_ratio))
+        if schedule_total_steps > 1 and cfg.warmup_ratio > 0.0
+        else 0
+    )
+    return _TrainRunResult(
+        summary=summary,
+        grad_norms=grad_norms_history,
+        warmup_steps=warmup_steps,
+    )
 
 
 def run_training(
@@ -1314,7 +1366,10 @@ def run_training(
         else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     )
     resolved_tokenizer = tokenizer
-    if resolved_tokenizer is None and (cfg.model_type in ("m3", "m5") or cfg.run_dev_em):
+    # Load tokenizer for all arms (including M4) so saved epoch checkpoints carry tokenizer files
+    if resolved_tokenizer is None and (
+        model is None or cfg.model_type in ("m3", "m5") or cfg.run_dev_em
+    ):
         resolved_tokenizer = AutoTokenizer.from_pretrained(cfg.model_id_or_path)
 
     train_examples, train_stats = load_stage4_examples(
@@ -1343,7 +1398,7 @@ def run_training(
         val_stats=val_stats,
         device=resolved_device,
     )
-    return cast(dict[str, Any], result["summary"])
+    return result.summary
 
 
 def run_stabilizer_pilot(
@@ -1352,6 +1407,7 @@ def run_stabilizer_pilot(
     train_parquet: Path,
     val_parquet: Path,
     model_id_or_path: str = BASE_1B_ID,
+    metrics_path: Path | None = None,
     seed: int = STAGE4_PRIMARY_SEED,
     target_steps: int = PILOT_TARGET_STEPS,
     data_fraction: float = PILOT_DATA_FRACTION,
@@ -1425,6 +1481,7 @@ def run_stabilizer_pilot(
         train_parquet=train_parquet,
         val_parquet=val_parquet,
         model_id_or_path=model_id_or_path,
+        metrics_path=metrics_path,
         seed=seed,
         num_epochs=pilot_epochs,
         max_seq_len=max_seq_len,
@@ -1455,11 +1512,11 @@ def run_stabilizer_pilot(
         val_stats=val_stats,
         device=resolved_device,
     )
-    summary = cast(dict[str, Any], result["summary"])
+    summary = result.summary
     gate_report = evaluate_pilot_gates(
         final_val_metrics=cast(dict[str, Any], summary["final_val_metrics"]),
-        grad_norms=cast(list[float], result["grad_norms"]),
-        warmup_steps=int(result["warmup_steps"]),
+        grad_norms=result.grad_norms,
+        warmup_steps=result.warmup_steps,
         had_non_finite=bool(summary["had_non_finite"]),
     )
     report: dict[str, Any] = {

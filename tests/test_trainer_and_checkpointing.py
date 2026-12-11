@@ -312,9 +312,7 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
     opt_a.zero_grad()
 
     k_rng_a = random.Random(101)
-    shuf_rng_a = random.Random(202)
     _ = [k_rng_a.choice((1, 2, 3)) for _ in range(5)]
-    _ = shuf_rng_a.random()
     random.seed(303)
     np.random.seed(404)
     torch.manual_seed(505)
@@ -323,12 +321,15 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
         model_type="m5",
         seed=42,
         epoch=1,
-        next_microbatch_idx=4,
+        next_step_in_epoch=4,
         global_step=1,
         total_steps=10,
         supervised_tokens_seen=128,
         cumulative_k_counts={"1": 1, "2": 2, "3": 1},
         grad_norms_history=[0.85],
+        had_non_finite=False,
+        latest_val_metrics={"val_loss_k1": 2.3},
+        epoch_val_history=[{"epoch": 1, "val_loss_k1": 2.3}],
     )
     ckpt_dir = tmp_path / LATEST_CHECKPOINT_DIRNAME
     save_checkpoint(
@@ -338,7 +339,6 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
         optimizer=opt_a,
         scheduler=sched_a,
         k_sampler_rng=k_rng_a,
-        shuffle_rng=shuf_rng_a,
         val_metrics={"val_loss_k1": 2.3},
         include_resume_state=True,
     )
@@ -350,7 +350,6 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
     assert meta["val_metrics"]["val_loss_k1"] == 2.3
 
     expected_k = [k_rng_a.choice((1, 2, 3)) for _ in range(6)]
-    expected_shuf = shuf_rng_a.random()
     expected_py = random.random()
     expected_np = float(np.random.rand())
     expected_torch = float(torch.rand(1).item())
@@ -359,7 +358,6 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
     opt_b = torch.optim.AdamW(model_b.parameters(), lr=1e-3)
     sched_b = torch.optim.lr_scheduler.LambdaLR(opt_b, lr_lambda=lambda s: 1.0 / (s + 1))
     k_rng_b = random.Random(1)
-    shuf_rng_b = random.Random(2)
 
     restored = load_resume_checkpoint(
         checkpoint_dir=ckpt_dir,
@@ -367,12 +365,10 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
         optimizer=opt_b,
         scheduler=sched_b,
         k_sampler_rng=k_rng_b,
-        shuffle_rng=shuf_rng_b,
         device=torch.device("cpu"),
     )
     assert restored == state
     assert [k_rng_b.choice((1, 2, 3)) for _ in range(6)] == expected_k
-    assert shuf_rng_b.random() == expected_shuf
     assert random.random() == expected_py
     assert float(np.random.rand()) == expected_np
     assert float(torch.rand(1).item()) == expected_torch
@@ -391,7 +387,7 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
             model_type="m3",
             seed=42,
             epoch=1,
-            next_microbatch_idx=0,
+            next_step_in_epoch=0,
             global_step=3,
             total_steps=9,
             supervised_tokens_seen=96,
@@ -900,3 +896,176 @@ def test_cli_pilot_and_train_subcommands_end_to_end(
     assert res_train.exit_code == 0, res_train.output
     assert (train_out / TRAIN_SUMMARY_FILENAME).exists()
     assert (train_out / "epoch_1" / CHECKPOINT_META_FILENAME).exists()
+
+
+def test_exact_token_weighted_grad_accum_parity_and_resume_guards(tmp_path: Path) -> None:
+    """Grad accum over variable-length completions matches single full-batch step (< 1e-6)."""
+    tok = _WordHashTokenizer()
+    # Create 4 examples with starkly different completion lengths (2 vs 18 tokens)
+    rows: list[dict[str, object]] = []
+    for idx, comp_len in enumerate((2, 16, 4, 14)):
+        prompt = f"P{idx} alpha beta gamma Reasoning:"
+        completion = " ".join(f"w{idx}_{j}" for j in range(comp_len))
+        p_ids = tok.encode(prompt, add_special_tokens=False)
+        c_ids = tok.encode(completion, add_special_tokens=False) + [1]
+        rows.append(
+            {
+                "item_id": f"var_{idx}",
+                "split": "train",
+                "benchmark": "boardgameqa",
+                "subtask": "BoardgameQA-Main-depth2",
+                "answer_type": "boardgameqa",
+                "question_body": prompt,
+                "prompt_text": prompt,
+                "completion_text": completion,
+                "y_true": "proved",
+                "pred_extracted": "proved",
+                "is_correct": 1,
+                "proof_passed": 1,
+                "attempt_index": 0,
+                "prompt_tokens": len(p_ids),
+                "completion_tokens": len(c_ids),
+                "total_tokens": len(p_ids) + len(c_ids),
+                "rule_depth": 2,
+                "bgqa_subset": "BoardgameQA-Main-depth2",
+                "table_id": None,
+                "table_rows": None,
+                "table_num_overlap": None,
+            }
+        )
+    var_pq = tmp_path / "var_len.parquet"
+    pl.DataFrame(rows, schema=STAGE2_COT_SCHEMA).write_parquet(var_pq)
+
+    base_full, _ = _make_tiny_looped(seed=77)
+    base_accum, _ = _make_tiny_looped(seed=77)
+    metrics_full = tmp_path / "logs" / "full.jsonl"
+    metrics_accum = tmp_path / "logs" / "accum.jsonl"
+
+    run_training(
+        TrainingConfig(
+            model_type="m3",
+            output_dir=tmp_path / "run_full",
+            train_parquet=var_pq,
+            val_parquet=var_pq,
+            metrics_path=metrics_full,
+            seed=42,
+            num_epochs=1,
+            max_seq_len=64,
+            micro_batch_size=4,
+            grad_accum_steps=1,
+            bf16=False,
+            use_8bit_adam=False,
+            gradient_checkpointing=False,
+            log_every_steps=1,
+            resume=False,
+        ),
+        model=base_full,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    run_training(
+        TrainingConfig(
+            model_type="m3",
+            output_dir=tmp_path / "run_accum",
+            train_parquet=var_pq,
+            val_parquet=var_pq,
+            metrics_path=metrics_accum,
+            seed=42,
+            num_epochs=1,
+            max_seq_len=64,
+            micro_batch_size=1,
+            grad_accum_steps=4,
+            bf16=False,
+            use_8bit_adam=False,
+            gradient_checkpointing=False,
+            log_every_steps=1,
+            resume=False,
+        ),
+        model=base_accum,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+
+    full_recs = MetricsLogger(metrics_full).read_all()
+    accum_recs = MetricsLogger(metrics_accum).read_all()
+    assert full_recs[0]["train_loss"] == pytest.approx(accum_recs[0]["train_loss"], abs=1e-5)
+    for (na, pa), (nb, pb) in zip(
+        base_full.named_parameters(), base_accum.named_parameters(), strict=True
+    ):
+        assert na == nb
+        assert (pa.detach() - pb.detach()).abs().max().item() < 1e-6
+
+    # Re-running with resume=True after completion is idempotent (no duplicate val record)
+    pre_count = len(MetricsLogger(metrics_accum).read_all())
+    base_reload, _ = _make_tiny_looped(seed=999)
+    resumed_done = run_training(
+        TrainingConfig(
+            model_type="m3",
+            output_dir=tmp_path / "run_accum",
+            train_parquet=var_pq,
+            val_parquet=var_pq,
+            metrics_path=metrics_accum,
+            seed=42,
+            num_epochs=1,
+            max_seq_len=64,
+            micro_batch_size=1,
+            grad_accum_steps=4,
+            bf16=False,
+            use_8bit_adam=False,
+            gradient_checkpointing=False,
+            log_every_steps=1,
+            resume=True,
+        ),
+        model=base_reload,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    assert resumed_done["global_step"] == 1
+    assert len(MetricsLogger(metrics_accum).read_all()) == pre_count
+    assert len(resumed_done["epoch_val_history"]) == 1
+
+    # Mismatched seed on resume must raise ValueError
+    with pytest.raises(ValueError, match="seed="):
+        run_training(
+            TrainingConfig(
+                model_type="m3",
+                output_dir=tmp_path / "run_accum",
+                train_parquet=var_pq,
+                val_parquet=var_pq,
+                seed=137,
+                num_epochs=1,
+                max_seq_len=64,
+                micro_batch_size=1,
+                grad_accum_steps=4,
+                bf16=False,
+                use_8bit_adam=False,
+                gradient_checkpointing=False,
+                resume=True,
+            ),
+            model=base_reload,
+            tokenizer=tok,
+            device=torch.device("cpu"),
+        )
+
+    # run_dev_em=True without val_prompts_parquet must fail loudly
+    with pytest.raises(ValueError, match="val_prompts_parquet"):
+        run_training(
+            TrainingConfig(
+                model_type="m3",
+                output_dir=tmp_path / "bad_dev_em",
+                train_parquet=var_pq,
+                val_parquet=var_pq,
+                num_epochs=1,
+                max_seq_len=64,
+                micro_batch_size=2,
+                grad_accum_steps=2,
+                bf16=False,
+                use_8bit_adam=False,
+                gradient_checkpointing=False,
+                resume=False,
+                run_dev_em=True,
+            ),
+            model=base_reload,
+            tokenizer=tok,
+            device=torch.device("cpu"),
+        )
