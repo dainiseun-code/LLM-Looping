@@ -821,6 +821,9 @@ def generate_stage2_cot(
         )
 
     def _tabfact_fits_context(it: BenchmarkItem) -> bool:
+        # Byte-level BPE produces <= 1 token per UTF-8 byte; skip slow Jinja/encode on short tables.
+        if len(it.question_body.encode("utf-8")) <= max_prompt_tokens - 128:
+            return True
         return (
             len(active_student_tok.encode(_tabfact_teacher_prompt(it), add_special_tokens=False))
             <= max_prompt_tokens
