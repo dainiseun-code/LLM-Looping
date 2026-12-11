@@ -176,6 +176,14 @@ class LoopedOLMo2(nn.Module):
                 stats["step_emb_norm_ratio"] = step_norm / hidden_norm
             return stats
 
+    def _should_checkpoint(self, *, use_cache: bool) -> bool:
+        return (
+            self.loop_gradient_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+            and not use_cache
+        )
+
     def _run_layer_block(
         self,
         layers: nn.ModuleList,
@@ -187,17 +195,50 @@ class LoopedOLMo2(nn.Module):
         cache: DynamicCache | None,
         use_cache: bool,
     ) -> torch.Tensor:
+        checkpoint_layers = self._should_checkpoint(use_cache=use_cache)
+        cos, sin = position_embeddings
         h = hidden_states
         for layer in layers:
-            layer_kwargs: dict[str, Any] = {
-                "attention_mask": causal_mask,
-                "position_embeddings": position_embeddings,
-                "position_ids": position_ids,
-                "use_cache": use_cache,
-                self._cache_kwarg: cache,
-            }
-            out = layer(h, **layer_kwargs)
-            h = out[0] if isinstance(out, tuple) else out
+            if checkpoint_layers:
+
+                def _layer_fn(
+                    h_in: torch.Tensor,
+                    cos_in: torch.Tensor,
+                    sin_in: torch.Tensor,
+                    pos_in: torch.Tensor,
+                    *,
+                    _layer: nn.Module = layer,
+                ) -> torch.Tensor:
+                    kw: dict[str, Any] = {
+                        "attention_mask": causal_mask,
+                        "position_embeddings": (cos_in, sin_in),
+                        "position_ids": pos_in,
+                        "use_cache": False,
+                        self._cache_kwarg: None,
+                    }
+                    layer_out = _layer(h_in, **kw)
+                    return layer_out[0] if isinstance(layer_out, tuple) else layer_out
+
+                ckpt_out: Any = grad_checkpoint(
+                    _layer_fn,
+                    h,
+                    cos,
+                    sin,
+                    position_ids,
+                    use_reentrant=False,
+                )
+                assert isinstance(ckpt_out, torch.Tensor)
+                h = ckpt_out
+            else:
+                layer_kwargs: dict[str, Any] = {
+                    "attention_mask": causal_mask,
+                    "position_embeddings": position_embeddings,
+                    "position_ids": position_ids,
+                    "use_cache": use_cache,
+                    self._cache_kwarg: cache,
+                }
+                out = layer(h, **layer_kwargs)
+                h = out[0] if isinstance(out, tuple) else out
         return h
 
     def _run_core_pass(
@@ -210,51 +251,38 @@ class LoopedOLMo2(nn.Module):
         cache: DynamicCache | None,
         use_cache: bool,
     ) -> torch.Tensor:
-        should_checkpoint = (
-            self.loop_gradient_checkpointing
-            and self.training
-            and torch.is_grad_enabled()
-            and not use_cache
-        )
-        if not should_checkpoint:
-            return self._run_layer_block(
-                self.core,
-                hidden_states,
-                causal_mask=causal_mask,
-                position_embeddings=position_embeddings,
-                position_ids=position_ids,
-                cache=cache,
-                use_cache=use_cache,
-            )
-
-        cos, sin = position_embeddings
-
-        def _core_fn(
-            h_in: torch.Tensor,
-            cos_in: torch.Tensor,
-            sin_in: torch.Tensor,
-            pos_in: torch.Tensor,
-        ) -> torch.Tensor:
-            return self._run_layer_block(
-                self.core,
-                h_in,
-                causal_mask=causal_mask,
-                position_embeddings=(cos_in, sin_in),
-                position_ids=pos_in,
-                cache=None,
-                use_cache=False,
-            )
-
-        out: Any = grad_checkpoint(
-            _core_fn,
+        return self._run_layer_block(
+            self.core,
             hidden_states,
-            cos,
-            sin,
-            position_ids,
-            use_reentrant=False,
+            causal_mask=causal_mask,
+            position_embeddings=position_embeddings,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
         )
-        assert isinstance(out, torch.Tensor)
-        return out
+
+    def coda_norm_from_core_state(
+        self,
+        core_hidden: torch.Tensor,
+        *,
+        causal_mask: torch.Tensor | None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        position_ids: torch.Tensor,
+        cache: DynamicCache | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor:
+        """Run Coda + final RMSNorm on a core output state `h^(i)` (before `lm_head`)."""
+        coda_out = self._run_layer_block(
+            self.coda,
+            core_hidden,
+            causal_mask=causal_mask,
+            position_embeddings=position_embeddings,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+        )
+        normed: torch.Tensor = self.base_model.model.norm(coda_out)
+        return normed
 
     def decode_from_core_state(
         self,
@@ -267,8 +295,7 @@ class LoopedOLMo2(nn.Module):
         use_cache: bool = False,
     ) -> torch.Tensor:
         """Run Coda + final RMSNorm + LM head on a core output state `h^(i)`."""
-        coda_out = self._run_layer_block(
-            self.coda,
+        normed = self.coda_norm_from_core_state(
             core_hidden,
             causal_mask=causal_mask,
             position_embeddings=position_embeddings,
@@ -276,7 +303,6 @@ class LoopedOLMo2(nn.Module):
             cache=cache,
             use_cache=use_cache,
         )
-        normed: torch.Tensor = self.base_model.model.norm(coda_out)
         logits: torch.Tensor = self.base_model.lm_head(normed)
         return logits
 
@@ -317,20 +343,24 @@ class LoopedOLMo2(nn.Module):
             for h_i in loop_hiddens
         )
 
-    def forward(
+    def forward_hidden(
         self,
         input_ids: torch.Tensor | None = None,
         *,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
-        labels: torch.Tensor | None = None,
         num_loops: int = 1,
         kv_cache: PerLoopKVCache | None = None,
         use_cache: bool = False,
         return_loop_hiddens: bool = False,
-    ) -> LoopedOLMo2Output:
-        """Run `Prelude -> Core (x num_loops) -> Coda -> lm_head` with optional per-loop cache."""
+    ) -> tuple[
+        torch.Tensor,
+        PerLoopKVCache | None,
+        torch.Tensor | None,
+        tuple[torch.Tensor, ...] | None,
+    ]:
+        """Run `Prelude -> Core (x num_loops) -> Coda -> final norm`, skipping full `lm_head`."""
         if num_loops < 1:
             raise ValueError(f"num_loops must be >= 1, got {num_loops}")
         if (input_ids is None) == (inputs_embeds is None):
@@ -413,8 +443,8 @@ class LoopedOLMo2(nn.Module):
                 if collected_hiddens is not None:
                     collected_hiddens.append(h)
 
-        # 4. Coda (1x) + final norm + LM head
-        logits = self.decode_from_core_state(
+        # 4. Coda (1x) + final norm
+        normed = self.coda_norm_from_core_state(
             h,
             causal_mask=causal_mask,
             position_embeddings=position_embeddings,
@@ -422,6 +452,38 @@ class LoopedOLMo2(nn.Module):
             cache=prelude_coda_cache,
             use_cache=use_cache,
         )
+        return (
+            normed,
+            active_cache,
+            prelude_e if return_loop_hiddens else None,
+            tuple(collected_hiddens) if collected_hiddens is not None else None,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None = None,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+        num_loops: int = 1,
+        kv_cache: PerLoopKVCache | None = None,
+        use_cache: bool = False,
+        return_loop_hiddens: bool = False,
+    ) -> LoopedOLMo2Output:
+        """Run `Prelude -> Core (x num_loops) -> Coda -> lm_head` with optional per-loop cache."""
+        normed, active_cache, prelude_e, loop_hiddens = self.forward_hidden(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            num_loops=num_loops,
+            kv_cache=kv_cache,
+            use_cache=use_cache,
+            return_loop_hiddens=return_loop_hiddens,
+        )
+        logits: torch.Tensor = self.base_model.lm_head(normed)
 
         loss: torch.Tensor | None = None
         if labels is not None:
@@ -437,8 +499,8 @@ class LoopedOLMo2(nn.Module):
             logits=logits,
             loss=loss,
             kv_cache=active_cache,
-            prelude_hidden=prelude_e if return_loop_hiddens else None,
-            loop_hiddens=tuple(collected_hiddens) if collected_hiddens is not None else None,
+            prelude_hidden=prelude_e,
+            loop_hiddens=loop_hiddens,
         )
 
     def save_pretrained(self, save_dir: Path | str) -> None:

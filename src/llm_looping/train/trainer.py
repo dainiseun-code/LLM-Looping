@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LambdaLR
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 from transformers import AutoTokenizer, Olmo2ForCausalLM
 
 from llm_looping.config import (
@@ -503,6 +504,48 @@ def compute_supervised_loss(
     return loss_sum, float(loss_sum.detach().item()), valid_count
 
 
+def compute_chunked_supervised_loss(
+    hidden_states: torch.Tensor,
+    labels: torch.Tensor,
+    lm_head: nn.Module,
+    *,
+    chunk_size: int = 512,
+    checkpoint_chunks: bool = True,
+) -> tuple[torch.Tensor, float, int]:
+    """Compute exact fp32 CE over supervised (`!= -100`) tokens without full `(B,T,V)` logits."""
+    shift_hidden = hidden_states[:, :-1, :]
+    shift_labels = labels[:, 1:]
+    valid_mask = shift_labels != -100
+    valid_count = int(valid_mask.sum().item())
+    if valid_count == 0:
+        zero = shift_hidden.sum() * 0.0
+        return zero, 0.0, 0
+
+    valid_hidden = shift_hidden[valid_mask]
+    valid_targets = shift_labels[valid_mask]
+    use_ckpt = checkpoint_chunks and valid_hidden.requires_grad and torch.is_grad_enabled()
+
+    def _chunk_ce(h_chunk: torch.Tensor, t_chunk: torch.Tensor) -> torch.Tensor:
+        chunk_logits: torch.Tensor = lm_head(h_chunk)
+        return F.cross_entropy(chunk_logits.float(), t_chunk, reduction="sum")
+
+    loss_sum: torch.Tensor | None = None
+    for start in range(0, valid_count, chunk_size):
+        end = min(start + chunk_size, valid_count)
+        h_chunk = valid_hidden[start:end]
+        t_chunk = valid_targets[start:end]
+        if use_ckpt:
+            part_any: Any = grad_checkpoint(_chunk_ce, h_chunk, t_chunk, use_reentrant=False)
+            assert isinstance(part_any, torch.Tensor)
+            part = part_any
+        else:
+            part = _chunk_ce(h_chunk, t_chunk)
+        loss_sum = part if loss_sum is None else (loss_sum + part)
+
+    assert loss_sum is not None
+    return loss_sum, float(loss_sum.detach().item()), valid_count
+
+
 def _autocast_context(device: torch.device, bf16: bool) -> contextlib.AbstractContextManager[Any]:
     if device.type == "cuda" and bf16:
         return torch.amp.autocast("cuda", dtype=torch.bfloat16)
@@ -518,37 +561,44 @@ def _forward_model(
     labels: torch.Tensor,
     num_loops: int,
     capture_hidden_norm: bool = False,
+    lm_head_chunk_size: int = 512,
 ) -> tuple[torch.Tensor, float, int, float | None]:
     """Run forward pass and return `(loss_sum_tensor, loss_sum_float, valid_tokens, h1_norm)`."""
     hidden_norm: float | None = None
     if isinstance(model, LoopedOLMo2):
-        out = model(
+        normed_hidden, _, _, loop_hiddens = model.forward_hidden(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            labels=None,
             num_loops=num_loops,
             use_cache=False,
             return_loop_hiddens=capture_hidden_norm,
         )
-        logits = out.logits
-        if capture_hidden_norm and out.loop_hiddens is not None:
+        lm_head: nn.Module = model.base_model.lm_head
+        if capture_hidden_norm and loop_hiddens is not None:
             mask_bool = attention_mask.bool()
-            h1 = out.loop_hiddens[0].detach().float()
+            h1 = loop_hiddens[0].detach().float()
             selected = h1[mask_bool] if mask_bool.any() else h1.reshape(-1, h1.shape[-1])
             hidden_norm = float(selected.norm(dim=-1).mean().item())
     elif isinstance(model, Olmo2ForCausalLM):
-        base_out = model(
+        base_out = model.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             use_cache=False,
         )
-        logits = base_out.logits
+        normed_hidden = base_out.last_hidden_state
+        lm_head = model.lm_head
     else:
         raise TypeError(f"Unsupported model class: {type(model).__name__}")
 
-    loss_sum_t, loss_sum_val, valid_tokens = compute_supervised_loss(logits, labels)
+    loss_sum_t, loss_sum_val, valid_tokens = compute_chunked_supervised_loss(
+        normed_hidden,
+        labels,
+        lm_head,
+        chunk_size=lm_head_chunk_size,
+        checkpoint_chunks=model.training,
+    )
     return loss_sum_t, loss_sum_val, valid_tokens, hidden_norm
 
 
@@ -1093,6 +1143,8 @@ def _train_with_loaded_components(
         *,
         include_dev_em: bool = False,
     ) -> dict[str, Any]:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         val_rec: dict[str, Any] = {
             "record_type": "val",
             "model_type": cfg.model_type,
@@ -1133,6 +1185,16 @@ def _train_with_loaded_components(
             )
             val_rec.update(dev_em)
         metrics_logger.log(val_rec)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        val_k1 = val_rec.get("val_loss_k1")
+        val_k3 = val_rec.get("val_loss_k3")
+        alpha_m = val_rec.get("mean_abs_alpha")
+        print(
+            f"[val] {cfg.model_type} step={global_step}/{target_stop_step} "
+            f"ep={ep_fraction:.2f} val_k1={val_k1} val_k3={val_k3} mean|a|={alpha_m}",
+            flush=True,
+        )
         return val_rec
 
     model.train()
@@ -1212,6 +1274,7 @@ def _train_with_loaded_components(
 
             group_lrs = _extract_group_lrs(optimizer)
             optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
             scheduler.step()
             global_step += 1
 
@@ -1256,6 +1319,12 @@ def _train_with_loaded_components(
                 if isinstance(model, LoopedOLMo2):
                     train_rec.update(model.stabilizer_stats(hidden_norm=step_hidden_norm))
                 metrics_logger.log(train_rec)
+                print(
+                    f"[train] {cfg.model_type} step={global_step}/{target_stop_step} "
+                    f"loss={train_rec['train_loss']:.4f} grad={grad_norm_val:.3f} "
+                    f"mean|a|={train_rec.get('mean_abs_alpha')}",
+                    flush=True,
+                )
                 win_loss_sum = 0.0
                 win_valid_tokens = 0
                 win_k_loss_sum.clear()

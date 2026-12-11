@@ -41,9 +41,11 @@ from llm_looping.train.trainer import (
     PILOT_REPORT_FILENAME,
     TRAIN_SUMMARY_FILENAME,
     TrainingConfig,
+    _forward_model,
     build_optimizer,
     build_optimizer_param_groups,
     build_warmup_cosine_scheduler,
+    compute_chunked_supervised_loss,
     compute_supervised_loss,
     compute_warmup_cosine_scale,
     enable_backbone_checkpointing,
@@ -1069,3 +1071,113 @@ def test_exact_token_weighted_grad_accum_parity_and_resume_guards(tmp_path: Path
             tokenizer=tok,
             device=torch.device("cpu"),
         )
+
+
+def test_chunked_supervised_lm_head_loss_exact_grad_parity_and_never_projects_prompt() -> None:
+    """L4 OOM regression: lm_head projects only supervised tokens with exact grad parity."""
+    torch.manual_seed(123)
+    input_ids = torch.randint(2, 128, (2, 16), dtype=torch.long)
+    attention_mask = torch.ones_like(input_ids)
+    attention_mask[1, 13:] = 0
+    position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp(min=0)
+    # Mask first 10 prompt tokens + padding tokens -> only 8 supervised tokens total out of 32
+    labels = input_ids.clone()
+    labels[:, :10] = -100
+    labels[1, 13:] = -100
+    expected_valid = int((labels[:, 1:] != -100).sum().item())
+    assert expected_valid == 9  # row 0: positions 10..15 (6), row 1: positions 10..12 (3)
+
+    # 1. LoopedOLMo2: compare chunked+checkpointed vs un-checkpointed full-logits reference
+    _, looped_ref = _make_tiny_looped(seed=88, loop_gradient_checkpointing=False)
+    _, looped_opt = _make_tiny_looped(seed=88, loop_gradient_checkpointing=True)
+    with torch.no_grad():
+        for m in (looped_ref, looped_opt):
+            m.loop_gate_a.fill_(0.2)
+            m.prelude_anchor_beta.fill_(0.05)
+            m.refinement_step_emb.fill_(-0.04)
+
+    looped_ref.train()
+    looped_opt.train()
+    ref_out = looped_ref(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        num_loops=3,
+    )
+    ref_loss_sum, ref_val, ref_cnt = compute_supervised_loss(ref_out.logits, labels)
+    assert ref_cnt == expected_valid
+    (ref_loss_sum / float(ref_cnt)).backward()
+
+    projected_rows = 0
+
+    def _count_rows(_mod: torch.nn.Module, inp: tuple[torch.Tensor, ...]) -> None:
+        nonlocal projected_rows
+        projected_rows += int(inp[0].shape[0])
+
+    hook = looped_opt.base_model.lm_head.register_forward_pre_hook(_count_rows)
+    try:
+        opt_loss_sum, opt_val, opt_cnt, _ = _forward_model(
+            looped_opt,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            labels=labels,
+            num_loops=3,
+            lm_head_chunk_size=4,
+        )
+    finally:
+        hook.remove()
+
+    assert opt_cnt == expected_valid
+    # Forward projected ONLY the 9 supervised positions (never all 32 sequence positions!)
+    assert projected_rows == expected_valid
+    assert opt_val == pytest.approx(ref_val, abs=1e-5)
+    (opt_loss_sum / float(opt_cnt)).backward()
+
+    for (na, pa), (nb, pb) in zip(
+        looped_ref.named_parameters(), looped_opt.named_parameters(), strict=True
+    ):
+        assert na == nb
+        assert pa.grad is not None and pb.grad is not None
+        diff = (pa.grad - pb.grad).abs().max().item()
+        assert diff < 1e-5, f"Looped grad mismatch on {na}: {diff}"
+
+    # 2. Olmo2ForCausalLM (M3) parity + zero-supervised guard
+    base_ref, _ = _make_tiny_looped(seed=91)
+    base_opt, _ = _make_tiny_looped(seed=91)
+    base_ref.train()
+    base_opt.train()
+
+    b_ref_logits = base_ref(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        use_cache=False,
+    ).logits
+    b_ref_sum, b_ref_val, b_ref_cnt = compute_supervised_loss(b_ref_logits, labels)
+    (b_ref_sum / float(b_ref_cnt)).backward()
+
+    b_opt_sum, b_opt_val, b_opt_cnt, _ = _forward_model(
+        base_opt,
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        labels=labels,
+        num_loops=1,
+        lm_head_chunk_size=4,
+    )
+    assert b_opt_cnt == expected_valid
+    assert b_opt_val == pytest.approx(b_ref_val, abs=1e-5)
+    (b_opt_sum / float(b_opt_cnt)).backward()
+    for (na, pa), (nb, pb) in zip(
+        base_ref.named_parameters(), base_opt.named_parameters(), strict=True
+    ):
+        assert na == nb
+        assert pa.grad is not None and pb.grad is not None
+        assert (pa.grad - pb.grad).abs().max().item() < 1e-5
+
+    # Zero-supervised guard on compute_chunked_supervised_loss
+    h_dummy = torch.randn(2, 6, 32, requires_grad=True)
+    all_masked = torch.full((2, 6), -100, dtype=torch.long)
+    z_loss, z_val, z_cnt = compute_chunked_supervised_loss(h_dummy, all_masked, base_opt.lm_head)
+    assert z_cnt == 0 and z_val == 0.0 and torch.isfinite(z_loss)
