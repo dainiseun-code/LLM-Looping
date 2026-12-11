@@ -85,6 +85,7 @@
 - `data/splitlint_audit.html`: `1pOMcWq6Mcs-F-s6vNSDF-bHd_wmfIEll`
 - `notebooks/01_baseline_eval_colab.ipynb`: `1u8O5J-dSZA0X5l18GAmZPmsssNK9SYN_`
 - `notebooks/02_cot_distill_colab.ipynb`: `1msYNzHqz4OrzgzyOlZ1CGkdQzhpDRE56`
+- `notebooks/03_train_models_colab.ipynb`: `1r1S2g3gAwlp4OlaBqiDDWB7mHVsS8dk1`
 - `llm-looping-src.tar.gz`: `1TTpJCdl1rjTSXtIpRCcvWmb9lCcFbSie` (built via `git archive HEAD`)
 
 ## Chronological Action Log
