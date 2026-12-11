@@ -93,6 +93,42 @@ PROBE_NUM_GRAD_DRAWS = 4
 PROBE_MIN_CORE_GRAD_SHIFT = 0.15
 PROBE_MAX_EFFECTIVE_KICK = 0.50
 
+# Locked Stage 5 unified PyTorch 1B eval & parity-gate constants (decisions.md §4, plan §3B)
+STAGE5_PARITY_MAX_ACC_DIFF_PP = 1.0  # <= 1.0 percentage point accuracy diff vs Stage 1 vLLM
+STAGE5_PARITY_MIN_EXACT_AGREEMENT = 0.97  # >= 97% exact-answer agreement vs Stage 1 vLLM
+STAGE5_EVAL_KS_SEED42: tuple[int, ...] = (1, 2, 3, 4)
+STAGE5_EVAL_KS_SEED137: tuple[int, ...] = (1, 3)
+STAGE5_M4_0SHOT_KS: tuple[int, ...] = (1, 3)
+STAGE5_BATCH_SIZE_BY_K: dict[int, int] = {1: 32, 2: 32, 3: 24, 4: 16}
+STAGE5_PROBE_ITEMS_PER_BENCHMARK = 25  # 25 x 6 locked benchmarks = 150 prompts (~100-200 spec)
+STAGE5_PROBE_DEFAULT_MAX_K = 4
+
+# Locked Stage 6 statistical protocol & benchmark tiers (docs/decisions.md §1 & §6, plan §3E)
+STAGE6_BOOTSTRAP_RESAMPLES = 10_000
+STAGE6_BOOTSTRAP_SEED = 42
+STAGE6_CI_ALPHA = 0.05
+STAGE6_M4_SEED137_TRIGGER_PP = 1.0  # trigger M4 Seed 137 if |M4(3)-M4(1)| >= 1.0 pp or CI != 0
+LOCKED_STAGE5_BENCHMARKS: tuple[str, ...] = (
+    "boardgameqa",
+    "tabfact",
+    "bbh",
+    "arc_challenge",
+    "gsm8k",
+    "mmlu",
+)
+IN_DOMAIN_BENCHMARKS: tuple[str, ...] = ("boardgameqa", "tabfact")
+NEAR_OOD_BENCHMARKS: tuple[str, ...] = ("bbh", "arc_challenge")
+FAR_OOD_BENCHMARKS: tuple[str, ...] = ("gsm8k",)
+CONTROL_BENCHMARKS: tuple[str, ...] = ("mmlu",)
+
+# Verified OLMo-2 geometry: (layers, hidden_size, intermediate, heads, kv_heads, vocab_size)
+OLMO2_ARCH_GEOMETRY: dict[str, tuple[int, int, int, int, int, int]] = {
+    "1b": (16, 2048, 8192, 16, 16, 100352),
+    "7b": (32, 4096, 11008, 32, 32, 100352),
+    "13b": (40, 5120, 13824, 40, 40, 100352),
+    "32b": (64, 5120, 27648, 40, 8, 100352),
+}
+
 # Locked dataset provenance (no silent fallbacks)
 BBH_DATASET_REPO = "maveriq/bigbenchhard"
 BBH_DATASET_REVISION = "a493490a030bfe06c7baa2db022263afbfa04cfb"

@@ -1,0 +1,474 @@
+"""Fast CPU fp32 unit tests for LoopedPyTorchBackend, stop/eviction parity, and vLLM parity."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+import polars as pl
+import pytest
+import torch
+from transformers import AutoModelForCausalLM, Olmo2Config, Olmo2ForCausalLM
+
+from llm_looping.config import CANDIDATE_ITEMS_SCHEMA, EVAL_PREDICTIONS_SCHEMA
+from llm_looping.eval.looped_backend import (
+    LoopedPyTorchBackend,
+    check_stop_condition,
+    default_batch_size_for_k,
+    verify_vllm_parity,
+)
+from llm_looping.eval.runner import run_stage1_baseline_eval
+from llm_looping.models.looped_olmo2 import LoopedOLMo2, LoopPartition
+
+
+class _FakeTokenTokenizer:
+    """Deterministic whitespace/token-ID tokenizer for fast CPU fp32 decoding tests."""
+
+    def __init__(
+        self,
+        *,
+        vocab_size: int = 128,
+        pad_token_id: int = 0,
+        eos_token_id: int = 1,
+        token_overrides: dict[int, str] | None = None,
+    ) -> None:
+        self.vocab_size = vocab_size
+        self.pad_token_id = pad_token_id
+        self.eos_token_id = eos_token_id
+        self._id_to_piece: dict[int, str] = {tok_id: f" t{tok_id}" for tok_id in range(vocab_size)}
+        self._id_to_piece[pad_token_id] = ""
+        self._id_to_piece[eos_token_id] = ""
+        if token_overrides:
+            self._id_to_piece.update(token_overrides)
+
+    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        if not text:
+            return []
+        ids: list[int] = []
+        for idx, token in enumerate(text.split()):
+            if token.isdigit():
+                val = int(token)
+                ids.append(max(2, min(self.vocab_size - 1, val)))
+            else:
+                hashed = sum((i + 1) * ord(ch) for i, ch in enumerate(token)) + idx * 7
+                ids.append(2 + (hashed % (self.vocab_size - 2)))
+        return ids
+
+    def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
+        pieces: list[str] = []
+        for tok in token_ids:
+            tid = int(tok)
+            if skip_special_tokens and tid in (self.pad_token_id, self.eos_token_id):
+                continue
+            pieces.append(self._id_to_piece.get(tid, f" t{tid}"))
+        return "".join(pieces)
+
+
+def _make_tiny_olmo2(
+    *,
+    seed: int = 42,
+    nonzero_stabilizers: bool = False,
+    vocab_size: int = 128,
+) -> tuple[Olmo2ForCausalLM, LoopedOLMo2]:
+    torch.manual_seed(seed)
+    cfg = Olmo2Config(
+        vocab_size=vocab_size,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        max_position_embeddings=128,
+        pad_token_id=0,
+        eos_token_id=1,
+    )
+    base = AutoModelForCausalLM.from_config(cfg)
+    assert isinstance(base, Olmo2ForCausalLM)
+    base.float()
+    base.eval()
+    looped = LoopedOLMo2(base, partition=LoopPartition(2, 4, 2)).float()
+    if nonzero_stabilizers:
+        with torch.no_grad():
+            looped.loop_gate_a.copy_(torch.randn_like(looped.loop_gate_a) * 0.45)
+            looped.prelude_anchor_beta.copy_(torch.randn_like(looped.prelude_anchor_beta) * 0.2)
+            looped.refinement_step_emb.copy_(torch.randn_like(looped.refinement_step_emb) * 0.2)
+    looped.eval()
+    return base, looped
+
+
+def test_default_batch_size_and_stop_conditions() -> None:
+    """Verify k-capped batch sizes and stop-string / Final-Answer-newline cutoff rules."""
+    assert default_batch_size_for_k(1) == 32
+    assert default_batch_size_for_k(2) == 32
+    assert default_batch_size_for_k(3) == 24
+    assert default_batch_size_for_k(4) == 16
+    assert default_batch_size_for_k(6) <= 16
+    with pytest.raises(ValueError, match="loop_k"):
+        default_batch_size_for_k(0)
+
+    # Standard stop sequence cuts strictly before the stop string
+    trig, clipped = check_stop_condition(
+        "Step 1.\nFinal Answer: proved\n\nQuestion: next",
+        stop_sequences=("\n\nQuestion:", "\n\n---"),
+        stop_on_final_answer_newline=False,
+    )
+    assert trig is True
+    assert clipped == "Step 1.\nFinal Answer: proved"
+
+    # Final Answer newline trigger preserves the answer line and drops trailing newline/text
+    trig_fa, clipped_fa = check_stop_condition(
+        "Step 1.\nFinal Answer: proved\nTrailing ramble",
+        stop_sequences=("\n\nQuestion:", "\n\n---"),
+        stop_on_final_answer_newline=True,
+    )
+    assert trig_fa is True
+    assert clipped_fa == "Step 1.\nFinal Answer: proved"
+
+    # Empty `Final Answer:\n` must NOT trigger before the answer on the next line arrives
+    trig_empty, text_empty = check_stop_condition(
+        "Step 1.\nFinal Answer:\n",
+        stop_sequences=("\n\nQuestion:", "\n\n---"),
+        stop_on_final_answer_newline=True,
+    )
+    assert trig_empty is False
+    assert text_empty == "Step 1.\nFinal Answer:\n"
+
+    # Earliest stop wins when stop string appears before Final Answer
+    trig_early, clipped_early = check_stop_condition(
+        "Partial\n\n---\nFinal Answer: B\n",
+        stop_sequences=("\n\nQuestion:", "\n\n---"),
+        stop_on_final_answer_newline=True,
+    )
+    assert trig_early is True
+    assert clipped_early == "Partial"
+
+
+def test_looped_backend_matches_hf_model_generate_at_k1_fp32() -> None:
+    """CONSTRAINTS invariant: k=1 greedy decoding matches HuggingFace model.generate exactly."""
+    base, looped = _make_tiny_olmo2(seed=7, nonzero_stabilizers=False)
+    tok = _FakeTokenTokenizer()
+    prompts = [
+        "10 20 30",
+        "5 15 25 35 45 55",
+        "7 14 21 28",
+        "9 18 27 36 45",
+    ]
+    max_new = 10
+
+    # Reference outputs from unmodified Olmo2ForCausalLM.generate (single-prompt greedy)
+    ref_texts: list[str] = []
+    ref_gen_lens: list[int] = []
+    with torch.no_grad():
+        for prompt in prompts:
+            ids = tok.encode(prompt, add_special_tokens=False)
+            inp = torch.tensor([ids], dtype=torch.long)
+            mask = torch.ones_like(inp)
+            gen_ids = base.generate(
+                input_ids=inp,
+                attention_mask=mask,
+                max_new_tokens=max_new,
+                do_sample=False,
+                pad_token_id=0,
+                eos_token_id=1,
+            )
+            new_tokens = [int(t) for t in gen_ids[0, len(ids) :].tolist()]
+            # Match EOS exclusion (stop before EOS token if generated)
+            if 1 in new_tokens:
+                new_tokens = new_tokens[: new_tokens.index(1)]
+            ref_texts.append(tok.decode(new_tokens, skip_special_tokens=True))
+            ref_gen_lens.append(len(new_tokens))
+
+    for batch_size in (1, 2, 4):
+        backend = LoopedPyTorchBackend(
+            loop_k=1,
+            batch_size=batch_size,
+            stop_on_final_answer_newline=False,
+            model=looped,
+            tokenizer=tok,
+        )
+        outs = backend.generate(prompts, max_new_tokens=max_new, use_stop_sequences=False)
+        assert len(outs) == len(prompts)
+        for idx, out in enumerate(outs):
+            assert out.text == ref_texts[idx], f"batch={batch_size} prompt={idx} text mismatch"
+            assert out.gen_tokens == ref_gen_lens[idx]
+            assert out.prompt_tokens == len(tok.encode(prompts[idx]))
+
+
+@pytest.mark.parametrize("loop_k", [1, 3])
+def test_looped_backend_stop_and_dynamic_eviction_parity_across_batch_sizes(loop_k: int) -> None:
+    """CONSTRAINTS invariant: stop-string + EOS dynamic eviction is invariant to batch size."""
+    _, looped = _make_tiny_olmo2(seed=202 + loop_k, nonzero_stabilizers=True)
+    prompts = [
+        "3 9 15",
+        "4 8 12 16 20 24 28",
+        "6 12 18 24",
+        "11 22 33 44 55",
+        "13 26 39 52 65 78",
+    ]
+    max_new = 9
+
+    # Roll out raw token trajectories with no stops to identify actual predicted tokens per prompt,
+    # then assign EOS / `\n\n---` / `Final Answer: proved\n` to distinct prompt trajectories so
+    # different prompts finish at distinct steps and exercise dynamic KV-cache eviction.
+    probe_tok = _FakeTokenTokenizer(eos_token_id=1)
+    probe_backend = LoopedPyTorchBackend(
+        loop_k=loop_k,
+        batch_size=1,
+        stop_on_final_answer_newline=False,
+        model=looped,
+        tokenizer=probe_tok,
+    )
+    raw_outs = probe_backend.generate(prompts, max_new_tokens=max_new, use_stop_sequences=False)
+    trajectories = [[int(part[1:]) for part in out.text.split()] for out in raw_outs]
+
+    # Pick distinct tokens from distinct prompts' trajectories so EOS, stop-string, and
+    # `Final Answer: ...\n` all fire cleanly at different steps across the batch.
+    fa_tok = trajectories[2][2]
+    stop_tok = next(
+        (t for t in trajectories[1][1:6] if t != fa_tok and t not in trajectories[2][:2]),
+        99,
+    )
+    eos_tok = next(
+        (
+            t
+            for t in trajectories[0][1:6]
+            if t not in (fa_tok, stop_tok) and t not in trajectories[2][:2]
+        ),
+        1,
+    )
+
+    stop_tok_obj = _FakeTokenTokenizer(
+        eos_token_id=eos_tok,
+        token_overrides={
+            stop_tok: "\n\n---\nignored",
+            fa_tok: "\nFinal Answer: proved\nextra",
+        },
+    )
+
+    ref_backend = LoopedPyTorchBackend(
+        loop_k=loop_k,
+        batch_size=1,
+        stop_on_final_answer_newline=True,
+        model=looped,
+        tokenizer=stop_tok_obj,
+    )
+    ref_outs = ref_backend.generate(prompts, max_new_tokens=max_new, use_stop_sequences=True)
+    # Confirm multiple distinct stopping lengths were actually triggered (exercising eviction)
+    assert len({out.gen_tokens for out in ref_outs}) >= 2
+    assert any(out.gen_tokens < max_new for out in ref_outs)
+    assert any("Final Answer: proved" in out.text for out in ref_outs)
+    assert all("\n\n---" not in out.text for out in ref_outs)
+    assert all("extra" not in out.text for out in ref_outs)
+
+    for batch_size in (2, 3, 5):
+        batched_backend = LoopedPyTorchBackend(
+            loop_k=loop_k,
+            batch_size=batch_size,
+            stop_on_final_answer_newline=True,
+            model=looped,
+            tokenizer=stop_tok_obj,
+        )
+        batched_outs = batched_backend.generate(
+            prompts, max_new_tokens=max_new, use_stop_sequences=True
+        )
+        assert batched_outs == ref_outs, f"Parity mismatch at loop_k={loop_k}, batch={batch_size}"
+
+
+def test_looped_backend_runner_integration_canonical_schema(tmp_path: Path) -> None:
+    """Verify LoopedPyTorchBackend integrates with runner and produces EVAL_PREDICTIONS_SCHEMA."""
+    _, looped = _make_tiny_olmo2(seed=33, nonzero_stabilizers=True)
+    # Force all non-special tokens to emit a clean Final Answer so extraction succeeds
+    overrides = {tid: "\nFinal Answer: proved\n" for tid in range(2, 128)}
+    tok = _FakeTokenTokenizer(token_overrides=overrides)
+    backend = LoopedPyTorchBackend(
+        loop_k=3,
+        batch_size=2,
+        model=looped,
+        tokenizer=tok,
+    )
+
+    cand_rows = [
+        {
+            "item_id": "bgqa_1",
+            "tier": "in_domain",
+            "benchmark": "boardgameqa",
+            "subtask": "BoardgameQA-Main-depth1",
+            "answer_type": "bgqa_tri",
+            "valid_choices": "",
+            "question_body": "Fact 1. Rule 1.",
+            "y_true": "proved",
+            "prompt_0shot_plain": "10 20 30",
+            "prompt_0shot_chat": "10 20 30",
+            "prompt_fewshot_plain": "10 20 30 40 50",
+            "fewshot_mode": "3shot",
+            "tokens_0shot_plain": 3,
+            "tokens_0shot_chat": 3,
+            "tokens_fewshot_plain": 5,
+            "rule_depth": 1,
+            "bgqa_subset": "BoardgameQA-Main-depth1",
+            "table_id": None,
+            "table_rows": None,
+            "mmlu_subject": None,
+        },
+        {
+            "item_id": "bgqa_2",
+            "tier": "in_domain",
+            "benchmark": "boardgameqa",
+            "subtask": "BoardgameQA-Main-depth1",
+            "answer_type": "bgqa_tri",
+            "valid_choices": "",
+            "question_body": "Fact 2. Rule 2.",
+            "y_true": "disproved",
+            "prompt_0shot_plain": "12 24 36 48",
+            "prompt_0shot_chat": "12 24 36 48",
+            "prompt_fewshot_plain": "12 24 36 48 60",
+            "fewshot_mode": "3shot",
+            "tokens_0shot_plain": 4,
+            "tokens_0shot_chat": 4,
+            "tokens_fewshot_plain": 5,
+            "rule_depth": 1,
+            "bgqa_subset": "BoardgameQA-Main-depth1",
+            "table_id": None,
+            "table_rows": None,
+            "mmlu_subject": None,
+        },
+    ]
+    cand_path = tmp_path / "candidates.parquet"
+    pl.DataFrame(cand_rows, schema=CANDIDATE_ITEMS_SCHEMA).write_parquet(cand_path)
+    out_path = tmp_path / "m5_s42_k3.parquet"
+
+    df = run_stage1_baseline_eval(
+        candidates_parquet=cand_path,
+        output_parquet=out_path,
+        model_id="m5",
+        prompt_mode="0shot",
+        seed=42,
+        loop_k=3,
+        max_new_tokens=6,
+        backend=backend,
+    )
+    assert out_path.exists()
+    reloaded = pl.read_parquet(out_path)
+    assert reloaded.schema == EVAL_PREDICTIONS_SCHEMA
+    assert df.equals(reloaded)
+    assert reloaded.height == 2
+    assert set(reloaded["loop_k"].to_list()) == {3}
+    assert set(reloaded["pred_extracted"].to_list()) == {"proved"}
+    by_id = {r["item_id"]: r for r in reloaded.iter_rows(named=True)}
+    assert by_id["bgqa_1"]["is_correct"] == 1
+    assert by_id["bgqa_2"]["is_correct"] == 0
+
+
+def test_looped_backend_validation_and_set_loop_k() -> None:
+    """Verify strict greedy-only validation, context checks, and dynamic set_loop_k sizing."""
+    _, looped = _make_tiny_olmo2(seed=11)
+    tok = _FakeTokenTokenizer()
+    backend = LoopedPyTorchBackend(loop_k=1, max_context_tokens=16, model=looped, tokenizer=tok)
+    assert backend.batch_size == 32
+
+    backend.set_loop_k(4)
+    assert backend.loop_k == 4
+    assert backend.batch_size == 16
+
+    with pytest.raises(ValueError, match="temperature=0.0"):
+        backend.generate(["10 20"], temperature=0.7)
+    with pytest.raises(ValueError, match="0 tokens"):
+        backend.generate([""])
+    with pytest.raises(ValueError, match="max_context_tokens"):
+        backend.generate([" ".join(str(i + 5) for i in range(20))], max_new_tokens=4)
+
+
+def _make_parity_frame(
+    *,
+    model_id: str,
+    prompt_mode: str,
+    preds: Sequence[str],
+    truths: Sequence[str],
+) -> pl.DataFrame:
+    rows = [
+        {
+            "item_id": f"item_{i}",
+            "tier": "near_ood",
+            "benchmark": "bbh" if i % 2 == 0 else "arc_challenge",
+            "subtask": "navigate" if i % 2 == 0 else "arc_challenge",
+            "model_id": model_id,
+            "seed": 42,
+            "prompt_mode": prompt_mode,
+            "loop_k": 1,
+            "y_true": y_t,
+            "pred_raw": f"Final Answer: {p}",
+            "pred_extracted": p,
+            "is_correct": int(p == y_t),
+            "prompt_tokens": 10,
+            "gen_tokens": 5,
+            "rule_depth": None,
+            "bgqa_subset": None,
+            "table_rows": None,
+            "mmlu_subject": None,
+        }
+        for i, (p, y_t) in enumerate(zip(preds, truths, strict=True))
+    ]
+    return pl.DataFrame(rows, schema=EVAL_PREDICTIONS_SCHEMA)
+
+
+def test_verify_vllm_parity_gates() -> None:
+    """Verify <= 1.0 pp acc diff and >= 97% exact-answer agreement per mode and overall."""
+    n = 100
+    truths = ["A" if i % 2 == 0 else "B" for i in range(n)]
+    vllm_preds = list(truths)
+    # 98% agreement, 1.0 pp accuracy diff -> PASS
+    pt_preds_pass = list(truths)
+    pt_preds_pass[0] = "C"  # wrong (acc -1 pp)
+    pt_preds_pass[1] = "B"  # same as truth? truth[1] is "B", change to "C" would be -2 pp
+    # Instead flip 1 wrong -> wrong with different label? Make index 1 wrong in both vllm & pt
+    vllm_preds[1] = "C"
+    pt_preds_pass[1] = "D"  # disagrees on extracted answer, both wrong -> 98% agree, -1.0 pp diff
+
+    pt_df = pl.concat(
+        [
+            _make_parity_frame(
+                model_id="m2", prompt_mode="3shot", preds=pt_preds_pass, truths=truths
+            ),
+            _make_parity_frame(model_id="m2", prompt_mode="0shot", preds=vllm_preds, truths=truths),
+        ]
+    )
+    vllm_df = pl.concat(
+        [
+            _make_parity_frame(
+                model_id="allenai/OLMo-2-0425-1B",
+                prompt_mode="3shot",
+                preds=vllm_preds,
+                truths=truths,
+            ),
+            _make_parity_frame(
+                model_id="allenai/OLMo-2-0425-1B",
+                prompt_mode="0shot",
+                preds=vllm_preds,
+                truths=truths,
+            ),
+        ]
+    )
+
+    rep_pass = verify_vllm_parity(pt_df, vllm_df, pytorch_model_id="m2")
+    assert rep_pass.passed is True
+    assert rep_pass.n_items == 200
+    assert rep_pass.per_prompt_mode["3shot"]["exact_answer_agreement"] == pytest.approx(0.98)
+    assert rep_pass.per_prompt_mode["3shot"]["abs_acc_diff_pp"] == pytest.approx(1.0)
+
+    # 3shot drops to 96% agreement while 0shot is 100% -> overall 98%, MUST FAIL because 3shot < 97%
+    pt_preds_fail = list(pt_preds_pass)
+    pt_preds_fail[2] = "C"
+    pt_preds_fail[3] = "D"
+    pt_fail_df = pl.concat(
+        [
+            _make_parity_frame(
+                model_id="m2", prompt_mode="3shot", preds=pt_preds_fail, truths=truths
+            ),
+            _make_parity_frame(model_id="m2", prompt_mode="0shot", preds=vllm_preds, truths=truths),
+        ]
+    )
+    rep_fail = verify_vllm_parity(pt_fail_df, vllm_df, pytorch_model_id="m2")
+    assert rep_fail.passed is False
+    assert rep_fail.per_prompt_mode["3shot"]["passed"] is False
+    assert rep_fail.per_prompt_mode["0shot"]["passed"] is True

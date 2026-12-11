@@ -1,10 +1,635 @@
-"""Unified PyTorch greedy generation backend for M2-M5 across k = 1..4+ (Milestone 5)."""
+"""Unified PyTorch greedy generation backend for M2-M5 across k = 1..4+ (Milestone 5).
+
+Implements batched left-padded greedy decoding using `LoopedOLMo2` and `PerLoopKVCache`
+with length-sorted batching, dynamic batch-size capping by `k`, stop-string + early
+`Final Answer: ...\\n` detection, dynamic sequence eviction via
+`PerLoopKVCache.batch_select_indices`, and Milestone 5 `k = 1` vLLM parity verification.
+"""
 
 from __future__ import annotations
 
+import gc
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol, cast
+
+import polars as pl
+import torch
+from transformers import AutoTokenizer
+
+from llm_looping.config import (
+    BASE_1B_ID,
+    MAX_CONTEXT_TOKENS,
+    MAX_NEW_TOKENS,
+    STAGE5_BATCH_SIZE_BY_K,
+    STAGE5_PARITY_MAX_ACC_DIFF_PP,
+    STAGE5_PARITY_MIN_EXACT_AGREEMENT,
+    TEMPERATURE,
+)
+from llm_looping.data.prompts import STOP_SEQUENCES
+from llm_looping.eval.vllm_backend import GenerationOutput
+from llm_looping.models.kv_cache import PerLoopKVCache
+from llm_looping.models.looped_olmo2 import LoopedOLMo2, LoopPartition
+
+# Matches `Final Answer: <non-empty span>\n` (never triggers on empty `Final Answer:\n`
+# so multi-line `Final Answer:\nproved\n` outputs are not cut off prematurely).
+_FINAL_ANSWER_NEWLINE_RE = re.compile(
+    r"final\s+answer(?:\*\*|\*|`)?[ \t]*:(?:\*\*|\*|`)?[ \t]*[^\n]*\S[^\n]*\n",
+    re.IGNORECASE,
+)
+
+
+class DecodeTokenizer(Protocol):
+    """Minimal tokenizer protocol for batched greedy decoding in PyTorch."""
+
+    @property
+    def eos_token_id(self) -> int | list[int] | None: ...
+
+    @property
+    def pad_token_id(self) -> int | None: ...
+
+    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]: ...
+
+    def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str: ...
+
+
+def default_batch_size_for_k(loop_k: int) -> int:
+    """Return L4-safe eval batch size capped dynamically by loop depth `k`."""
+    if loop_k < 1:
+        raise ValueError(f"loop_k must be >= 1, got {loop_k}")
+    if loop_k in STAGE5_BATCH_SIZE_BY_K:
+        return STAGE5_BATCH_SIZE_BY_K[loop_k]
+    return max(4, min(16, 64 // loop_k))
+
+
+def check_stop_condition(
+    text: str,
+    *,
+    stop_sequences: Sequence[str],
+    stop_on_final_answer_newline: bool,
+) -> tuple[bool, str]:
+    """Return `(triggered, truncated_text)` at the earliest stop string or `Final Answer:` EOL."""
+    cutoffs: list[int] = []
+    for stop in stop_sequences:
+        if not stop:
+            continue
+        idx = text.find(stop)
+        if idx != -1:
+            cutoffs.append(idx)
+
+    if stop_on_final_answer_newline:
+        match = _FINAL_ANSWER_NEWLINE_RE.search(text)
+        if match is not None:
+            # Keep `Final Answer: <answer>`, drop the trailing newline and anything after.
+            cutoffs.append(match.end() - 1)
+
+    if not cutoffs:
+        return False, text
+    return True, text[: min(cutoffs)]
+
+
+def _resolve_eos_token_ids(
+    tokenizer: DecodeTokenizer,
+    model: LoopedOLMo2,
+) -> frozenset[int]:
+    """Collect all valid EOS token IDs from tokenizer and model config."""
+    ids: set[int] = set()
+    for raw in (
+        getattr(tokenizer, "eos_token_id", None),
+        getattr(model.config, "eos_token_id", None),
+    ):
+        if isinstance(raw, int):
+            ids.add(raw)
+        elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            for item in raw:
+                if isinstance(item, int):
+                    ids.add(item)
+    return frozenset(ids)
+
+
+def _resolve_pad_token_id(
+    tokenizer: DecodeTokenizer,
+    model: LoopedOLMo2,
+    eos_token_ids: frozenset[int],
+) -> int:
+    """Resolve a deterministic pad token ID matching tokenizer / model config."""
+    tok_pad = getattr(tokenizer, "pad_token_id", None)
+    if isinstance(tok_pad, int):
+        return tok_pad
+    cfg_pad = getattr(model.config, "pad_token_id", None)
+    if isinstance(cfg_pad, int):
+        return cfg_pad
+    if eos_token_ids:
+        return min(eos_token_ids)
+    return 0
+
 
 class LoopedPyTorchBackend:
-    """Placeholder for Milestone 5 unified PyTorch 1B evaluation backend."""
+    """Unified PyTorch greedy generation backend for M2, M3, M4, and M5 across `k = 1..4+`."""
 
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        raise NotImplementedError("LoopedPyTorchBackend will be implemented in Milestone 5.")
+    def __init__(
+        self,
+        model_id_or_path: str | Path | None = None,
+        *,
+        loop_k: int = 1,
+        batch_size: int | None = None,
+        dtype: torch.dtype | None = None,
+        device: str | torch.device | None = None,
+        max_context_tokens: int = MAX_CONTEXT_TOKENS,
+        stop_on_final_answer_newline: bool = True,
+        stop_sequences: Sequence[str] | None = None,
+        partition: LoopPartition | None = None,
+        tokenizer_id_or_path: str | Path | None = None,
+        model: LoopedOLMo2 | None = None,
+        tokenizer: DecodeTokenizer | None = None,
+    ) -> None:
+        if loop_k < 1:
+            raise ValueError(f"loop_k must be >= 1, got {loop_k}")
+        if batch_size is not None and batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if max_context_tokens < 2:
+            raise ValueError(f"max_context_tokens must be >= 2, got {max_context_tokens}")
+        if (model is None) != (tokenizer is None):
+            raise ValueError("Provide both `model` and `tokenizer` together, or neither.")
+        if model is None and model_id_or_path is None:
+            raise ValueError(
+                "Provide either `model_id_or_path` or a pre-loaded `(model, tokenizer)`."
+            )
+
+        self.model_id_or_path = (
+            Path(model_id_or_path) if isinstance(model_id_or_path, Path) else model_id_or_path
+        )
+        self.tokenizer_id_or_path = tokenizer_id_or_path
+        self.loop_k = loop_k
+        self._explicit_batch_size = batch_size
+        self.batch_size = batch_size if batch_size is not None else default_batch_size_for_k(loop_k)
+        self.max_context_tokens = max_context_tokens
+        self.stop_on_final_answer_newline = stop_on_final_answer_newline
+        self.stop_sequences: tuple[str, ...] = (
+            tuple(STOP_SEQUENCES) if stop_sequences is None else tuple(stop_sequences)
+        )
+        self.partition = partition
+
+        self._owns_model = model is None
+        self._model: LoopedOLMo2 | None = model
+        self._tokenizer: DecodeTokenizer | None = tokenizer
+
+        if device is not None:
+            self._device = torch.device(device)
+        elif model is not None:
+            self._device = next(model.parameters()).device
+        else:
+            self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        if dtype is not None:
+            self._dtype: torch.dtype | None = dtype
+        elif model is not None:
+            self._dtype = next(model.parameters()).dtype
+        else:
+            self._dtype = torch.bfloat16 if self._device.type == "cuda" else torch.float32
+
+    def set_loop_k(self, loop_k: int, *, batch_size: int | None = None) -> None:
+        """Update active loop depth `k` (and dynamically adjust default batch size)."""
+        if loop_k < 1:
+            raise ValueError(f"loop_k must be >= 1, got {loop_k}")
+        if batch_size is not None and batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        self.loop_k = loop_k
+        if batch_size is not None:
+            self._explicit_batch_size = batch_size
+            self.batch_size = batch_size
+        elif self._explicit_batch_size is not None:
+            self.batch_size = self._explicit_batch_size
+        else:
+            self.batch_size = default_batch_size_for_k(loop_k)
+
+    def _ensure_loaded(self) -> tuple[LoopedOLMo2, DecodeTokenizer]:
+        if self._model is not None and self._tokenizer is not None:
+            return self._model, self._tokenizer
+
+        assert self.model_id_or_path is not None
+        model_ref = str(self.model_id_or_path)
+        tok_source = (
+            str(self.tokenizer_id_or_path) if self.tokenizer_id_or_path is not None else model_ref
+        )
+        if self.tokenizer_id_or_path is None:
+            candidate_dir = Path(model_ref)
+            if candidate_dir.is_dir() and not (
+                (candidate_dir / "tokenizer.json").exists()
+                or (candidate_dir / "tokenizer_config.json").exists()
+            ):
+                tok_source = BASE_1B_ID
+
+        tokenizer: Any = AutoTokenizer.from_pretrained(tok_source)
+        model = LoopedOLMo2.from_pretrained(
+            self.model_id_or_path,
+            partition=self.partition,
+            loop_gradient_checkpointing=False,
+            torch_dtype=self._dtype,
+        )
+        model.to(device=self._device)
+        model.eval()
+        self._model = model
+        self._tokenizer = tokenizer
+        return model, tokenizer
+
+    def _generate_batch(
+        self,
+        model: LoopedOLMo2,
+        tokenizer: DecodeTokenizer,
+        batch_prompt_ids: Sequence[list[int]],
+        *,
+        max_new_tokens: int,
+        use_stop_sequences: bool,
+        eos_token_ids: frozenset[int],
+        pad_token_id: int,
+    ) -> list[GenerationOutput]:
+        """Run left-padded batched greedy decoding with dynamic finished-sequence eviction."""
+        bsz = len(batch_prompt_ids)
+        prompt_lens = [len(ids) for ids in batch_prompt_ids]
+        max_prompt_len = max(prompt_lens)
+        if max_prompt_len > self.max_context_tokens:
+            raise ValueError(
+                f"Prompt length {max_prompt_len} exceeds max_context_tokens="
+                f"{self.max_context_tokens}."
+            )
+
+        if max_new_tokens <= 0:
+            return [
+                GenerationOutput(text="", prompt_tokens=plen, gen_tokens=0) for plen in prompt_lens
+            ]
+
+        per_item_token_budget = [
+            min(max_new_tokens, self.max_context_tokens - plen) for plen in prompt_lens
+        ]
+        max_steps = max(per_item_token_budget, default=0)
+        if max_steps <= 0:
+            return [
+                GenerationOutput(text="", prompt_tokens=plen, gen_tokens=0) for plen in prompt_lens
+            ]
+
+        device = self._device
+        prefill_ids = torch.full(
+            (bsz, max_prompt_len), pad_token_id, dtype=torch.long, device=device
+        )
+        attn_mask = torch.zeros((bsz, max_prompt_len), dtype=torch.long, device=device)
+        for row_idx, ids in enumerate(batch_prompt_ids):
+            seq_len = len(ids)
+            start = max_prompt_len - seq_len
+            prefill_ids[row_idx, start:] = torch.tensor(ids, dtype=torch.long, device=device)
+            attn_mask[row_idx, start:] = 1
+        pos_ids = (attn_mask.cumsum(dim=-1) - 1).clamp(min=0)
+        last_pos = pos_ids[:, -1:].clone()
+
+        generated_ids: list[list[int]] = [[] for _ in range(bsz)]
+        finished_texts: list[str | None] = [None] * bsz
+        active_slots: list[int] = [idx for idx in range(bsz) if per_item_token_budget[idx] > 0]
+        for idx in range(bsz):
+            if per_item_token_budget[idx] <= 0:
+                finished_texts[idx] = ""
+
+        if len(active_slots) < bsz:
+            keep0 = torch.tensor(active_slots, dtype=torch.long, device=device)
+            prefill_ids = prefill_ids.index_select(0, keep0)
+            attn_mask = attn_mask.index_select(0, keep0)
+            pos_ids = pos_ids.index_select(0, keep0)
+            last_pos = last_pos.index_select(0, keep0)
+
+        kv_cache = PerLoopKVCache()
+
+        with torch.inference_mode():
+            prefill_out = model(
+                input_ids=prefill_ids,
+                attention_mask=attn_mask,
+                position_ids=pos_ids,
+                num_loops=self.loop_k,
+                kv_cache=kv_cache,
+                use_cache=True,
+            )
+            next_tokens = prefill_out.logits[:, -1, :].argmax(dim=-1)
+
+            for step in range(max_steps):
+                next_token_list = next_tokens.tolist()
+                keep_local_indices: list[int] = []
+                next_active_slots: list[int] = []
+
+                for local_idx, slot in enumerate(active_slots):
+                    tok_id = int(next_token_list[local_idx])
+                    if tok_id in eos_token_ids:
+                        finished_texts[slot] = str(
+                            tokenizer.decode(generated_ids[slot], skip_special_tokens=True)
+                        )
+                        continue
+
+                    generated_ids[slot].append(tok_id)
+                    if use_stop_sequences:
+                        decoded = str(
+                            tokenizer.decode(generated_ids[slot], skip_special_tokens=True)
+                        )
+                        triggered, clipped = check_stop_condition(
+                            decoded,
+                            stop_sequences=self.stop_sequences,
+                            stop_on_final_answer_newline=self.stop_on_final_answer_newline,
+                        )
+                        if triggered:
+                            finished_texts[slot] = clipped
+                            continue
+
+                    if len(generated_ids[slot]) >= per_item_token_budget[slot]:
+                        finished_texts[slot] = str(
+                            tokenizer.decode(generated_ids[slot], skip_special_tokens=True)
+                        )
+                        continue
+
+                    keep_local_indices.append(local_idx)
+                    next_active_slots.append(slot)
+
+                if not keep_local_indices or step + 1 >= max_steps:
+                    break
+
+                if len(keep_local_indices) < len(active_slots):
+                    keep_tensor = torch.tensor(keep_local_indices, dtype=torch.long, device=device)
+                    kv_cache.batch_select_indices(keep_tensor)
+                    attn_mask = attn_mask.index_select(0, keep_tensor)
+                    last_pos = last_pos.index_select(0, keep_tensor)
+                    next_tokens = next_tokens.index_select(0, keep_tensor)
+                    active_slots = next_active_slots
+
+                cur_ids = next_tokens.unsqueeze(-1)
+                attn_mask = torch.cat(
+                    [
+                        attn_mask,
+                        torch.ones((len(active_slots), 1), dtype=torch.long, device=device),
+                    ],
+                    dim=-1,
+                )
+                last_pos = last_pos + 1
+
+                step_out = model(
+                    input_ids=cur_ids,
+                    attention_mask=attn_mask,
+                    position_ids=last_pos,
+                    num_loops=self.loop_k,
+                    kv_cache=kv_cache,
+                    use_cache=True,
+                )
+                next_tokens = step_out.logits[:, -1, :].argmax(dim=-1)
+
+        outputs: list[GenerationOutput] = []
+        for idx in range(bsz):
+            final_text = finished_texts[idx]
+            if final_text is None:
+                decoded = str(tokenizer.decode(generated_ids[idx], skip_special_tokens=True))
+                if use_stop_sequences:
+                    _, decoded = check_stop_condition(
+                        decoded,
+                        stop_sequences=self.stop_sequences,
+                        stop_on_final_answer_newline=self.stop_on_final_answer_newline,
+                    )
+                final_text = decoded
+            outputs.append(
+                GenerationOutput(
+                    text=final_text,
+                    prompt_tokens=prompt_lens[idx],
+                    gen_tokens=len(generated_ids[idx]),
+                )
+            )
+        return outputs
+
+    def generate(
+        self,
+        prompts: Sequence[str],
+        *,
+        max_new_tokens: int = MAX_NEW_TOKENS,
+        temperature: float = TEMPERATURE,
+        use_stop_sequences: bool = True,
+    ) -> list[GenerationOutput]:
+        """Run deterministic batched greedy generation across `prompts` at `self.loop_k`."""
+        if temperature != 0.0:
+            raise ValueError(
+                f"LoopedPyTorchBackend supports strictly deterministic greedy decoding "
+                f"(temperature=0.0), got temperature={temperature}."
+            )
+        if not prompts:
+            return []
+
+        model, tokenizer = self._ensure_loaded()
+        was_training = model.training
+        model.eval()
+        eos_token_ids = _resolve_eos_token_ids(tokenizer, model)
+        pad_token_id = _resolve_pad_token_id(tokenizer, model, eos_token_ids)
+
+        encoded_prompts: list[list[int]] = []
+        for idx, prompt in enumerate(prompts):
+            ids = list(tokenizer.encode(prompt, add_special_tokens=False))
+            if not ids:
+                raise ValueError(f"Prompt at index {idx} tokenized to 0 tokens.")
+            encoded_prompts.append(ids)
+
+        # Sort by tokenized prompt length to minimize left-padding waste, then restore order.
+        order = sorted(range(len(encoded_prompts)), key=lambda i: (len(encoded_prompts[i]), i))
+        results: list[GenerationOutput | None] = [None] * len(encoded_prompts)
+
+        try:
+            for start in range(0, len(order), self.batch_size):
+                chunk_indices = order[start : start + self.batch_size]
+                chunk_ids = [encoded_prompts[i] for i in chunk_indices]
+                chunk_outs = self._generate_batch(
+                    model,
+                    tokenizer,
+                    chunk_ids,
+                    max_new_tokens=max_new_tokens,
+                    use_stop_sequences=use_stop_sequences,
+                    eos_token_ids=eos_token_ids,
+                    pad_token_id=pad_token_id,
+                )
+                for orig_idx, out in zip(chunk_indices, chunk_outs, strict=True):
+                    results[orig_idx] = out
+        finally:
+            if was_training:
+                model.train()
+
+        return [out for out in results if out is not None]
+
+    def close(self) -> None:
+        """Release owned model and tokenizer references and free CUDA cache."""
+        if not self._owns_model:
+            return
+        self._model = None
+        self._tokenizer = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+@dataclass(frozen=True)
+class ParityCheckReport:
+    """Milestone 5 exit-gate report comparing PyTorch `k=1` vs Stage 1 `vLLM` predictions."""
+
+    n_items: int
+    pytorch_accuracy: float
+    vllm_accuracy: float
+    acc_diff_pp: float
+    abs_acc_diff_pp: float
+    exact_answer_agreement: float
+    is_correct_agreement: float
+    max_acc_diff_pp: float
+    min_exact_agreement: float
+    per_prompt_mode: dict[str, dict[str, Any]]
+    per_benchmark: dict[str, dict[str, Any]]
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n_items": self.n_items,
+            "pytorch_accuracy": self.pytorch_accuracy,
+            "vllm_accuracy": self.vllm_accuracy,
+            "acc_diff_pp": self.acc_diff_pp,
+            "abs_acc_diff_pp": self.abs_acc_diff_pp,
+            "exact_answer_agreement": self.exact_answer_agreement,
+            "is_correct_agreement": self.is_correct_agreement,
+            "max_acc_diff_pp": self.max_acc_diff_pp,
+            "min_exact_agreement": self.min_exact_agreement,
+            "per_prompt_mode": self.per_prompt_mode,
+            "per_benchmark": self.per_benchmark,
+            "passed": self.passed,
+        }
+
+
+def _series_mean(series: pl.Series) -> float:
+    val = series.mean()
+    return 0.0 if val is None else float(cast(float | int, val))
+
+
+def _compute_parity_slice(
+    joined: pl.DataFrame,
+    *,
+    max_acc_diff_pp: float,
+    min_exact_agreement: float,
+) -> dict[str, Any]:
+    n_items = joined.height
+    pt_acc = _series_mean(joined["is_correct_pt"])
+    vllm_acc = _series_mean(joined["is_correct_vllm"])
+    acc_diff_pp = (pt_acc - vllm_acc) * 100.0
+    abs_acc_diff_pp = abs(acc_diff_pp)
+    exact_agree = _series_mean(joined["pred_extracted_pt"] == joined["pred_extracted_vllm"])
+    correct_agree = _series_mean(joined["is_correct_pt"] == joined["is_correct_vllm"])
+    passed = (
+        abs_acc_diff_pp <= max_acc_diff_pp + 1e-12 and exact_agree + 1e-12 >= min_exact_agreement
+    )
+    return {
+        "n_items": n_items,
+        "pytorch_accuracy": pt_acc,
+        "vllm_accuracy": vllm_acc,
+        "acc_diff_pp": acc_diff_pp,
+        "abs_acc_diff_pp": abs_acc_diff_pp,
+        "exact_answer_agreement": exact_agree,
+        "is_correct_agreement": correct_agree,
+        "passed": passed,
+    }
+
+
+def verify_vllm_parity(
+    pytorch_df: pl.DataFrame,
+    vllm_df: pl.DataFrame,
+    *,
+    pytorch_model_id: str | None = None,
+    vllm_model_id: str = BASE_1B_ID,
+    max_acc_diff_pp: float = STAGE5_PARITY_MAX_ACC_DIFF_PP,
+    min_exact_agreement: float = STAGE5_PARITY_MIN_EXACT_AGREEMENT,
+) -> ParityCheckReport:
+    """Verify Milestone 5 `M2 (k=1)` PyTorch parity against Stage 1 `vLLM` predictions.
+
+    Requires BOTH overall and every evaluated `prompt_mode` slice to satisfy:
+    - `abs(pytorch_acc - vllm_acc) <= max_acc_diff_pp` (default `1.0` percentage point), and
+    - `exact_answer_agreement >= min_exact_agreement` (default `0.97`).
+    """
+    pt = pytorch_df.filter(pl.col("loop_k") == 1)
+    if pytorch_model_id is not None:
+        pt = pt.filter(pl.col("model_id") == pytorch_model_id)
+    if pt.height == 0:
+        raise ValueError("No k=1 rows found in pytorch_df for parity verification.")
+
+    ref = vllm_df.filter((pl.col("model_id") == vllm_model_id) & (pl.col("loop_k") == 1))
+    if ref.height == 0:
+        raise ValueError(f"No k=1 rows found in vllm_df for model_id={vllm_model_id!r}.")
+
+    key_cols = ["item_id", "prompt_mode"]
+    if pt.unique(subset=key_cols).height != pt.height:
+        raise ValueError(f"Duplicate {key_cols} keys in pytorch_df; filter to one model_id/seed.")
+    if ref.unique(subset=key_cols).height != ref.height:
+        raise ValueError(f"Duplicate {key_cols} keys in vllm_df for model_id={vllm_model_id!r}.")
+
+    joined = pt.select(
+        [
+            "item_id",
+            "prompt_mode",
+            "benchmark",
+            pl.col("pred_extracted").alias("pred_extracted_pt"),
+            pl.col("is_correct").alias("is_correct_pt"),
+        ]
+    ).join(
+        ref.select(
+            [
+                "item_id",
+                "prompt_mode",
+                pl.col("pred_extracted").alias("pred_extracted_vllm"),
+                pl.col("is_correct").alias("is_correct_vllm"),
+            ]
+        ),
+        on=key_cols,
+        how="inner",
+    )
+    if joined.height == 0:
+        raise ValueError(
+            "Zero overlapping (item_id, prompt_mode) rows between pytorch_df and vllm_df."
+        )
+    if joined.height != pt.height:
+        raise ValueError(
+            f"Incomplete parity overlap: pytorch_df had {pt.height} rows, but only "
+            f"{joined.height} matched vllm_df."
+        )
+
+    overall = _compute_parity_slice(
+        joined,
+        max_acc_diff_pp=max_acc_diff_pp,
+        min_exact_agreement=min_exact_agreement,
+    )
+
+    per_prompt_mode: dict[str, dict[str, Any]] = {}
+    for mode in sorted(joined["prompt_mode"].unique().to_list()):
+        mode_df = joined.filter(pl.col("prompt_mode") == mode)
+        per_prompt_mode[str(mode)] = _compute_parity_slice(
+            mode_df,
+            max_acc_diff_pp=max_acc_diff_pp,
+            min_exact_agreement=min_exact_agreement,
+        )
+
+    per_benchmark: dict[str, dict[str, Any]] = {}
+    for bench in sorted(joined["benchmark"].unique().to_list()):
+        bench_df = joined.filter(pl.col("benchmark") == bench)
+        per_benchmark[str(bench)] = _compute_parity_slice(
+            bench_df,
+            max_acc_diff_pp=max_acc_diff_pp,
+            min_exact_agreement=min_exact_agreement,
+        )
+
+    passed = bool(overall["passed"]) and all(
+        bool(stats["passed"]) for stats in per_prompt_mode.values()
+    )
+    return ParityCheckReport(
+        n_items=int(overall["n_items"]),
+        pytorch_accuracy=float(overall["pytorch_accuracy"]),
+        vllm_accuracy=float(overall["vllm_accuracy"]),
+        acc_diff_pp=float(overall["acc_diff_pp"]),
+        abs_acc_diff_pp=float(overall["abs_acc_diff_pp"]),
+        exact_answer_agreement=float(overall["exact_answer_agreement"]),
+        is_correct_agreement=float(overall["is_correct_agreement"]),
+        max_acc_diff_pp=max_acc_diff_pp,
+        min_exact_agreement=min_exact_agreement,
+        per_prompt_mode=per_prompt_mode,
+        per_benchmark=per_benchmark,
+        passed=passed,
+    )
