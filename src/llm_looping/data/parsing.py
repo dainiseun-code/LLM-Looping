@@ -16,6 +16,10 @@ _INNER_FINAL_ANSWER_PREFIX_RE = re.compile(
     r"^(?:the\s+)?final\s+answer\s+is\s*:?\s*",
     re.IGNORECASE,
 )
+_STATEMENT_IS_PREFIX_RE = re.compile(
+    r"^the\s+(?:statement|claim)\s+is\s+",
+    re.IGNORECASE,
+)
 # Case-insensitive "option" prefix only; option letter must be uppercase A-G and standalone
 # or parenthesized/punctuated so prose like "A decrease..." / "a cat" is rejected.
 _MCQ_LETTER_RE = re.compile(
@@ -30,9 +34,10 @@ _MCQ_LETTER_RE = re.compile(
 _NUMERIC_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 _BOXED_FULL_RE = re.compile(r"^\$?\s*\\boxed\{(.+)\}\s*\$?$")
 _BOXED_INLINE_RE = re.compile(r"\\boxed\{([^{}]*)\}")
+_TEXT_INLINE_RE = re.compile(r"\\text\{([^{}]*)\}")
 _INLINE_MATH_FULL_RE = re.compile(r"^\\\((.+)\\\)$")
 _DISPLAY_MATH_FULL_RE = re.compile(r"^\\\[(.+)\\\]$")
-_INLINE_MATH_LEADING_RE = re.compile(r"^\\\(([^\\]+?)\\\)(?=\s*$|\s*[.,;:\-])")
+_INLINE_MATH_LEADING_RE = re.compile(r"^\\\((.+?)\\\)(?=\s*$|\s*[.,;:\-])")
 _TRAILING_LATEX_TEXT_CLOSE_RE = re.compile(r"\}\s*\\\]\s*$")
 _FACT_ID_RE = re.compile(r"\bFact\s*(\d+)\b", re.IGNORECASE)
 _RULE_ID_RE = re.compile(r"\bRule\s*(\d+)\b", re.IGNORECASE)
@@ -61,20 +66,27 @@ def _unwrap_boxed(text: str) -> str:
         s = m_inline.group(1).strip() if m_inline else _INLINE_MATH_LEADING_RE.sub(r"\1", s).strip()
     if "{" not in s:
         s = _TRAILING_LATEX_TEXT_CLOSE_RE.sub("", s).strip()
-    m_full = _BOXED_FULL_RE.match(s)
-    s = m_full.group(1).strip() if m_full else _BOXED_INLINE_RE.sub(r"\1", s).strip()
+    for _ in range(3):
+        prev = s
+        s = _TEXT_INLINE_RE.sub(r"\1", s).strip()
+        m_full = _BOXED_FULL_RE.match(s)
+        s = m_full.group(1).strip() if m_full else _BOXED_INLINE_RE.sub(r"\1", s).strip()
+        if s == prev:
+            break
     if len(s) >= 2 and s.startswith("$") and s.endswith("$"):
         s = s[1:-1].strip()
     return s
 
 
-def _clean_raw_span(span: str) -> str:
+def _clean_raw_span(span: str, *, strip_statement_is: bool = False) -> str:
     """Strip markdown, post-delimiter RLVR echo, LaTeX wrappers, quotes, and keep first line."""
     text = span.strip()
     text = text.splitlines()[0].strip() if text else ""
     text = text.replace("**", "").replace("`", "").strip()
     text = text.strip("\"'").strip()
     text = _INNER_FINAL_ANSWER_PREFIX_RE.sub("", text).strip()
+    if strip_statement_is:
+        text = _STATEMENT_IS_PREFIX_RE.sub("", text).strip()
     text = _unwrap_boxed(text)
     text = text.strip("\"'").strip()
     return text
@@ -123,7 +135,10 @@ def canonicalize_answer(
     valid_choices: Collection[str] | None = None,
 ) -> str:
     """Canonicalize an extracted answer span according to the benchmark's answer_type."""
-    text = _clean_raw_span(raw)
+    text = _clean_raw_span(
+        raw,
+        strip_statement_is=answer_type in {"tabfact_bin", "bgqa_tri"},
+    )
     if not text:
         return ""
 

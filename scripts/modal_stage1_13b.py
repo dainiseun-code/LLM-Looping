@@ -1,20 +1,23 @@
-"""Modal cloud runner for Stage 1 M1 (allenai/OLMo-2-1124-13B-Instruct) baseline evaluation.
+"""Modal cloud runner for Stage 1 Instruct baselines (13B / 32B) via offline vLLM batching.
 
 Runs our exact `llm_looping.eval.runner.run_stage1_baseline_eval` (offline vLLM batching,
-deterministic greedy decoding, `max_new_tokens=1024`) on a single 48-80 GB Modal GPU
-(`H100` -> `A100-80GB` -> `L40S` fallback), caching Hugging Face weights and committing
-completed benchmark slices to persistent Modal Volumes v2 for resume safety.
+deterministic greedy decoding, `max_new_tokens=1024`) on a single 80 GB+ Modal GPU
+(`H100` -> `A100-80GB` fallback, so both `13B` and `32B` fit in unquantized `bfloat16`),
+caching Hugging Face weights and vLLM/FlashInfer kernels in persistent Modal Volumes v2.
 
 Note: Top-level imports use only stdlib + `modal` so this script works with a globally
 installed `modal` CLI (outside the repo `.venv`).
 
 Usage:
     modal run --detach scripts/modal_stage1_13b.py
-    modal run --detach scripts/modal_stage1_13b.py --benchmarks boardgameqa,tabfact --overwrite
+    modal run --detach scripts/modal_stage1_13b.py \
+        --model-id allenai/OLMo-2-0325-32B-Instruct \
+        --benchmarks boardgameqa,tabfact
 """
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -26,16 +29,15 @@ SRC_DIR = REPO_ROOT / "src"
 LOCAL_CANDIDATES = REPO_ROOT / "artifacts" / "stage1_candidates" / "stage1_candidate_items.parquet"
 LOCAL_SHARDS_DIR = REPO_ROOT / "artifacts" / "stage1_shards"
 
-MODEL_ID = "allenai/OLMo-2-1124-13B-Instruct"
+DEFAULT_MODEL_ID = "allenai/OLMo-2-1124-13B-Instruct"
 PROMPT_MODE = "0shot_chat"
 SEED = 42
-SHARD_FILENAME = "allenai__OLMo-2-1124-13B-Instruct__0shot_chat__seed42__k1.parquet"
 REMOTE_CANDIDATES_REL = "inputs/stage1_candidate_items.parquet"
-REMOTE_SHARD_REL = f"stage1_shards/{SHARD_FILENAME}"
 
 RESULTS_VOL_NAME = "llm-looping-results"
 HF_CACHE_VOL_NAME = "llm-looping-hf-cache"
 VLLM_CACHE_VOL_NAME = "llm-looping-vllm-cache"
+FLASHINFER_CACHE_VOL_NAME = "llm-looping-flashinfer-cache"
 
 ALL_BENCHMARKS: tuple[str, ...] = (
     "arc_challenge",
@@ -46,10 +48,22 @@ ALL_BENCHMARKS: tuple[str, ...] = (
     "tabfact",
 )
 
+_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _shard_filename(model_id: str, prompt_mode: str = PROMPT_MODE, seed: int = SEED) -> str:
+    model_slug = _SLUG_RE.sub("__", model_id.strip()).strip("_")
+    mode_slug = _SLUG_RE.sub("__", prompt_mode.strip()).strip("_")
+    return f"{model_slug}__{mode_slug}__seed{seed}__k1.parquet"
+
+
 app = modal.App("llm-looping-stage1-13b")
 
 hf_cache_vol = modal.Volume.from_name(HF_CACHE_VOL_NAME, create_if_missing=True, version=2)
 vllm_cache_vol = modal.Volume.from_name(VLLM_CACHE_VOL_NAME, create_if_missing=True, version=2)
+flashinfer_cache_vol = modal.Volume.from_name(
+    FLASHINFER_CACHE_VOL_NAME, create_if_missing=True, version=2
+)
 results_vol = modal.Volume.from_name(RESULTS_VOL_NAME, create_if_missing=True, version=2)
 
 vllm_image = (
@@ -80,21 +94,23 @@ vllm_image = (
 
 @app.function(
     image=vllm_image,
-    gpu=["H100", "A100-80GB", "L40S"],
+    gpu=["H100", "A100-80GB"],
     timeout=3 * 60 * 60,
     volumes={
         "/root/.cache/huggingface": hf_cache_vol,
         "/root/.cache/vllm": vllm_cache_vol,
+        "/root/.cache/flashinfer": flashinfer_cache_vol,
         "/results": results_vol,
     },
 )
 def run_stage1_13b(
     *,
+    model_id: str = DEFAULT_MODEL_ID,
     benchmarks: list[str] | None = None,
     overwrite: bool = False,
     gpu_memory_utilization: float = 0.90,
 ) -> str:
-    """Run Stage 1 M1 (13B-Instruct) baseline evaluation inside Modal and commit per benchmark."""
+    """Run Stage 1 Instruct baseline evaluation inside Modal and commit per benchmark."""
     if "/app/src" not in sys.path:
         sys.path.insert(0, "/app/src")
 
@@ -123,27 +139,27 @@ def run_stage1_13b(
     shards_dir = Path("/results/stage1_shards")
     shard_path = stage1_shard_path(
         shards_dir,
-        model_id=MODEL_ID,
+        model_id=model_id,
         prompt_mode=PROMPT_MODE,
         seed=SEED,
     )
     target_benchmarks = list(benchmarks) if benchmarks else list(ALL_BENCHMARKS)
     print(
-        f"Starting {MODEL_ID} ({PROMPT_MODE}, max_new_tokens={MAX_NEW_TOKENS}, "
+        f"Starting {model_id} ({PROMPT_MODE}, max_new_tokens={MAX_NEW_TOKENS}, "
         f"benchmarks={target_benchmarks}, overwrite={overwrite})"
     )
 
     backend = VLLMBackend(
-        model_id=MODEL_ID,
+        model_id=model_id,
         gpu_memory_utilization=gpu_memory_utilization,
     )
     try:
         for bench in target_benchmarks:
-            print(f"\n=== Evaluating {MODEL_ID} on benchmark={bench} ===", flush=True)
+            print(f"\n=== Evaluating {model_id} on benchmark={bench} ===", flush=True)
             run_stage1_baseline_eval(
                 candidates_parquet=candidates_path,
                 output_parquet=shard_path,
-                model_id=MODEL_ID,
+                model_id=model_id,
                 prompt_mode=PROMPT_MODE,
                 seed=SEED,
                 max_new_tokens=MAX_NEW_TOKENS,
@@ -159,6 +175,7 @@ def run_stage1_13b(
         results_vol.commit()
         hf_cache_vol.commit()
         vllm_cache_vol.commit()
+        flashinfer_cache_vol.commit()
 
     print_stage1_staircase_summary(shard_path)
     return f"stage1_shards/{shard_path.name}"
@@ -166,11 +183,12 @@ def run_stage1_13b(
 
 @app.local_entrypoint()
 def main(
+    model_id: str = DEFAULT_MODEL_ID,
     benchmarks: str = "",
     overwrite: bool = False,
     gpu_memory_utilization: float = 0.90,
 ) -> None:
-    """Upload frozen Stage 1 candidates, run M1 (13B) on Modal, and download the finished shard."""
+    """Upload frozen Stage 1 candidates, run Instruct baseline on Modal, and download the shard."""
     if not LOCAL_CANDIDATES.exists():
         raise FileNotFoundError(
             f"Missing frozen candidates Parquet: {LOCAL_CANDIDATES}. "
@@ -178,15 +196,19 @@ def main(
         )
 
     bench_list = [b.strip() for b in benchmarks.split(",") if b.strip()] or None
+    shard_name = _shard_filename(model_id)
+    remote_shard_rel = f"stage1_shards/{shard_name}"
+
     print(f"Uploading {LOCAL_CANDIDATES.name} -> modal volume '{RESULTS_VOL_NAME}'...")
     with results_vol.batch_upload(force=True) as batch:
         batch.put_file(str(LOCAL_CANDIDATES), f"/{REMOTE_CANDIDATES_REL}")
 
     print(
         "Tip: if you detach or close your laptop, pull the shard once finished with:\n"
-        f"  modal volume get {RESULTS_VOL_NAME} {REMOTE_SHARD_REL} {LOCAL_SHARDS_DIR}/"
+        f"  modal volume get {RESULTS_VOL_NAME} {remote_shard_rel} {LOCAL_SHARDS_DIR}/"
     )
     shard_rel = run_stage1_13b.remote(
+        model_id=model_id,
         benchmarks=bench_list,
         overwrite=overwrite,
         gpu_memory_utilization=gpu_memory_utilization,
@@ -199,4 +221,4 @@ def main(
         for chunk in results_vol.read_file(shard_rel):
             fh.write(chunk)
     tmp_out.replace(local_out)
-    print(f"Downloaded finished M1 (13B) shard -> {local_out}")
+    print(f"Downloaded finished {model_id} shard -> {local_out}")

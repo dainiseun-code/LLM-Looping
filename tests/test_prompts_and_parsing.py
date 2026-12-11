@@ -134,6 +134,19 @@ def test_chat_zero_shot_format_avoids_placeholders_and_cites_bgqa() -> None:
         ("**Final Answer: The final answer is C.**", "mcq_letter", "C"),
         ("\\[ \\text{Final Answer: B} \\]", "mcq_letter", "B"),
         ("Final Answer: \\[ \\boxed{42} \\]", "numeric", "42"),
+        ("Final Answer: The final answer is \\( \\boxed{D} \\).", "mcq_letter", "D"),
+        (
+            "Final Answer: The final answer is \\( \\text{C} \\). I hope it is correct.",
+            "mcq_letter",
+            "C",
+        ),
+        ("Final Answer: The final answer is \\(\\boxed{\\text{B}}\\).", "mcq_letter", "B"),
+        ("Final Answer: The statement is entailed.", "tabfact_bin", "entailed"),
+        ("**Final Answer:** The statement is refuted.", "tabfact_bin", "refuted"),
+        ("Final Answer: The claim is proved.", "bgqa_tri", "proved"),
+        # Strict rejections for negated statement phrasing or missing Final Answer:
+        ("Final Answer: The statement is not entailed by the table.", "tabfact_bin", ""),
+        ("The statement is entailed.", "tabfact_bin", ""),
         (
             "Final Answer: \\(\\left( \\{ \\{ \\} \\right] \\left[ \\right]\\)",
             "dyck",
