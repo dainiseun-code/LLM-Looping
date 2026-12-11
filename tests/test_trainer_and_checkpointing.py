@@ -7,6 +7,7 @@ import math
 import random
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -753,14 +754,17 @@ def test_milestone35_pilot_runner_and_gate_logic(tmp_path: Path) -> None:
     assert report["global_step"] == 4
     # Full 3-epoch horizon on 20 examples (20/2=10 mbs -> 5 steps/epoch * 3 = 15 steps)
     assert report["full_schedule_steps"] == 15
+    # decisions.md §6: only stability gates block; val margin & path efficiency are reported
     assert set(report["gates"]) == {
-        "mean_abs_alpha_passed",
-        "max_abs_alpha_passed",
-        "val_loss_margin_passed",
+        "alpha_retained_passed",
+        "frac_active_channels_passed",
         "no_grad_norm_spikes",
     }
+    assert set(report["reported_checks"]) == {"val_loss_margin_met", "alpha_path_efficiency_met"}
+    assert "extend_to_300_recommended" not in report
 
     # Unit-test gate verdict truth table directly
+    active = {"frac_active_channels": 1.0, "alpha_path_efficiency": 0.9}
     passed = evaluate_pilot_gates(
         final_val_metrics={
             "mean_abs_alpha": 0.04,
@@ -770,10 +774,15 @@ def test_milestone35_pilot_runner_and_gate_logic(tmp_path: Path) -> None:
         },
         grad_norms=[1.2, 1.1, 0.9, 1.0, 0.95],
         warmup_steps=1,
+        alpha_path_metrics=active,
     )
     assert passed["all_gates_passed"] is True
-    assert passed["extend_to_300_recommended"] is False
+    assert passed["reported_checks"] == {
+        "val_loss_margin_met": True,
+        "alpha_path_efficiency_met": True,
+    }
 
+    # A k3-vs-k1 margin below 0.01 is reported but no longer blocks Stage 4
     lagging_loss = evaluate_pilot_gates(
         final_val_metrics={
             "mean_abs_alpha": 0.04,
@@ -783,9 +792,10 @@ def test_milestone35_pilot_runner_and_gate_logic(tmp_path: Path) -> None:
         },
         grad_norms=[1.2, 1.1, 0.9, 1.0, 0.95],
         warmup_steps=1,
+        alpha_path_metrics=active,
     )
-    assert lagging_loss["all_gates_passed"] is False
-    assert lagging_loss["extend_to_300_recommended"] is True
+    assert lagging_loss["all_gates_passed"] is True
+    assert lagging_loss["reported_checks"]["val_loss_margin_met"] is False
 
     spike = evaluate_pilot_gates(
         final_val_metrics={
@@ -796,10 +806,169 @@ def test_milestone35_pilot_runner_and_gate_logic(tmp_path: Path) -> None:
         },
         grad_norms=[1.2, 1.0, 1.1, 25.0, 1.0],
         warmup_steps=1,
+        alpha_path_metrics=active,
     )
     assert spike["gates"]["no_grad_norm_spikes"] is False
     assert spike["all_gates_passed"] is False
-    assert spike["extend_to_300_recommended"] is False
+    assert spike["gates"]["alpha_retained_passed"] is True
+
+
+def test_stability_only_pilot_gates_regression_and_failures() -> None:
+    """decisions.md §6: stability gates block; val margin and path efficiency are reported only."""
+    # Values from the 2026-12-11 Colab L4 a_init=0.05 / lr_gate_a=1e-3 pilot_report.json, which
+    # failed under the old 5-gate rule (margin 0.0009 < 0.01, path_eff 0.466 < 0.65).
+    real_val = {
+        "mean_abs_alpha": 0.05034499987959862,
+        "max_abs_alpha": 0.08303932845592499,
+        "val_loss_k1": 0.29998145720352426,
+        "val_loss_k3": 0.2990855460160259,
+    }
+    real_path = {
+        "alpha_path_efficiency": 0.4659903049468994,
+        "frac_active_channels": 1.0,
+        "num_post_unfreeze_intervals": 6,
+        "alpha_increment_cos": 0.08614109456539154,
+        "alpha_increment_delta_steps": 50,
+    }
+    real_grads = [7.004746913909912] + [1.0333269834518433] * 20
+    kwargs: dict[str, Any] = {
+        "grad_norms": real_grads,
+        "warmup_steps": 1,
+        "init_gate_a": 0.05,
+        "gate_freeze_steps": 150,
+    }
+    real = evaluate_pilot_gates(final_val_metrics=real_val, alpha_path_metrics=real_path, **kwargs)
+    assert real["thresholds"]["alpha_retention_floor"] == pytest.approx(0.02497918747893999)
+    assert real["gates"] == {
+        "alpha_retained_passed": True,
+        "frac_active_channels_passed": True,
+        "no_grad_norm_spikes": True,
+    }
+    assert real["reported_checks"] == {
+        "val_loss_margin_met": False,
+        "alpha_path_efficiency_met": False,
+    }
+    assert real["all_gates_passed"] is True
+    assert real["alpha_path_efficiency"] == pytest.approx(0.4659903049468994)
+    assert real["val_loss_gain_k3_vs_k1"] == pytest.approx(0.0008959111874983772)
+
+    # Gate closed below the retention floor 0.5 * tanh(0.05) -> blocks
+    closed = evaluate_pilot_gates(
+        final_val_metrics={**real_val, "mean_abs_alpha": 0.024},
+        alpha_path_metrics=real_path,
+        **kwargs,
+    )
+    assert closed["gates"]["alpha_retained_passed"] is False
+    assert closed["all_gates_passed"] is False
+
+    # a_init=0: retention floor falls back to the 0.02 absolute minimum
+    legacy = evaluate_pilot_gates(
+        final_val_metrics={**real_val, "mean_abs_alpha": 0.019},
+        alpha_path_metrics=real_path,
+        grad_norms=real_grads,
+        warmup_steps=1,
+    )
+    assert legacy["thresholds"]["alpha_retention_floor"] == pytest.approx(0.02)
+    assert legacy["all_gates_passed"] is False
+
+    # Fewer than 50% active channels -> blocks; missing path metrics count as 0% active
+    sparse = evaluate_pilot_gates(
+        final_val_metrics=real_val,
+        alpha_path_metrics={**real_path, "frac_active_channels": 0.3},
+        **kwargs,
+    )
+    assert sparse["gates"]["frac_active_channels_passed"] is False
+    assert sparse["all_gates_passed"] is False
+    no_path = evaluate_pilot_gates(final_val_metrics=real_val, **kwargs)
+    assert no_path["all_gates_passed"] is False
+    assert no_path["reported_checks"]["alpha_path_efficiency_met"] is False
+
+    # Non-finite loss or grad -> blocks
+    nan_run = evaluate_pilot_gates(
+        final_val_metrics=real_val, alpha_path_metrics=real_path, had_non_finite=True, **kwargs
+    )
+    assert nan_run["gates"]["no_grad_norm_spikes"] is False
+    assert nan_run["all_gates_passed"] is False
+    nan_grad = evaluate_pilot_gates(
+        final_val_metrics=real_val,
+        alpha_path_metrics=real_path,
+        **{**kwargs, "grad_norms": [*real_grads, float("nan")]},
+    )
+    assert nan_grad["all_gates_passed"] is False
+
+    # NaN val losses are reported as an unmet margin but do not block on their own
+    nan_val = evaluate_pilot_gates(
+        final_val_metrics={**real_val, "val_loss_k3": float("nan")},
+        alpha_path_metrics=real_path,
+        **kwargs,
+    )
+    assert nan_val["reported_checks"]["val_loss_margin_met"] is False
+    assert nan_val["all_gates_passed"] is True
+
+
+def test_completed_preopen_pilot_rerun_rescores_without_training(tmp_path: Path) -> None:
+    """Re-running a finished pre-open pilot with resume=True re-scores it from saved state.
+
+    This is the Colab path for re-scoring an existing pilot_report.json under new gate rules.
+    """
+    tok = _WordHashTokenizer()
+    paths = _write_synthetic_stage2_parquets(tmp_path, tok, n_train=20, n_val=4)
+    pilot_dir = tmp_path / "pilot_m5_preopen"
+    metrics = tmp_path / "pilot_metrics.jsonl"
+
+    def _run(model: LoopedOLMo2) -> dict[str, Any]:
+        return run_stabilizer_pilot(
+            output_dir=pilot_dir,
+            train_parquet=paths["cot_train"],
+            val_parquet=paths["cot_val"],
+            metrics_path=metrics,
+            seed=42,
+            target_steps=6,
+            data_fraction=1.0,
+            max_seq_len=64,
+            micro_batch_size=2,
+            grad_accum_steps=2,
+            init_gate_a=0.05,
+            gate_freeze_steps=2,
+            gate_ramp_steps=1,
+            lr_gate_a=1e-3,
+            val_every_steps=2,
+            bf16=False,
+            use_8bit_adam=False,
+            gradient_checkpointing=False,
+            log_every_steps=1,
+            save_every_steps=2,
+            resume=True,
+            measure_final_gate_grad_cos=False,
+            partition=LoopPartition(2, 4, 2),
+            model=model,
+            tokenizer=tok,
+            device=torch.device("cpu"),
+        )
+
+    first = _run(_make_tiny_looped(seed=33)[1])
+    n_records = len(MetricsLogger(metrics).read_all())
+    assert first["global_step"] == 6
+    assert first["num_post_unfreeze_intervals"] >= 2
+
+    second = _run(_make_tiny_looped(seed=999)[1])
+    assert len(MetricsLogger(metrics).read_all()) == n_records
+    assert second["global_step"] == 6
+    for key in (
+        "gates",
+        "reported_checks",
+        "all_gates_passed",
+        "alpha_path_efficiency",
+        "frac_active_channels",
+        "num_post_unfreeze_intervals",
+        "mean_abs_alpha",
+        "val_loss_k1",
+        "val_loss_k3",
+    ):
+        assert second[key] == first[key], key
+    saved = json.loads((pilot_dir / PILOT_REPORT_FILENAME).read_text(encoding="utf-8"))
+    assert saved["gates"] == second["gates"]
+    assert "extend_to_300_recommended" not in saved
 
 
 def test_cli_pilot_and_train_subcommands_end_to_end(
@@ -1527,8 +1696,9 @@ def test_val_every_steps_cadence_and_path_efficiency_gates(tmp_path: Path) -> No
         gate_freeze_steps=100,
         alpha_path_metrics=m_osc,
     )
-    assert gate_fail["gates"]["alpha_path_efficiency_passed"] is False
-    assert gate_fail["all_gates_passed"] is False
+    # Oscillating alpha is reported, but path efficiency no longer blocks (decisions.md §6)
+    assert gate_fail["reported_checks"]["alpha_path_efficiency_met"] is False
+    assert gate_fail["all_gates_passed"] is True
 
     gate_pass = evaluate_pilot_gates(
         final_val_metrics={
@@ -1545,8 +1715,8 @@ def test_val_every_steps_cadence_and_path_efficiency_gates(tmp_path: Path) -> No
     )
     assert gate_pass["gates"]["alpha_retained_passed"] is True
     assert gate_pass["gates"]["frac_active_channels_passed"] is True
-    assert gate_pass["gates"]["alpha_path_efficiency_passed"] is True
-    assert gate_pass["gates"]["val_loss_margin_passed"] is True
+    assert gate_pass["reported_checks"]["alpha_path_efficiency_met"] is True
+    assert gate_pass["reported_checks"]["val_loss_margin_met"] is True
     assert gate_pass["gates"]["no_grad_norm_spikes"] is True
     assert gate_pass["all_gates_passed"] is True
 
