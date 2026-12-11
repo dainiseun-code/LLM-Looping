@@ -30,7 +30,7 @@ LOCAL_CANDIDATES = REPO_ROOT / "artifacts" / "stage1_candidates" / "stage1_candi
 LOCAL_SHARDS_DIR = REPO_ROOT / "artifacts" / "stage1_shards"
 
 DEFAULT_MODEL_ID = "allenai/OLMo-2-1124-13B-Instruct"
-PROMPT_MODE = "0shot_chat"
+DEFAULT_PROMPT_MODE = "0shot_chat"
 SEED = 42
 REMOTE_CANDIDATES_REL = "inputs/stage1_candidate_items.parquet"
 
@@ -51,7 +51,7 @@ ALL_BENCHMARKS: tuple[str, ...] = (
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-def _shard_filename(model_id: str, prompt_mode: str = PROMPT_MODE, seed: int = SEED) -> str:
+def _shard_filename(model_id: str, prompt_mode: str = DEFAULT_PROMPT_MODE, seed: int = SEED) -> str:
     model_slug = _SLUG_RE.sub("__", model_id.strip()).strip("_")
     mode_slug = _SLUG_RE.sub("__", prompt_mode.strip()).strip("_")
     return f"{model_slug}__{mode_slug}__seed{seed}__k1.parquet"
@@ -106,11 +106,12 @@ vllm_image = (
 def run_stage1_13b(
     *,
     model_id: str = DEFAULT_MODEL_ID,
+    prompt_mode: str = DEFAULT_PROMPT_MODE,
     benchmarks: list[str] | None = None,
     overwrite: bool = False,
     gpu_memory_utilization: float = 0.90,
 ) -> str:
-    """Run Stage 1 Instruct baseline evaluation inside Modal and commit per benchmark."""
+    """Run Stage 1 baseline evaluation inside Modal and commit per benchmark."""
     if "/app/src" not in sys.path:
         sys.path.insert(0, "/app/src")
 
@@ -140,12 +141,12 @@ def run_stage1_13b(
     shard_path = stage1_shard_path(
         shards_dir,
         model_id=model_id,
-        prompt_mode=PROMPT_MODE,
+        prompt_mode=prompt_mode,
         seed=SEED,
     )
     target_benchmarks = list(benchmarks) if benchmarks else list(ALL_BENCHMARKS)
     print(
-        f"Starting {model_id} ({PROMPT_MODE}, max_new_tokens={MAX_NEW_TOKENS}, "
+        f"Starting {model_id} ({prompt_mode}, max_new_tokens={MAX_NEW_TOKENS}, "
         f"benchmarks={target_benchmarks}, overwrite={overwrite})"
     )
 
@@ -160,7 +161,7 @@ def run_stage1_13b(
                 candidates_parquet=candidates_path,
                 output_parquet=shard_path,
                 model_id=model_id,
-                prompt_mode=PROMPT_MODE,
+                prompt_mode=prompt_mode,
                 seed=SEED,
                 max_new_tokens=MAX_NEW_TOKENS,
                 gpu_memory_utilization=gpu_memory_utilization,
@@ -184,11 +185,12 @@ def run_stage1_13b(
 @app.local_entrypoint()
 def main(
     model_id: str = DEFAULT_MODEL_ID,
+    prompt_mode: str = DEFAULT_PROMPT_MODE,
     benchmarks: str = "",
     overwrite: bool = False,
     gpu_memory_utilization: float = 0.90,
 ) -> None:
-    """Upload frozen Stage 1 candidates, run Instruct baseline on Modal, and download the shard."""
+    """Upload frozen Stage 1 candidates, run evaluation on Modal, and download the shard."""
     if not LOCAL_CANDIDATES.exists():
         raise FileNotFoundError(
             f"Missing frozen candidates Parquet: {LOCAL_CANDIDATES}. "
@@ -196,7 +198,7 @@ def main(
         )
 
     bench_list = [b.strip() for b in benchmarks.split(",") if b.strip()] or None
-    shard_name = _shard_filename(model_id)
+    shard_name = _shard_filename(model_id, prompt_mode=prompt_mode)
     remote_shard_rel = f"stage1_shards/{shard_name}"
 
     print(f"Uploading {LOCAL_CANDIDATES.name} -> modal volume '{RESULTS_VOL_NAME}'...")
@@ -209,6 +211,7 @@ def main(
     )
     shard_rel = run_stage1_13b.remote(
         model_id=model_id,
+        prompt_mode=prompt_mode,
         benchmarks=bench_list,
         overwrite=overwrite,
         gpu_memory_utilization=gpu_memory_utilization,
