@@ -13,7 +13,9 @@ import polars as pl
 import pytest
 import torch
 from transformers import AutoModelForCausalLM, Olmo2Config, Olmo2ForCausalLM
+from typer.testing import CliRunner
 
+from llm_looping.cli import app as cli_app
 from llm_looping.config import (
     STAGE2_COT_SCHEMA,
     STAGE2_NEUTRAL_SCHEMA,
@@ -795,3 +797,106 @@ def test_milestone35_pilot_runner_and_gate_logic(tmp_path: Path) -> None:
     assert spike["gates"]["no_grad_norm_spikes"] is False
     assert spike["all_gates_passed"] is False
     assert spike["extend_to_300_recommended"] is False
+
+
+def test_cli_pilot_and_train_subcommands_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Typer `pilot` and `train` CLI commands end-to-end on tiny CPU models."""
+    import llm_looping.train.trainer as trainer_mod
+
+    runner = CliRunner()
+    assert runner.invoke(cli_app, ["pilot", "--help"]).exit_code == 0
+    assert runner.invoke(cli_app, ["train", "--help"]).exit_code == 0
+
+    tok = _WordHashTokenizer()
+    paths = _write_synthetic_stage2_parquets(tmp_path, tok, n_train=8, n_val=2)
+
+    bad = runner.invoke(
+        cli_app,
+        [
+            "train",
+            "--model-type",
+            "m9",
+            "--output-dir",
+            str(tmp_path / "bad"),
+            "--train-parquet",
+            str(paths["cot_train"]),
+            "--val-parquet",
+            str(paths["cot_val"]),
+        ],
+    )
+    assert bad.exit_code != 0
+
+    def _fake_instantiate(cfg: TrainingConfig, device: torch.device) -> torch.nn.Module:
+        base, looped = _make_tiny_looped(seed=cfg.seed)
+        target: torch.nn.Module = base if cfg.model_type == "m3" else looped
+        torch.nn.Module.to(target, device=device)
+        return target
+
+    monkeypatch.setattr(trainer_mod, "_instantiate_model", _fake_instantiate)
+    monkeypatch.setattr(trainer_mod.AutoTokenizer, "from_pretrained", lambda _id: tok)
+
+    pilot_out = tmp_path / "cli_pilot"
+    res_pilot = runner.invoke(
+        cli_app,
+        [
+            "pilot",
+            "--output-dir",
+            str(pilot_out),
+            "--train-parquet",
+            str(paths["cot_train"]),
+            "--val-parquet",
+            str(paths["cot_val"]),
+            "--target-steps",
+            "2",
+            "--data-fraction",
+            "1.0",
+            "--max-seq-len",
+            "64",
+            "--micro-batch-size",
+            "2",
+            "--grad-accum-steps",
+            "2",
+            "--no-bf16",
+            "--no-use-8bit-adam",
+            "--no-gradient-checkpointing",
+            "--log-every-steps",
+            "1",
+        ],
+    )
+    assert res_pilot.exit_code == 0, res_pilot.output
+    assert (pilot_out / PILOT_REPORT_FILENAME).exists()
+
+    train_out = tmp_path / "cli_train_m4"
+    res_train = runner.invoke(
+        cli_app,
+        [
+            "train",
+            "--model-type",
+            "m4",
+            "--output-dir",
+            str(train_out),
+            "--train-parquet",
+            str(paths["neutral_train"]),
+            "--val-parquet",
+            str(paths["neutral_val"]),
+            "--num-epochs",
+            "1",
+            "--max-seq-len",
+            "64",
+            "--micro-batch-size",
+            "2",
+            "--grad-accum-steps",
+            "2",
+            "--no-bf16",
+            "--no-use-8bit-adam",
+            "--no-gradient-checkpointing",
+            "--log-every-steps",
+            "1",
+        ],
+    )
+    assert res_train.exit_code == 0, res_train.output
+    assert (train_out / TRAIN_SUMMARY_FILENAME).exists()
+    assert (train_out / "epoch_1" / CHECKPOINT_META_FILENAME).exists()

@@ -9,13 +9,29 @@ from typing import Annotated
 import typer
 
 from llm_looping.config import (
+    BASE_1B_ID,
     DEFAULT_SEED,
     M1_TEACHER_ID,
     MAX_NEW_TOKENS,
+    PILOT_DATA_FRACTION,
+    PILOT_TARGET_STEPS,
     STAGE2_BGQA_CELL_CAP,
     STAGE2_DEPTH3_MAX_RETRIES,
     STAGE2_TABFACT_CLASS_CAP,
     STAGE2_TABFACT_MAX_PER_TABLE,
+    STAGE4_GRAD_ACCUM_STEPS,
+    STAGE4_LOG_EVERY_STEPS,
+    STAGE4_LR_ANCHOR_STEP,
+    STAGE4_LR_BACKBONE,
+    STAGE4_LR_GATE_A,
+    STAGE4_MAX_GRAD_NORM,
+    STAGE4_MAX_SEQ_LEN,
+    STAGE4_MICRO_BATCH_SIZE,
+    STAGE4_MIN_LR_RATIO,
+    STAGE4_NUM_EPOCHS,
+    STAGE4_PRIMARY_SEED,
+    STAGE4_WARMUP_RATIO,
+    STAGE4_WEIGHT_DECAY,
 )
 from llm_looping.data.cot_gen import generate_stage2_cot
 from llm_looping.data.neutral_match import build_neutral_matched_corpus
@@ -25,6 +41,13 @@ from llm_looping.eval.runner import (
     rescore_stage1_predictions,
     run_stage1_baseline_eval,
     stage1_shard_path,
+)
+from llm_looping.train.trainer import (
+    VALID_MODEL_TYPES,
+    ModelType,
+    TrainingConfig,
+    run_stabilizer_pilot,
+    run_training,
 )
 
 app = typer.Typer(help="LLM-Looping: Looped OLMo-2-1B retrofit & offline CoT distillation.")
@@ -234,6 +257,208 @@ def prep_neutral(
         exclude_doc_ids=exclude_docs,
         split_tag=split_tag,
     )
+    typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command("pilot")
+def pilot(
+    output_dir: Annotated[
+        Path, typer.Option(..., help="Directory for Milestone 3.5 pilot checkpoints & report")
+    ],
+    train_parquet: Annotated[
+        Path, typer.Option(..., help="Path to verified stage2_cot_train.parquet")
+    ],
+    val_parquet: Annotated[Path, typer.Option(..., help="Path to verified stage2_cot_val.parquet")],
+    model_id: Annotated[str, typer.Option(help="Base student HF model ID or path")] = BASE_1B_ID,
+    seed: Annotated[int, typer.Option(help="Random seed")] = STAGE4_PRIMARY_SEED,
+    target_steps: Annotated[
+        int, typer.Option(help="Target optimizer steps (150 default; 300 if extending)")
+    ] = PILOT_TARGET_STEPS,
+    data_fraction: Annotated[
+        float, typer.Option(help="Stratified subset fraction for pilot")
+    ] = PILOT_DATA_FRACTION,
+    max_seq_len: Annotated[int, typer.Option(help="Max sequence length")] = STAGE4_MAX_SEQ_LEN,
+    micro_batch_size: Annotated[
+        int, typer.Option(help="Per-step micro-batch size")
+    ] = STAGE4_MICRO_BATCH_SIZE,
+    grad_accum_steps: Annotated[
+        int, typer.Option(help="Gradient accumulation steps")
+    ] = STAGE4_GRAD_ACCUM_STEPS,
+    bf16: Annotated[
+        bool, typer.Option("--bf16/--no-bf16", help="Use bf16 autocast on CUDA")
+    ] = True,
+    use_8bit_adam: Annotated[
+        bool | None,
+        typer.Option(
+            "--use-8bit-adam/--no-use-8bit-adam",
+            help="Use bitsandbytes AdamW8bit (auto: True on CUDA, False on CPU)",
+        ),
+    ] = None,
+    gradient_checkpointing: Annotated[
+        bool,
+        typer.Option(
+            "--gradient-checkpointing/--no-gradient-checkpointing",
+            help="Enable per-loop gradient checkpointing",
+        ),
+    ] = True,
+    log_every_steps: Annotated[
+        int, typer.Option(help="Steps between train_metrics.jsonl logs")
+    ] = STAGE4_LOG_EVERY_STEPS,
+    save_every_steps: Annotated[
+        int, typer.Option(help="Steps between atomic latest/ resume checkpoints")
+    ] = 50,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume/--no-resume", help="Resume from output_dir/latest if present"),
+    ] = True,
+) -> None:
+    """Run Milestone 3.5 ~150-step M5 stabilizer pilot and print the 4-gate report."""
+    report = run_stabilizer_pilot(
+        output_dir=output_dir,
+        train_parquet=train_parquet,
+        val_parquet=val_parquet,
+        model_id_or_path=model_id,
+        seed=seed,
+        target_steps=target_steps,
+        data_fraction=data_fraction,
+        max_seq_len=max_seq_len,
+        micro_batch_size=micro_batch_size,
+        grad_accum_steps=grad_accum_steps,
+        bf16=bf16,
+        use_8bit_adam=use_8bit_adam,
+        gradient_checkpointing=gradient_checkpointing,
+        log_every_steps=log_every_steps,
+        save_every_steps=save_every_steps,
+        resume=resume,
+    )
+    typer.echo(json.dumps(report, indent=2))
+
+
+@app.command("train")
+def train(
+    model_type: Annotated[
+        str, typer.Option(..., help="Model arm to train: m3 (standard FT), m4 (neutral), or m5")
+    ],
+    output_dir: Annotated[
+        Path, typer.Option(..., help="Output directory for epoch checkpoints and metrics")
+    ],
+    train_parquet: Annotated[
+        Path, typer.Option(..., help="Stage 2 train Parquet (CoT for m3/m5, neutral for m4)")
+    ],
+    val_parquet: Annotated[
+        Path, typer.Option(..., help="Stage 2 val Parquet (CoT for m3/m5, neutral for m4)")
+    ],
+    val_prompts_parquet: Annotated[
+        Path | None,
+        typer.Option(help="Optional stage2_val_prompts.parquet for epoch dev-EM checks"),
+    ] = None,
+    model_id: Annotated[str, typer.Option(help="Base student HF model ID or path")] = BASE_1B_ID,
+    seed: Annotated[int, typer.Option(help="Random seed (42 or 137)")] = STAGE4_PRIMARY_SEED,
+    num_epochs: Annotated[int, typer.Option(help="Number of epochs")] = STAGE4_NUM_EPOCHS,
+    max_seq_len: Annotated[int, typer.Option(help="Max sequence length")] = STAGE4_MAX_SEQ_LEN,
+    micro_batch_size: Annotated[
+        int, typer.Option(help="Per-step micro-batch size")
+    ] = STAGE4_MICRO_BATCH_SIZE,
+    grad_accum_steps: Annotated[
+        int, typer.Option(help="Gradient accumulation steps")
+    ] = STAGE4_GRAD_ACCUM_STEPS,
+    lr_backbone: Annotated[float, typer.Option(help="Backbone peak LR")] = STAGE4_LR_BACKBONE,
+    lr_gate_a: Annotated[float, typer.Option(help="Loop gate `a` peak LR")] = STAGE4_LR_GATE_A,
+    lr_anchor_step: Annotated[
+        float, typer.Option(help="Anchor `beta` & `step_emb` peak LR")
+    ] = STAGE4_LR_ANCHOR_STEP,
+    weight_decay: Annotated[
+        float, typer.Option(help="Backbone 2D weight decay")
+    ] = STAGE4_WEIGHT_DECAY,
+    warmup_ratio: Annotated[
+        float, typer.Option(help="Linear warmup fraction")
+    ] = STAGE4_WARMUP_RATIO,
+    min_lr_ratio: Annotated[
+        float, typer.Option(help="Cosine min LR fraction of peak")
+    ] = STAGE4_MIN_LR_RATIO,
+    max_grad_norm: Annotated[
+        float, typer.Option(help="Gradient clipping norm")
+    ] = STAGE4_MAX_GRAD_NORM,
+    bf16: Annotated[
+        bool, typer.Option("--bf16/--no-bf16", help="Use bf16 autocast on CUDA")
+    ] = True,
+    use_8bit_adam: Annotated[
+        bool | None,
+        typer.Option(
+            "--use-8bit-adam/--no-use-8bit-adam",
+            help="Use bitsandbytes AdamW8bit (auto: True on CUDA, False on CPU)",
+        ),
+    ] = None,
+    gradient_checkpointing: Annotated[
+        bool,
+        typer.Option(
+            "--gradient-checkpointing/--no-gradient-checkpointing",
+            help="Enable gradient checkpointing",
+        ),
+    ] = True,
+    log_every_steps: Annotated[
+        int, typer.Option(help="Steps between train_metrics.jsonl logs")
+    ] = STAGE4_LOG_EVERY_STEPS,
+    save_every_steps: Annotated[
+        int, typer.Option(help="Steps between atomic latest/ resume checkpoints")
+    ] = 50,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume/--no-resume", help="Resume from output_dir/latest if present"),
+    ] = True,
+    max_steps: Annotated[
+        int | None, typer.Option(help="Optional early-stop optimizer step cap")
+    ] = None,
+    run_dev_em: Annotated[
+        bool,
+        typer.Option(
+            "--run-dev-em/--no-run-dev-em",
+            help="Run epoch dev exact-match check (requires --val-prompts-parquet)",
+        ),
+    ] = False,
+    dev_em_max_items: Annotated[
+        int, typer.Option(help="Max stratified val items for dev-EM check")
+    ] = 100,
+    dev_em_loop_k: Annotated[int, typer.Option(help="Loop depth k for looped dev-EM check")] = 3,
+) -> None:
+    """Run matched Stage 4 full fine-tuning for M3, M4, or M5 with Drive-safe resume."""
+    normalized = model_type.strip().lower()
+    if normalized not in VALID_MODEL_TYPES:
+        raise typer.BadParameter(
+            f"Unsupported --model-type {model_type!r}; expected one of {VALID_MODEL_TYPES}."
+        )
+    typed_model: ModelType = "m3" if normalized == "m3" else ("m4" if normalized == "m4" else "m5")
+    cfg = TrainingConfig(
+        model_type=typed_model,
+        output_dir=output_dir,
+        train_parquet=train_parquet,
+        val_parquet=val_parquet,
+        val_prompts_parquet=val_prompts_parquet,
+        model_id_or_path=model_id,
+        seed=seed,
+        num_epochs=num_epochs,
+        max_seq_len=max_seq_len,
+        micro_batch_size=micro_batch_size,
+        grad_accum_steps=grad_accum_steps,
+        lr_backbone=lr_backbone,
+        lr_gate_a=lr_gate_a,
+        lr_anchor_step=lr_anchor_step,
+        weight_decay=weight_decay,
+        warmup_ratio=warmup_ratio,
+        min_lr_ratio=min_lr_ratio,
+        max_grad_norm=max_grad_norm,
+        bf16=bf16,
+        use_8bit_adam=use_8bit_adam,
+        gradient_checkpointing=gradient_checkpointing,
+        log_every_steps=log_every_steps,
+        save_every_steps=save_every_steps,
+        resume=resume,
+        max_steps=max_steps,
+        run_dev_em=run_dev_em,
+        dev_em_max_items=dev_em_max_items,
+        dev_em_loop_k=dev_em_loop_k,
+    )
+    summary = run_training(cfg)
     typer.echo(json.dumps(summary, indent=2))
 
 
