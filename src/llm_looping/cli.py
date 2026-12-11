@@ -203,25 +203,35 @@ def prep_neutral(
         Path, typer.Option(..., help="Path to verified stage2_cot_train.parquet (or val)")
     ],
     output_parquet: Annotated[
-        Path, typer.Option(..., help="Output path for stage2_neutral_train.parquet")
+        Path, typer.Option(..., help="Output path for stage2_neutral_train.parquet (or val)")
     ],
     test_candidates_parquet: Annotated[
         Path | None,
         typer.Option(help="Path to stage1_candidate_items.parquet for 13-gram decontamination"),
     ] = None,
+    exclude_neutral_parquet: Annotated[
+        Path | None,
+        typer.Option(
+            help="Optional existing neutral Parquet whose source_doc_ids must be excluded (for val)"
+        ),
+    ] = None,
     seed: Annotated[int, typer.Option(help="Deterministic slice-offset seed")] = DEFAULT_SEED,
-    skip_docs: Annotated[
-        int, typer.Option(help="Optional leading FineWeb-Edu docs to skip (e.g. for val split)")
-    ] = 0,
     split_tag: Annotated[str, typer.Option(help="Split tag for neutral item IDs")] = "train",
 ) -> None:
     """Build M4 FineWeb-Edu (P_j + C_j) length-matched neutral corpus with 13-gram filtering."""
+    exclude_docs: set[str] = set()
+    if exclude_neutral_parquet is not None:
+        import polars as pl
+
+        exclude_docs = {
+            str(d) for d in pl.read_parquet(exclude_neutral_parquet)["source_doc_id"].to_list()
+        }
     summary = build_neutral_matched_corpus(
         cot_parquet=cot_parquet,
         output_parquet=output_parquet,
         test_candidates_parquet=test_candidates_parquet,
         seed=seed,
-        skip_docs=skip_docs,
+        exclude_doc_ids=exclude_docs,
         split_tag=split_tag,
     )
     typer.echo(json.dumps(summary, indent=2))

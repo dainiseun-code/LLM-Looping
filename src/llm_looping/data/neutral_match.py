@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import random
 import re
 from collections.abc import Collection, Iterable, Iterator, Sequence
@@ -21,6 +20,7 @@ from llm_looping.config import (
     FINEWEB_EDU_SUBSET,
     STAGE2_NEUTRAL_SCHEMA,
 )
+from llm_looping.data.cot_gen import atomic_write_parquet
 
 _WORD_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -185,7 +185,6 @@ def _iter_fineweb_edu_docs(
     *,
     dataset_repo: str = FINEWEB_EDU_DATASET_REPO,
     dataset_subset: str = FINEWEB_EDU_SUBSET,
-    skip_docs: int = 0,
 ) -> Iterator[tuple[str, str]]:
     """Stream `(doc_id, text)` pairs from 100% pure HuggingFaceFW/fineweb-edu sample-10BT."""
     from datasets import load_dataset
@@ -197,19 +196,10 @@ def _iter_fineweb_edu_docs(
         streaming=True,
     )
     for idx, row in enumerate(stream):
-        if idx < skip_docs:
-            continue
         doc_id = str(row.get("id") or f"{dataset_subset}_{idx}")
         text = str(row.get("text") or "").strip()
         if text:
             yield doc_id, text
-
-
-def _atomic_write_parquet(df: pl.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    df.write_parquet(tmp)
-    tmp.replace(path)
 
 
 def build_neutral_matched_corpus(
@@ -221,7 +211,6 @@ def build_neutral_matched_corpus(
     dataset_subset: str = FINEWEB_EDU_SUBSET,
     seed: int = DEFAULT_SEED,
     decontam_ngram_n: int = DECONTAM_NGRAM_N,
-    skip_docs: int = 0,
     exclude_doc_ids: Collection[str] = (),
     split_tag: str = "train",
     tokenizer: NeutralTokenizer | None = None,
@@ -231,7 +220,7 @@ def build_neutral_matched_corpus(
     cot_df = pl.read_parquet(cot_parquet)
     if cot_df.height == 0:
         empty = pl.DataFrame(schema=STAGE2_NEUTRAL_SCHEMA)
-        _atomic_write_parquet(empty, output_parquet)
+        atomic_write_parquet(empty, output_parquet)
         return {
             "matched_examples": 0,
             "supervised_token_budget_N": 0,
@@ -258,7 +247,6 @@ def build_neutral_matched_corpus(
         else _iter_fineweb_edu_docs(
             dataset_repo=dataset_repo,
             dataset_subset=dataset_subset,
-            skip_docs=skip_docs,
         )
     )
     used_docs = set(exclude_doc_ids)
@@ -324,7 +312,7 @@ def build_neutral_matched_corpus(
         if not decontam_passed:
             raise RuntimeError("Post-build 13-gram decontamination invariant failed unexpectedly.")
 
-    _atomic_write_parquet(neutral_df, output_parquet)
+    atomic_write_parquet(neutral_df, output_parquet)
     return {
         "output_parquet": str(output_parquet),
         "dataset_repo": dataset_repo,

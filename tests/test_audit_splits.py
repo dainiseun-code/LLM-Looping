@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +19,48 @@ from llm_looping.config import (
 )
 
 AUDIT_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "audit_splits.py"
+
+
+def _resolve_or_stub_splitlint(tmp_path: Path) -> Path:
+    """Use real `splitlint` when available locally; fall back to a portable stub on bare hosts."""
+    on_path = shutil.which("splitlint")
+    if on_path:
+        return Path(on_path)
+    sibling = (
+        Path(__file__).resolve().parents[2] / "ideas" / "splitlint" / ".venv" / "bin" / "splitlint"
+    )
+    if sibling.exists():
+        return sibling
+    stub = tmp_path / "splitlint_stub.py"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import polars as pl\n"
+        "df = pl.read_parquet(sys.argv[2])\n"
+        "out = Path(sys.argv[sys.argv.index('--json') + 1])\n"
+        "t_by_s = {\n"
+        "    s: set(df.filter(pl.col('split') == s)['table_id'].drop_nulls().to_list())\n"
+        "    for s in df['split'].unique().to_list()\n"
+        "}\n"
+        "splits = list(t_by_s)\n"
+        "viol = int(any(t_by_s[a] & t_by_s[b]\n"
+        "    for i, a in enumerate(splits) for b in splits[i + 1:]))\n"
+        "status = 'fail' if viol else 'pass'\n"
+        "payload = {\n"
+        "    'schema_version': '1.0',\n"
+        "    'metadata': {'tool_version': '2.0.0-stub'},\n"
+        "    'verdict': {'status': status, 'counts': {\n"
+        "        'confirmed_violation': viol, 'potential_risk': 0,\n"
+        "        'not_run': 0, 'passed': 1 - viol,\n"
+        "    }},\n"
+        "}\n"
+        "out.write_text(json.dumps(payload), encoding='utf-8')\n"
+        "raise SystemExit(1 if viol else 0)\n",
+        encoding="utf-8",
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+    return stub
 
 
 def _make_clean_stage2_artifacts(tmp_path: Path) -> dict[str, Path]:
@@ -301,7 +345,11 @@ def _make_clean_stage2_artifacts(tmp_path: Path) -> dict[str, Path]:
                         "swapped_rule_false_pass_rate": 0.02,
                         "passed": True,
                     }
-                }
+                },
+                "acceptance_rates": {
+                    "boardgameqa": {"overall": {"candidates": 4, "pass1_rate": 1.0}},
+                    "tabfact": {"overall": {"candidates": 2, "pass1_rate": 1.0}},
+                },
             }
         ),
         encoding="utf-8",
@@ -338,6 +386,7 @@ def _make_clean_stage2_artifacts(tmp_path: Path) -> dict[str, Path]:
 
 def test_audit_splits_clean_pass_and_evalscope_badge_compatibility(tmp_path: Path) -> None:
     paths = _make_clean_stage2_artifacts(tmp_path)
+    splitlint_bin = _resolve_or_stub_splitlint(tmp_path)
     out_json = tmp_path / "splitlint_audit.json"
     proc = subprocess.run(
         [
@@ -355,6 +404,8 @@ def test_audit_splits_clean_pass_and_evalscope_badge_compatibility(tmp_path: Pat
             str(paths["cot_summary"]),
             "--neutral-train",
             str(paths["neutral"]),
+            "--splitlint-bin",
+            str(splitlint_bin),
             "--output-json",
             str(out_json),
             "--no-adversarial",
@@ -375,18 +426,21 @@ def test_audit_splits_clean_pass_and_evalscope_badge_compatibility(tmp_path: Pat
     audit = report["llm_looping_audit"]
     assert audit["all_hard_gates_passed"] is True
     assert audit["split_isolation"]["passed"] is True
+    assert audit["split_isolation"]["exemplar_provenance_provided"] is True
     assert audit["stage2_caps_and_telemetry"]["passed"] is True
     assert (
         audit["stage2_caps_and_telemetry"]["tabfact"]["table_number_overlap"]["mean_overlap"]
         == 0.75
     )
     assert audit["boardgameqa_proof_validation"]["passed"] is True
+    assert audit["rejection_sampling_acceptance_rates"]["boardgameqa"]["overall"]["candidates"] == 4
     assert audit["neutral_token_parity"]["passed"] is True
     assert audit["neutral_13gram_decontamination"]["passed"] is True
 
 
 def test_audit_splits_fails_on_exemplar_leak_and_13gram_contamination(tmp_path: Path) -> None:
     paths = _make_clean_stage2_artifacts(tmp_path)
+    splitlint_bin = _resolve_or_stub_splitlint(tmp_path)
 
     # Inject Stage 1 exemplar item_id into val and 13-gram GSM8K overlap into neutral text
     val_df = pl.read_parquet(paths["val"]).with_columns(
@@ -422,6 +476,8 @@ def test_audit_splits_fails_on_exemplar_leak_and_13gram_contamination(tmp_path: 
             str(paths["stage1_audit"]),
             "--neutral-train",
             str(paths["neutral"]),
+            "--splitlint-bin",
+            str(splitlint_bin),
             "--output-json",
             str(out_json),
             "--no-adversarial",
@@ -442,6 +498,7 @@ def test_audit_splits_fails_on_exemplar_leak_and_13gram_contamination(tmp_path: 
 
 def test_audit_splits_fails_on_table_id_overlap_across_splits(tmp_path: Path) -> None:
     paths = _make_clean_stage2_artifacts(tmp_path)
+    splitlint_bin = _resolve_or_stub_splitlint(tmp_path)
     # Leak test_table_1 into train -> both splitlint entity_overlap AND isolation must fail!
     train_df = pl.read_parquet(paths["cot_train"]).with_columns(
         pl.when(pl.col("item_id") == "tabfact_train_0")
@@ -464,6 +521,8 @@ def test_audit_splits_fails_on_table_id_overlap_across_splits(tmp_path: Path) ->
             str(paths["test"]),
             "--stage1-audit-json",
             str(paths["stage1_audit"]),
+            "--splitlint-bin",
+            str(splitlint_bin),
             "--output-json",
             str(out_json),
             "--no-adversarial",
@@ -477,3 +536,68 @@ def test_audit_splits_fails_on_table_id_overlap_across_splits(tmp_path: Path) ->
     assert report["verdict"]["counts"]["confirmed_violation"] >= 1
     assert report["llm_looping_audit"]["split_isolation"]["overlaps"]["table_id_train_test"] == 1
     assert report["llm_looping_audit"]["all_hard_gates_passed"] is False
+
+
+def test_audit_splits_fails_non_vacuous_tabfact_cap_and_neutral_val_doc_overlap(
+    tmp_path: Path,
+) -> None:
+    paths = _make_clean_stage2_artifacts(tmp_path)
+    splitlint_bin = _resolve_or_stub_splitlint(tmp_path)
+    # Drop all BoardgameQA train rows -> 0 BGQA, 2 TabFact must FAIL total_le_boardgameqa!
+    tf_only = pl.read_parquet(paths["cot_train"]).filter(pl.col("benchmark") == "tabfact")
+    tf_only.write_parquet(paths["cot_train"])
+
+    # Create neutral_val sharing source_doc_id `fw_doc_0` with neutral_train -> must FAIL!
+    neu_val = pl.DataFrame(
+        [
+            {
+                "item_id": "neutral_val_00000",
+                "matched_cot_item_id": "bgqa_Main-depth1_valid_50",
+                "source_doc_id": "fw_doc_0",
+                "input_ids": [1, 2, 3, 4, 5, 6],
+                "prompt_tokens": 3,
+                "completion_tokens": 3,
+                "total_tokens": 6,
+                "text": "clean validation passage without test overlap",
+            }
+        ],
+        schema=STAGE2_NEUTRAL_SCHEMA,
+    )
+    neu_val_path = tmp_path / "stage2_neutral_val.parquet"
+    neu_val.write_parquet(neu_val_path)
+
+    out_json = tmp_path / "splitlint_audit_caps_neu_val.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(AUDIT_SCRIPT),
+            "--cot-train",
+            str(paths["cot_train"]),
+            "--val-parquet",
+            str(paths["val"]),
+            "--test-candidates",
+            str(paths["test"]),
+            "--stage1-audit-json",
+            str(paths["stage1_audit"]),
+            "--neutral-train",
+            str(paths["neutral"]),
+            "--neutral-val",
+            str(neu_val_path),
+            "--splitlint-bin",
+            str(splitlint_bin),
+            "--output-json",
+            str(out_json),
+            "--no-adversarial",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    audit = report["llm_looping_audit"]
+    assert audit["stage2_caps_and_telemetry"]["tabfact"]["total_le_boardgameqa"] is False
+    assert audit["stage2_caps_and_telemetry"]["passed"] is False
+    assert audit["neutral_val_audit"]["train_val_source_doc_overlap"] == 1
+    assert audit["neutral_val_audit"]["passed"] is False
+    assert audit["all_hard_gates_passed"] is False

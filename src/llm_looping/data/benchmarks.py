@@ -8,7 +8,7 @@ import re
 import urllib.request
 import zipfile
 from collections import defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -508,6 +508,7 @@ def load_boardgameqa_stage2_splits(
     val_size: int = VAL_PER_TASK_SIZE,
     seed: int = DEFAULT_SEED,
     exclude_questions: Collection[str] = (),
+    item_filter: Callable[[BenchmarkItem], bool] | None = None,
 ) -> tuple[list[BenchmarkItem], list[BenchmarkItem], list[WorkedExemplar]]:
     """Load BoardgameQA Stage 2 train (15k pooled), val (250, excl. exemplars), and 3 exemplars."""
     subsets_meta = inspect_boardgameqa_subsets(cache_dir)
@@ -521,6 +522,8 @@ def load_boardgameqa_stage2_splits(
         exclude_item_ids=ex_ids,
         exclude_questions=ex_qs,
     )
+    if item_filter is not None:
+        valid_items = [it for it in valid_items if item_filter(it)]
     val_cells: dict[tuple[int, str, str], list[BenchmarkItem]] = defaultdict(list)
     for item in valid_items:
         assert item.rule_depth is not None and item.bgqa_subset is not None
@@ -536,6 +539,8 @@ def load_boardgameqa_stage2_splits(
         exclude_item_ids=ex_ids,
         exclude_questions=ex_qs | val_qs,
     )
+    if item_filter is not None:
+        train_items = [it for it in train_items if item_filter(it)]
     return train_items, val_sampled, exemplars
 
 
@@ -616,39 +621,49 @@ def _build_tabfact_exemplars(
     return exemplars
 
 
-def _interleave_balanced_tabfact(
-    items: list[BenchmarkItem],
+def interleave_balanced_tabfact[T](
+    items: Sequence[T],
     *,
-    per_class: int,
+    get_item_id: Callable[[T], str],
+    get_label: Callable[[T], str],
+    get_table_id: Callable[[T], str],
+    max_per_class: int,
     max_per_table: int,
-    seed: int,
-    require_exact: bool = True,
-) -> list[BenchmarkItem]:
-    """Select balanced entailed/refuted TabFact items with a combined per-table_id cap."""
+    max_total: int | None = None,
+    seed: int = DEFAULT_SEED,
+    require_exact: bool = False,
+) -> list[T]:
+    """Select balanced entailed/refuted items under per-table, per-class, and total caps."""
+    total_cap = min(2 * max_per_class, max_total) if max_total is not None else 2 * max_per_class
+    if total_cap <= 0:
+        return []
+    eff_per_class = min(max_per_class, (total_cap + 1) // 2)
+
     rng = random.Random(seed)
-    by_label: dict[str, list[BenchmarkItem]] = {"entailed": [], "refuted": []}
-    for item in sorted(items, key=lambda x: x.item_id):
-        if item.y_true in by_label:
-            by_label[item.y_true].append(item)
+    by_label: dict[str, list[T]] = {"entailed": [], "refuted": []}
+    for entry in sorted(items, key=get_item_id):
+        lbl = get_label(entry)
+        if lbl in by_label:
+            by_label[lbl].append(entry)
     for lbl in ("entailed", "refuted"):
         rng.shuffle(by_label[lbl])
 
-    selected: list[BenchmarkItem] = []
+    selected: list[T] = []
     class_counts = {"entailed": 0, "refuted": 0}
     table_counts: dict[str, int] = defaultdict(int)
     cursors = {"entailed": 0, "refuted": 0}
     labels = ("entailed", "refuted")
 
-    while any(class_counts[lbl] < per_class for lbl in labels):
+    while len(selected) < total_cap and any(class_counts[lbl] < eff_per_class for lbl in labels):
         progressed = False
         for lbl in labels:
-            if class_counts[lbl] >= per_class:
+            if len(selected) >= total_cap or class_counts[lbl] >= eff_per_class:
                 continue
             pool = by_label[lbl]
             while cursors[lbl] < len(pool):
                 cand = pool[cursors[lbl]]
                 cursors[lbl] += 1
-                tid = cand.table_id or ""
+                tid = get_table_id(cand)
                 if table_counts[tid] < max_per_table:
                     selected.append(cand)
                     class_counts[lbl] += 1
@@ -658,14 +673,23 @@ def _interleave_balanced_tabfact(
         if not progressed:
             break
 
-    if require_exact:
-        for lbl in labels:
-            if class_counts[lbl] < per_class:
-                raise RuntimeError(
-                    f"TabFact pool yielded only {class_counts[lbl]} items for {lbl!r} "
-                    f"(needed {per_class})."
-                )
+    if require_exact and len(selected) < total_cap:
+        raise RuntimeError(
+            f"TabFact pool yielded only {len(selected)} items (needed {total_cap}; "
+            f"entailed={class_counts['entailed']}, refuted={class_counts['refuted']})."
+        )
     return selected
+
+
+def _dedupe_by_question_body(items: Sequence[BenchmarkItem]) -> list[BenchmarkItem]:
+    seen: set[str] = set()
+    unique: list[BenchmarkItem] = []
+    for item in items:
+        q_norm = item.question_body.strip()
+        if q_norm not in seen:
+            seen.add(q_norm)
+            unique.append(item)
+    return unique
 
 
 def select_entity_disjoint_tabfact_splits(
@@ -680,42 +704,56 @@ def select_entity_disjoint_tabfact_splits(
     max_val_per_table: int = 2,
     max_train_per_table: int = 4,
     seed: int = DEFAULT_SEED,
-    require_exact_train_pool: bool = False,
+    item_filter: Callable[[BenchmarkItem], bool] | None = None,
 ) -> tuple[list[BenchmarkItem], list[BenchmarkItem]]:
     """Select entity-disjoint Stage 2 TabFact val and train pools with zero table/exemplar leak."""
     blocked_val_tables = set(test_table_ids) | set(exemplar_table_ids)
     blocked_ids = set(exemplar_source_ids)
 
-    eligible_val = [
-        it
-        for it in val_items
-        if it.item_id not in blocked_ids and (it.table_id or "") not in blocked_val_tables
-    ]
-    selected_val = _interleave_balanced_tabfact(
+    eligible_val = _dedupe_by_question_body(
+        [
+            it
+            for it in val_items
+            if it.item_id not in blocked_ids
+            and (it.table_id or "") not in blocked_val_tables
+            and (item_filter is None or item_filter(it))
+        ]
+    )
+    selected_val = interleave_balanced_tabfact(
         eligible_val,
-        per_class=val_size // 2,
+        get_item_id=lambda it: it.item_id,
+        get_label=lambda it: it.y_true,
+        get_table_id=lambda it: it.table_id or "",
+        max_per_class=val_size // 2,
         max_per_table=max_val_per_table,
+        max_total=val_size,
         seed=seed,
         require_exact=True,
     )
 
     val_table_ids = {it.table_id for it in selected_val if it.table_id}
-    val_questions = {it.question_body for it in selected_val}
+    val_questions = {it.question_body.strip() for it in selected_val}
     blocked_train_tables = blocked_val_tables | val_table_ids
 
-    eligible_train = [
-        it
-        for it in train_items
-        if it.item_id not in blocked_ids
-        and (it.table_id or "") not in blocked_train_tables
-        and it.question_body not in val_questions
-    ]
-    selected_train = _interleave_balanced_tabfact(
+    eligible_train = _dedupe_by_question_body(
+        [
+            it
+            for it in train_items
+            if it.item_id not in blocked_ids
+            and (it.table_id or "") not in blocked_train_tables
+            and it.question_body.strip() not in val_questions
+            and (item_filter is None or item_filter(it))
+        ]
+    )
+    selected_train = interleave_balanced_tabfact(
         eligible_train,
-        per_class=train_pool_per_class,
+        get_item_id=lambda it: it.item_id,
+        get_label=lambda it: it.y_true,
+        get_table_id=lambda it: it.table_id or "",
+        max_per_class=train_pool_per_class,
         max_per_table=max_train_per_table,
         seed=seed,
-        require_exact=require_exact_train_pool,
+        require_exact=False,
     )
     return selected_train, selected_val
 
@@ -821,6 +859,7 @@ def load_tabfact_stage2_splits(
     max_train_per_table: int = 4,
     seed: int = DEFAULT_SEED,
     exclude_table_ids: Collection[str] = (),
+    item_filter: Callable[[BenchmarkItem], bool] | None = None,
 ) -> tuple[list[BenchmarkItem], list[BenchmarkItem], list[WorkedExemplar]]:
     """Load entity-disjoint Stage 2 TabFact train pool, 250-item val split, and 3 val exemplars."""
     test_ds = _load_tabfact_split("test")
@@ -845,7 +884,7 @@ def load_tabfact_stage2_splits(
         max_val_per_table=2,
         max_train_per_table=max_train_per_table,
         seed=seed,
-        require_exact_train_pool=False,
+        item_filter=item_filter,
     )
     return selected_train, selected_val, exemplars
 

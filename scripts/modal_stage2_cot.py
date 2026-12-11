@@ -228,6 +228,37 @@ def run_stage2_neutral(*, seed: int = SEED) -> dict[str, Any]:
     return combined
 
 
+@app.function(
+    image=cpu_image,
+    timeout=7 * 60 * 60,
+)
+def run_stage2_pipeline(
+    *,
+    model_id: str = DEFAULT_MODEL_ID,
+    seed: int = SEED,
+    max_depth3_retries: int = 3,
+    bgqa_chunk_size: int = 1000,
+    tabfact_chunk_size: int = 2000,
+    gpu_memory_utilization: float = 0.90,
+    skip_cot: bool = False,
+    skip_neutral: bool = False,
+) -> dict[str, Any]:
+    """Server-side orchestrator so `modal run --detach` runs GPU CoT -> CPU neutral unattended."""
+    result: dict[str, Any] = {}
+    if not skip_cot:
+        result["cot"] = run_stage2_cot.remote(
+            model_id=model_id,
+            seed=seed,
+            max_depth3_retries=max_depth3_retries,
+            bgqa_chunk_size=bgqa_chunk_size,
+            tabfact_chunk_size=tabfact_chunk_size,
+            gpu_memory_utilization=gpu_memory_utilization,
+        )
+    if not skip_neutral:
+        result["neutral"] = run_stage2_neutral.remote(seed=seed)
+    return result
+
+
 def _download_from_results_vol(remote_rel: str, local_dest: Path) -> None:
     local_dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = local_dest.with_suffix(local_dest.suffix + ".tmp")
@@ -249,7 +280,7 @@ def main(
     skip_cot: bool = False,
     skip_neutral: bool = False,
 ) -> None:
-    """Upload frozen Stage 1 candidates, run Stage 2 CoT + M4 neutral build, and download files."""
+    """Upload frozen Stage 1 candidates, run server-side Stage 2 pipeline, and download outputs."""
     if not LOCAL_CANDIDATES.exists():
         raise FileNotFoundError(
             f"Missing frozen Stage 1 candidates Parquet: {LOCAL_CANDIDATES}. "
@@ -268,15 +299,18 @@ def main(
         f"{LOCAL_STAGE2_NEUTRAL_DIR.parent}/"
     )
 
+    run_stage2_pipeline.remote(
+        model_id=model_id,
+        seed=seed,
+        max_depth3_retries=max_depth3_retries,
+        bgqa_chunk_size=bgqa_chunk_size,
+        tabfact_chunk_size=tabfact_chunk_size,
+        gpu_memory_utilization=gpu_memory_utilization,
+        skip_cot=skip_cot,
+        skip_neutral=skip_neutral,
+    )
+
     if not skip_cot:
-        run_stage2_cot.remote(
-            model_id=model_id,
-            seed=seed,
-            max_depth3_retries=max_depth3_retries,
-            bgqa_chunk_size=bgqa_chunk_size,
-            tabfact_chunk_size=tabfact_chunk_size,
-            gpu_memory_utilization=gpu_memory_utilization,
-        )
         for fname in (
             "stage2_cot_train.parquet",
             "stage2_cot_val.parquet",
@@ -289,7 +323,6 @@ def main(
             )
 
     if not skip_neutral:
-        run_stage2_neutral.remote(seed=seed)
         for fname in (
             "stage2_neutral_train.parquet",
             "stage2_neutral_val.parquet",

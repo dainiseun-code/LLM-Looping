@@ -4,9 +4,10 @@
 Runs `splitlint` on combined in-domain `train / val / test` tables, verifies strict
 0-overlap isolation across `train / val / test` and logged Stage 1 validation exemplars
 (`item_id`, `question_body`, `table_id`), validates Stage 2 cap & `"unknown"` parity
-invariants, embeds within-item BoardgameQA proof-validation and read-only TabFact
-table-number overlap telemetry, checks M4 neutral supervised-token parity and 13-gram
-test decontamination, and exports an `evalscope`-compatible `splitlint_audit.json`.
+invariants, embeds rejection-sampling acceptance-rate shift, within-item BoardgameQA
+proof-validation, and read-only TabFact table-number overlap telemetry, checks M4 neutral
+train/val supervised-token parity, doc disjointness, and 13-gram test decontamination,
+and exports an `evalscope`-compatible `splitlint_audit.json`.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import shutil
 import subprocess
 import tempfile
@@ -22,7 +22,6 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import polars as pl
 
 from llm_looping.config import (
@@ -31,6 +30,7 @@ from llm_looping.config import (
     STAGE2_TABFACT_CLASS_CAP,
     STAGE2_TABFACT_MAX_PER_TABLE,
 )
+from llm_looping.data.cot_gen import atomic_write_json, summarize_tabfact_num_overlap
 from llm_looping.data.neutral_match import (
     check_ngram_decontamination,
     verify_neutral_token_parity,
@@ -112,6 +112,13 @@ def _non_empty_set(df: pl.DataFrame, col: str) -> set[str]:
     return {str(v).strip() for v in df[col].drop_nulls().to_list() if str(v).strip()}
 
 
+def _within_split_duplicate_count(df: pl.DataFrame, col: str) -> int:
+    if col not in df.columns or df.height == 0:
+        return 0
+    vals = [str(v).strip() for v in df[col].drop_nulls().to_list() if str(v).strip()]
+    return len(vals) - len(set(vals))
+
+
 def _check_split_isolation(
     *,
     train_df: pl.DataFrame,
@@ -119,6 +126,7 @@ def _check_split_isolation(
     all_test_df: pl.DataFrame,
     exemplar_source_ids: set[str],
     exemplar_table_ids: set[str],
+    exemplar_provenance_provided: bool,
 ) -> dict[str, Any]:
     tr_ids, va_ids, te_ids = (
         _non_empty_set(train_df, "item_id"),
@@ -143,16 +151,22 @@ def _check_split_isolation(
         "question_body_train_val": len(tr_qs & va_qs),
         "question_body_train_test": len(tr_qs & te_qs),
         "question_body_val_test": len(va_qs & te_qs),
+        "within_train_duplicate_question_bodies": _within_split_duplicate_count(
+            train_df, "question_body"
+        ),
         "table_id_train_val": len(tr_tids & va_tids),
         "table_id_train_test": len(tr_tids & te_tids),
         "table_id_val_test": len(va_tids & te_tids),
         "exemplar_id_in_train": len(tr_ids & exemplar_source_ids),
         "exemplar_id_in_val": len(va_ids & exemplar_source_ids),
+        "exemplar_id_in_test": len(te_ids & exemplar_source_ids),
         "exemplar_table_in_train": len(tr_tids & exemplar_table_ids),
         "exemplar_table_in_val": len(va_tids & exemplar_table_ids),
+        "exemplar_table_in_test": len(te_tids & exemplar_table_ids),
     }
     return {
         "overlaps": counts,
+        "exemplar_provenance_provided": exemplar_provenance_provided,
         "exemplar_ids_checked": len(exemplar_source_ids),
         "exemplar_tables_checked": len(exemplar_table_ids),
         "passed": all(v == 0 for v in counts.values()),
@@ -169,7 +183,6 @@ def _check_stage2_caps_and_telemetry(
     bgqa = train_df.filter(pl.col("benchmark") == "boardgameqa")
     tf = train_df.filter(pl.col("benchmark") == "tabfact")
 
-    # BoardgameQA cell counts & per-subset unknown parity invariant
     cell_counts: dict[tuple[int, str, str], int] = defaultdict(int)
     subsets: set[tuple[int, str]] = set()
     for row in bgqa.iter_rows(named=True):
@@ -204,7 +217,6 @@ def _check_stage2_caps_and_telemetry(
     }
     bgqa_unknown_share = bgqa_label_counts.get("unknown", 0) / bgqa.height if bgqa.height else 0.0
 
-    # TabFact class cap, per-table cap, total <= BoardgameQA, and read-only table-number overlap
     tf_label_counts = {
         str(r["y_true"]): int(r["n"])
         for r in tf.group_by("y_true").agg(pl.len().alias("n")).iter_rows(named=True)
@@ -218,24 +230,8 @@ def _check_stage2_caps_and_telemetry(
     else:
         tf_table_max = 0
 
-    tf_le_bgqa = (tf.height <= bgqa.height) if bgqa.height > 0 else True
-
-    num_overlap_telemetry: dict[str, Any] = {
-        "total_rows": tf.height,
-        "rows_with_numbers": 0,
-        "share_with_numbers": 0.0,
-        "mean_overlap": None,
-        "median_overlap": None,
-    }
-    if tf.height > 0 and "table_num_overlap" in tf.columns:
-        vals = [float(v) for v in tf["table_num_overlap"].drop_nulls().to_list()]
-        num_overlap_telemetry = {
-            "total_rows": tf.height,
-            "rows_with_numbers": len(vals),
-            "share_with_numbers": len(vals) / tf.height,
-            "mean_overlap": float(np.mean(vals)) if vals else None,
-            "median_overlap": float(np.median(vals)) if vals else None,
-        }
+    tf_le_bgqa = tf.height <= bgqa.height
+    num_overlap_telemetry = summarize_tabfact_num_overlap(train_df)
 
     caps_passed = (
         max_bgqa_cell <= bgqa_cell_cap
@@ -320,7 +316,9 @@ def run_split_audit(
     output_json: Path,
     stage1_audit_json: Path | None = None,
     cot_summary_json: Path | None = None,
+    cot_val_parquet: Path | None = None,
     neutral_train_parquet: Path | None = None,
+    neutral_val_parquet: Path | None = None,
     output_html: Path | None = None,
     splitlint_bin: Path | None = None,
     no_adversarial: bool = False,
@@ -356,25 +354,57 @@ def run_split_audit(
         all_test_df=all_test_df,
         exemplar_source_ids=ex_ids,
         exemplar_table_ids=ex_tables,
+        exemplar_provenance_provided=stage1_audit_json is not None and stage1_audit_json.exists(),
     )
     caps_report = _check_stage2_caps_and_telemetry(train_df)
 
     proof_validation: dict[str, Any] | None = None
+    acceptance_rates: dict[str, Any] | None = None
     if cot_summary_json is not None and cot_summary_json.exists():
         summary_data = json.loads(cot_summary_json.read_text(encoding="utf-8"))
         proof_validation = summary_data.get("boardgameqa", {}).get("proof_validation")
+        acceptance_rates = summary_data.get("acceptance_rates")
 
+    all_test_texts = [str(q) for q in all_test_df["question_body"].to_list()]
     neutral_parity: dict[str, Any] | None = None
     decontam_dict: dict[str, Any] | None = None
+    train_neutral_docs: set[str] = set()
     if neutral_train_parquet is not None:
         neutral_df = pl.read_parquet(neutral_train_parquet)
+        train_neutral_docs = _non_empty_set(neutral_df, "source_doc_id")
         neutral_parity = verify_neutral_token_parity(train_df, neutral_df, raise_on_error=False)
         decontam_rep = check_ngram_decontamination(
             [str(t) for t in neutral_df["text"].to_list()],
-            [str(q) for q in all_test_df["question_body"].to_list()],
+            all_test_texts,
             n=decontam_ngram_n,
         )
         decontam_dict = decontam_rep.to_dict()
+
+    neutral_val_audit: dict[str, Any] | None = None
+    if neutral_val_parquet is not None:
+        neu_val_df = pl.read_parquet(neutral_val_parquet)
+        val_neutral_docs = _non_empty_set(neu_val_df, "source_doc_id")
+        doc_overlap = len(train_neutral_docs & val_neutral_docs)
+        val_decontam = check_ngram_decontamination(
+            [str(t) for t in neu_val_df["text"].to_list()],
+            all_test_texts,
+            n=decontam_ngram_n,
+        ).to_dict()
+        val_parity: dict[str, Any] | None = None
+        if cot_val_parquet is not None and cot_val_parquet.exists():
+            val_parity = verify_neutral_token_parity(
+                pl.read_parquet(cot_val_parquet), neu_val_df, raise_on_error=False
+            )
+        neutral_val_audit = {
+            "train_val_source_doc_overlap": doc_overlap,
+            "decontamination": val_decontam,
+            "token_parity": val_parity,
+            "passed": (
+                doc_overlap == 0
+                and bool(val_decontam["passed"])
+                and (val_parity is None or bool(val_parity["passed"]))
+            ),
+        }
 
     verdict_counts = report.get("verdict", {}).get("counts", {})
     splitlint_confirmed = int(verdict_counts.get("confirmed_violation", 0))
@@ -385,6 +415,7 @@ def run_split_audit(
         and bool(caps_report["passed"])
         and (neutral_parity is None or bool(neutral_parity["passed"]))
         and (decontam_dict is None or bool(decontam_dict["passed"]))
+        and (neutral_val_audit is None or bool(neutral_val_audit["passed"]))
     )
 
     # Preserve top-level evalscope-compatible splitlint badge fields and attach project telemetry
@@ -392,16 +423,15 @@ def run_split_audit(
         "split_isolation": isolation,
         "stage2_caps_and_telemetry": caps_report,
         "boardgameqa_proof_validation": proof_validation,
+        "rejection_sampling_acceptance_rates": acceptance_rates,
         "neutral_token_parity": neutral_parity,
         "neutral_13gram_decontamination": decontam_dict,
+        "neutral_val_audit": neutral_val_audit,
         "splitlint_confirmed_violations": splitlint_confirmed,
         "all_hard_gates_passed": all_hard_gates_passed,
     }
 
-    output_json.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = output_json.with_name(f"{output_json.name}.{os.getpid()}.tmp")
-    tmp_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    tmp_out.replace(output_json)
+    atomic_write_json(report, output_json)
     return report
 
 
@@ -432,13 +462,25 @@ def main(argv: list[str] | None = None) -> int:
         "--cot-summary-json",
         type=Path,
         default=None,
-        help="stage2_cot_summary.json (embeds within-item proof validation report)",
+        help="stage2_cot_summary.json (embeds proof validation & acceptance-rate shift)",
+    )
+    parser.add_argument(
+        "--cot-val",
+        type=Path,
+        default=None,
+        help="Optional stage2_cot_val.parquet for neutral-val parity verification",
     )
     parser.add_argument(
         "--neutral-train",
         type=Path,
         default=None,
         help="Optional stage2_neutral_train.parquet for parity + 13-gram decontamination",
+    )
+    parser.add_argument(
+        "--neutral-val",
+        type=Path,
+        default=None,
+        help="Optional stage2_neutral_val.parquet for doc disjointness + 13-gram check",
     )
     parser.add_argument(
         "--output-json", type=Path, required=True, help="Output splitlint_audit.json"
@@ -459,7 +501,9 @@ def main(argv: list[str] | None = None) -> int:
         output_json=args.output_json,
         stage1_audit_json=args.stage1_audit_json,
         cot_summary_json=args.cot_summary_json,
+        cot_val_parquet=args.cot_val,
         neutral_train_parquet=args.neutral_train,
+        neutral_val_parquet=args.neutral_val,
         output_html=args.output_html,
         splitlint_bin=args.splitlint_bin,
         no_adversarial=args.no_adversarial,

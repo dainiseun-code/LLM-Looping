@@ -38,6 +38,7 @@ from llm_looping.config import (
 )
 from llm_looping.data.benchmarks import (
     BenchmarkItem,
+    interleave_balanced_tabfact,
     load_boardgameqa_stage2_splits,
     load_tabfact_stage2_splits,
 )
@@ -62,6 +63,35 @@ _FINAL_ANSWER_LINE_RE = re.compile(
 )
 _TRAILING_HEADER_RE = re.compile(r"(?:\n|^)[#*_`>\s:-]*$")
 _NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_GOLD_ACCORDING_CHAIN_RE = re.compile(
+    r"\baccording\s+to\s+Rule\s*\d+(?:\s*(?:,|and)\s*Rule\s*\d+)*\b",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:,\s*(?:but|however)\b|;\s*(?:but|however)\b|\band\s+for\s+(?:the\s+)?conflicting\b)",
+    re.IGNORECASE,
+)
+_NEG_CLAUSE_RE = re.compile(
+    r"\b(?:does\s+not\s+apply|doesn't\s+apply|cannot\s+apply|cannot\s+prove|cannot\s+be\s+used|"
+    r"does\s+not\s+fire|not\s+applicable|we\s+don't\s+know|do\s+not\s+know|no\s+information|"
+    r"not\s+enough\s+information|conflicting\s+(?:and\s+higher\s+priority\s+)?rule|"
+    r"is\s+preferred\s+over|has\s+a?\s*higher\s+preference|takes\s+precedence)\b",
+    re.IGNORECASE,
+)
+_ACTIVE_RULE_CUE_RE = re.compile(
+    r"\b(?:according\s+to|applying|apply|using|from|by|per)\s+(?:the\s+)?Rule\s*\d+\b",
+    re.IGNORECASE,
+)
+_DISMISSED_RULE_RE = re.compile(
+    r"\bRule\s*(\d+)\b[^.!?]{0,100}\b(?:does\s+not\s+apply|doesn't\s+apply|cannot\s+apply|"
+    r"does\s+not\s+fire|not\s+applicable|is\s+overridden)\b",
+    re.IGNORECASE,
+)
+
+DEFAULT_MIN_RULE_PRECISION = 0.60
+DEFAULT_MAX_WRONG_LABEL_FALSE_PASS = 0.25
+DEFAULT_MAX_SWAPPED_RULE_FALSE_PASS = 0.15
 
 _RAW_ATTEMPTS_SCHEMA: dict[str, pl.DataType] = {
     "item_id": pl.Utf8(),
@@ -94,6 +124,7 @@ class ProofValidationReport:
     swapped_rule_false_pass_rate: float
     max_wrong_label_false_pass_rate: float
     max_swapped_rule_false_pass_rate: float
+    min_rule_precision: float
     passed: bool
 
     def to_dict(self) -> dict[str, Any]:
@@ -124,14 +155,27 @@ class EvaluatedAttempt:
         return True
 
 
-def _atomic_write_parquet(df: pl.DataFrame, path: Path) -> None:
+@dataclass(frozen=True)
+class _ChunkGenSpec:
+    attempt_index: int
+    chunk_size: int
+    max_new_tokens: int
+    temperature: float
+    top_p: float
+    seed: int | None
+    use_stop_sequences: bool
+
+
+def atomic_write_parquet(df: pl.DataFrame, path: Path) -> None:
+    """Write a Polars DataFrame to Parquet atomically via PID-scoped temp file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     df.write_parquet(tmp)
     tmp.replace(path)
 
 
-def _atomic_write_json(payload: dict[str, Any], path: Path) -> None:
+def atomic_write_json(payload: dict[str, Any], path: Path) -> None:
+    """Write UTF-8 JSON atomically via PID-scoped temp file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -156,6 +200,37 @@ def tokenize_sft_example(
 def extract_boardgameqa_problem_rule_ids(question_body: str) -> set[int]:
     """Extract the exact set of rule IDs declared in a formatted BoardgameQA prompt."""
     return {int(match) for match in _PROBLEM_RULE_LINE_RE.findall(question_body)}
+
+
+def extract_gold_applied_rules(gold_proof: str) -> set[int]:
+    """Extract actively applied rule IDs from a BoardgameQA gold proof."""
+    applied: set[int] = set()
+    for match in _GOLD_ACCORDING_CHAIN_RE.finditer(gold_proof):
+        _, rids = extract_boardgameqa_citations(match.group(0))
+        applied |= rids
+    if applied:
+        return applied
+    _, fallback_rules = extract_boardgameqa_citations(gold_proof)
+    return fallback_rules
+
+
+def extract_trace_applied_rules(trace_text: str) -> set[int]:
+    """Extract positively applied rule IDs from a CoT trace, excluding dismissed rules."""
+    applied: set[int] = set()
+    non_neg_all: set[int] = set()
+    dismissed: set[int] = set()
+    for sent in _SENTENCE_SPLIT_RE.split(trace_text):
+        for match in _DISMISSED_RULE_RE.finditer(sent):
+            dismissed.add(int(match.group(1)))
+        for clause in _CLAUSE_SPLIT_RE.split(sent):
+            if _NEG_CLAUSE_RE.search(clause):
+                continue
+            _, rids = extract_boardgameqa_citations(clause)
+            non_neg_all |= rids
+            if _ACTIVE_RULE_CUE_RE.search(clause):
+                applied |= rids
+    result = applied if applied else non_neg_all
+    return result - dismissed
 
 
 def clean_cot_completion(
@@ -186,18 +261,29 @@ def check_boardgameqa_proof(
     y_true: str,
     *,
     override_gold_rules: set[int] | None = None,
-    override_gold_facts: set[int] | None = None,
+    min_rule_precision: float = DEFAULT_MIN_RULE_PRECISION,
 ) -> bool:
-    """Verify deterministic gold-proof Rule/Fact citation coverage (`unknown` exempt)."""
+    """Verify active gold-proof Rule/Fact citation coverage & precision (`unknown` exempt)."""
     if y_true == "unknown":
         return True
-    gold_facts, gold_rules = extract_boardgameqa_citations(gold_proof)
-    req_rules = gold_rules if override_gold_rules is None else override_gold_rules
-    req_facts = gold_facts if override_gold_facts is None else override_gold_facts
-    if not (req_rules or req_facts):
+    gold_facts, _ = extract_boardgameqa_citations(gold_proof)
+    req_rules = (
+        extract_gold_applied_rules(gold_proof)
+        if override_gold_rules is None
+        else override_gold_rules
+    )
+    if not (req_rules or gold_facts):
         return False
-    trace_facts, trace_rules = extract_boardgameqa_citations(trace_text)
-    return req_rules.issubset(trace_rules) and req_facts.issubset(trace_facts)
+    trace_facts, _ = extract_boardgameqa_citations(trace_text)
+    if gold_facts and not gold_facts.issubset(trace_facts):
+        return False
+    if req_rules:
+        trace_rules = extract_trace_applied_rules(trace_text)
+        if not req_rules.issubset(trace_rules):
+            return False
+        if len(req_rules) / len(trace_rules) < min_rule_precision:
+            return False
+    return True
 
 
 def _extract_normalized_numbers(text: str) -> set[str]:
@@ -232,6 +318,27 @@ def compute_tabfact_table_number_overlap(question_body: str, cot_text: str) -> f
     return len(cot_nums & table_nums) / len(cot_nums)
 
 
+def summarize_tabfact_num_overlap(df: pl.DataFrame) -> dict[str, Any]:
+    """Summarize read-only TabFact table-number overlap telemetry consistently across scripts."""
+    tf = df.filter(pl.col("benchmark") == "tabfact")
+    if tf.height == 0 or "table_num_overlap" not in tf.columns:
+        return {
+            "total_rows": tf.height,
+            "rows_with_numbers": 0,
+            "share_with_numbers": 0.0,
+            "mean_overlap": None,
+            "median_overlap": None,
+        }
+    vals = [float(v) for v in tf["table_num_overlap"].drop_nulls().to_list()]
+    return {
+        "total_rows": tf.height,
+        "rows_with_numbers": len(vals),
+        "share_with_numbers": len(vals) / tf.height,
+        "mean_overlap": float(np.mean(vals)) if vals else None,
+        "median_overlap": float(np.median(vals)) if vals else None,
+    }
+
+
 def evaluate_attempt(
     item: BenchmarkItem,
     pred_raw: str,
@@ -239,6 +346,7 @@ def evaluate_attempt(
     split: str,
     attempt_index: int,
     apply_stop_truncation: bool,
+    min_rule_precision: float = DEFAULT_MIN_RULE_PRECISION,
 ) -> EvaluatedAttempt:
     """Score a single raw teacher generation for exact label match, proof check, and telemetry."""
     pred_extracted, reasoning_body, completion_text = clean_cot_completion(
@@ -261,6 +369,7 @@ def evaluate_attempt(
             text_for_proof,
             item.gold_proof or "",
             item.y_true,
+            min_rule_precision=min_rule_precision,
         )
         proof_passed = int(ok)
     elif item.benchmark == "tabfact":
@@ -285,8 +394,9 @@ def validate_boardgameqa_proof_checker(
     attempts: Sequence[EvaluatedAttempt],
     *,
     seed: int = DEFAULT_SEED,
-    max_wrong_label_false_pass_rate: float = 0.35,
-    max_swapped_rule_false_pass_rate: float = 0.20,
+    max_wrong_label_false_pass_rate: float = DEFAULT_MAX_WRONG_LABEL_FALSE_PASS,
+    max_swapped_rule_false_pass_rate: float = DEFAULT_MAX_SWAPPED_RULE_FALSE_PASS,
+    min_rule_precision: float = DEFAULT_MIN_RULE_PRECISION,
     min_wrong_label_samples: int = 1,
     min_swapped_rule_samples: int = 1,
 ) -> ProofValidationReport:
@@ -318,23 +428,26 @@ def validate_boardgameqa_proof_checker(
     for att in bgqa_non_unknown:
         if not att.accepted:
             continue
-        _, gold_rules = extract_boardgameqa_citations(att.item.gold_proof or "")
+        gold_proof = att.item.gold_proof or ""
+        gold_applied = extract_gold_applied_rules(gold_proof)
+        _, all_gold_rules = extract_boardgameqa_citations(gold_proof)
         problem_rules = extract_boardgameqa_problem_rule_ids(att.item.question_body)
-        distractor_rules = problem_rules - gold_rules
-        if not gold_rules or not distractor_rules:
+        distractor_rules = problem_rules - all_gold_rules
+        if not gold_applied or not distractor_rules:
             swapped_skipped += 1
             continue
         swapped_eligible += 1
-        swap_k = min(len(gold_rules), len(distractor_rules))
-        to_remove = set(rng.sample(sorted(gold_rules), swap_k))
+        swap_k = min(len(gold_applied), len(distractor_rules))
+        to_remove = set(rng.sample(sorted(gold_applied), swap_k))
         to_add = set(rng.sample(sorted(distractor_rules), swap_k))
-        swapped_rules = (gold_rules - to_remove) | to_add
+        swapped_rules = (gold_applied - to_remove) | to_add
         trace_text = att.reasoning_body if att.reasoning_body is not None else att.pred_raw
         if check_boardgameqa_proof(
             trace_text,
-            att.item.gold_proof or "",
+            gold_proof,
             att.item.y_true,
             override_gold_rules=swapped_rules,
+            min_rule_precision=min_rule_precision,
         ):
             swapped_false_passes += 1
 
@@ -356,6 +469,7 @@ def validate_boardgameqa_proof_checker(
         swapped_rule_false_pass_rate=swapped_rate,
         max_wrong_label_false_pass_rate=max_wrong_label_false_pass_rate,
         max_swapped_rule_false_pass_rate=max_swapped_rule_false_pass_rate,
+        min_rule_precision=min_rule_precision,
         passed=passed,
     )
 
@@ -415,45 +529,20 @@ def apply_tabfact_caps(
     seed: int = DEFAULT_SEED,
 ) -> list[EvaluatedAttempt]:
     """Apply TabFact `<=3/table_id`, `3,000`/class, and total `<= BoardgameQA` yield caps."""
-    total_cap = min(2 * max_per_class, max_total) if max_total is not None else 2 * max_per_class
-    if total_cap <= 0:
-        return []
-    eff_per_class = min(max_per_class, math.ceil(total_cap / 2))
-
-    rng = random.Random(seed)
-    by_label: dict[str, list[EvaluatedAttempt]] = {"entailed": [], "refuted": []}
-    for att in sorted(accepted_attempts, key=lambda a: a.item.item_id):
-        if att.item.benchmark == "tabfact" and att.accepted and att.item.y_true in by_label:
-            by_label[att.item.y_true].append(att)
-    for lbl in ("entailed", "refuted"):
-        rng.shuffle(by_label[lbl])
-
-    kept: list[EvaluatedAttempt] = []
-    class_counts = {"entailed": 0, "refuted": 0}
-    table_counts: dict[str, int] = defaultdict(int)
-    cursors = {"entailed": 0, "refuted": 0}
-    labels = ("entailed", "refuted")
-
-    while len(kept) < total_cap and any(class_counts[lbl] < eff_per_class for lbl in labels):
-        progressed = False
-        for lbl in labels:
-            if len(kept) >= total_cap or class_counts[lbl] >= eff_per_class:
-                continue
-            pool = by_label[lbl]
-            while cursors[lbl] < len(pool):
-                cand = pool[cursors[lbl]]
-                cursors[lbl] += 1
-                tid = cand.item.table_id or ""
-                if table_counts[tid] < max_per_table:
-                    kept.append(cand)
-                    class_counts[lbl] += 1
-                    table_counts[tid] += 1
-                    progressed = True
-                    break
-        if not progressed:
-            break
-
-    return kept
+    eligible = [
+        att for att in accepted_attempts if att.item.benchmark == "tabfact" and att.accepted
+    ]
+    return interleave_balanced_tabfact(
+        eligible,
+        get_item_id=lambda att: att.item.item_id,
+        get_label=lambda att: att.item.y_true,
+        get_table_id=lambda att: att.item.table_id or "",
+        max_per_class=max_per_class,
+        max_per_table=max_per_table,
+        max_total=max_total,
+        seed=seed,
+        require_exact=False,
+    )
 
 
 def _load_raw_attempts(path: Path) -> pl.DataFrame:
@@ -467,19 +556,13 @@ def _run_chunked_generation(
     items: Sequence[BenchmarkItem],
     prompt_fn: Callable[[BenchmarkItem], str],
     raw_parquet: Path,
-    attempt_index: int,
-    chunk_size: int,
-    max_new_tokens: int,
-    temperature: float,
-    top_p: float,
-    seed: int | None,
-    use_stop_sequences: bool,
+    spec: _ChunkGenSpec,
     backend_factory: Callable[[], SamplingGenerationBackend],
     on_chunk_saved: Callable[[Path], None] | None = None,
 ) -> dict[str, str]:
     """Generate and persist raw outputs in resumable chunks keyed by `(item_id, attempt_index)`."""
     existing = _load_raw_attempts(raw_parquet)
-    done_for_attempt = existing.filter(pl.col("attempt_index") == attempt_index)
+    done_for_attempt = existing.filter(pl.col("attempt_index") == spec.attempt_index)
     done_map: dict[str, str] = {
         str(row["item_id"]): str(row["pred_raw"]) for row in done_for_attempt.iter_rows(named=True)
     }
@@ -487,16 +570,16 @@ def _run_chunked_generation(
     pending = [it for it in items if it.item_id not in done_map]
     if pending:
         backend = backend_factory()
-        for start in range(0, len(pending), chunk_size):
-            batch = pending[start : start + chunk_size]
+        for start in range(0, len(pending), spec.chunk_size):
+            batch = pending[start : start + spec.chunk_size]
             prompts = [prompt_fn(it) for it in batch]
             outputs = backend.generate(
                 prompts,
-                max_new_tokens=max_new_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                seed=seed,
-                use_stop_sequences=use_stop_sequences,
+                max_new_tokens=spec.max_new_tokens,
+                temperature=spec.temperature,
+                top_p=spec.top_p,
+                seed=spec.seed,
+                use_stop_sequences=spec.use_stop_sequences,
             )
             new_rows: list[dict[str, object]] = []
             for item, out in zip(batch, outputs, strict=True):
@@ -504,7 +587,7 @@ def _run_chunked_generation(
                 new_rows.append(
                     {
                         "item_id": item.item_id,
-                        "attempt_index": attempt_index,
+                        "attempt_index": spec.attempt_index,
                         "pred_raw": out.text,
                         "prompt_tokens_teacher": out.prompt_tokens,
                         "gen_tokens_teacher": out.gen_tokens,
@@ -512,7 +595,7 @@ def _run_chunked_generation(
                 )
             chunk_df = pl.DataFrame(new_rows, schema=_RAW_ATTEMPTS_SCHEMA)
             existing = pl.concat([existing, chunk_df], how="vertical")
-            _atomic_write_parquet(existing, raw_parquet)
+            atomic_write_parquet(existing, raw_parquet)
             if on_chunk_saved is not None:
                 on_chunk_saved(raw_parquet)
 
@@ -611,23 +694,65 @@ def _length_percentiles(values: Sequence[int]) -> dict[str, int | float]:
     }
 
 
-def _summarize_tabfact_num_overlap(df: pl.DataFrame) -> dict[str, Any]:
-    tf = df.filter(pl.col("benchmark") == "tabfact")
-    if tf.height == 0:
+def _compute_acceptance_rates(
+    *,
+    bgqa_p1: Sequence[EvaluatedAttempt],
+    bgqa_post_retry: Sequence[EvaluatedAttempt],
+    bgqa_kept: Sequence[EvaluatedAttempt],
+    tf_p1: Sequence[EvaluatedAttempt],
+    tf_kept: Sequence[EvaluatedAttempt],
+) -> dict[str, Any]:
+    """Summarize rejection-sampling acceptance-rate shift across depth, subset, and class."""
+
+    def _group_stats(
+        p1_list: Sequence[EvaluatedAttempt],
+        post_list: Sequence[EvaluatedAttempt],
+        kept_list: Sequence[EvaluatedAttempt],
+        key_fn: Callable[[EvaluatedAttempt], str],
+    ) -> dict[str, dict[str, int | float]]:
+        cand_c: dict[str, int] = defaultdict(int)
+        p1_acc: dict[str, int] = defaultdict(int)
+        post_acc: dict[str, int] = defaultdict(int)
+        kept_c: dict[str, int] = defaultdict(int)
+        for att in p1_list:
+            k = key_fn(att)
+            cand_c[k] += 1
+            if att.accepted:
+                p1_acc[k] += 1
+        for att in post_list:
+            if att.accepted:
+                post_acc[key_fn(att)] += 1
+        for att in kept_list:
+            kept_c[key_fn(att)] += 1
         return {
-            "total_rows": 0,
-            "rows_with_numbers": 0,
-            "mean_overlap": None,
-            "median_overlap": None,
+            k: {
+                "candidates": cand_c[k],
+                "pass1_accepted": p1_acc[k],
+                "post_retry_accepted": post_acc[k],
+                "post_cap_kept": kept_c[k],
+                "pass1_rate": p1_acc[k] / cand_c[k] if cand_c[k] else 0.0,
+                "post_retry_rate": post_acc[k] / cand_c[k] if cand_c[k] else 0.0,
+            }
+            for k in sorted(cand_c)
         }
-    non_null = tf.filter(pl.col("table_num_overlap").is_not_null())
-    vals = [float(v) for v in non_null["table_num_overlap"].to_list()]
+
     return {
-        "total_rows": tf.height,
-        "rows_with_numbers": len(vals),
-        "share_with_numbers": len(vals) / tf.height,
-        "mean_overlap": float(np.mean(vals)) if vals else None,
-        "median_overlap": float(np.median(vals)) if vals else None,
+        "boardgameqa": {
+            "overall": _group_stats(bgqa_p1, bgqa_post_retry, bgqa_kept, lambda _: "all").get(
+                "all", {}
+            ),
+            "by_depth": _group_stats(
+                bgqa_p1, bgqa_post_retry, bgqa_kept, lambda a: f"depth_{a.item.rule_depth}"
+            ),
+            "by_label": _group_stats(bgqa_p1, bgqa_post_retry, bgqa_kept, lambda a: a.item.y_true),
+            "by_subset": _group_stats(
+                bgqa_p1, bgqa_post_retry, bgqa_kept, lambda a: a.item.bgqa_subset or "unknown"
+            ),
+        },
+        "tabfact": {
+            "overall": _group_stats(tf_p1, tf_p1, tf_kept, lambda _: "all").get("all", {}),
+            "by_label": _group_stats(tf_p1, tf_p1, tf_kept, lambda a: a.item.y_true),
+        },
     }
 
 
@@ -646,8 +771,9 @@ def generate_stage2_cot(
     max_depth3_retries: int = STAGE2_DEPTH3_MAX_RETRIES,
     retry_temperature: float = STAGE2_RETRY_TEMPERATURE,
     retry_top_p: float = STAGE2_RETRY_TOP_P,
-    max_wrong_label_false_pass_rate: float = 0.35,
-    max_swapped_rule_false_pass_rate: float = 0.20,
+    min_rule_precision: float = DEFAULT_MIN_RULE_PRECISION,
+    max_wrong_label_false_pass_rate: float = DEFAULT_MAX_WRONG_LABEL_FALSE_PASS,
+    max_swapped_rule_false_pass_rate: float = DEFAULT_MAX_SWAPPED_RULE_FALSE_PASS,
     bgqa_chunk_size: int = 1000,
     tabfact_chunk_size: int = 2000,
     gpu_memory_utilization: float = 0.90,
@@ -667,6 +793,19 @@ def generate_stage2_cot(
     output_dir.mkdir(parents=True, exist_ok=True)
     raw_dir = output_dir / "raw_attempts"
 
+    if student_tokenizer is None or teacher_tokenizer is None:
+        from transformers import AutoTokenizer
+
+        if student_tokenizer is None:
+            student_tokenizer = cast(EncodingTokenizer, AutoTokenizer.from_pretrained(BASE_1B_ID))
+        if teacher_tokenizer is None:
+            teacher_tokenizer = cast(ChatTokenizer, AutoTokenizer.from_pretrained(model_id))
+
+    assert student_tokenizer is not None and teacher_tokenizer is not None
+    active_student_tok = student_tokenizer
+    active_teacher_tok = teacher_tokenizer
+    max_prompt_tokens = MAX_CONTEXT_TOKENS - max_new_tokens
+
     excl_questions: set[str] = set()
     excl_tables: set[str] = set()
     if exclude_test_parquet is not None and exclude_test_parquet.exists():
@@ -675,6 +814,17 @@ def generate_stage2_cot(
             excl_questions.update(str(q) for q in test_df["question_body"].to_list())
         if "table_id" in test_df.columns:
             excl_tables.update(str(t) for t in test_df["table_id"].drop_nulls().to_list() if str(t))
+
+    def _tabfact_teacher_prompt(it: BenchmarkItem) -> str:
+        return format_chat_zero_shot(
+            it.question_body, benchmark="tabfact", tokenizer=active_teacher_tok
+        )
+
+    def _tabfact_fits_context(it: BenchmarkItem) -> bool:
+        return (
+            len(active_student_tok.encode(_tabfact_teacher_prompt(it), add_special_tokens=False))
+            <= max_prompt_tokens
+        )
 
     if bgqa_train_items is None or bgqa_val_items is None or bgqa_exemplars is None:
         bgqa_train_items, bgqa_val_items, bgqa_exemplars = load_boardgameqa_stage2_splits(
@@ -689,25 +839,51 @@ def generate_stage2_cot(
             train_pool_per_class=tabfact_pool_per_class,
             seed=seed,
             exclude_table_ids=excl_tables,
+            item_filter=_tabfact_fits_context,
         )
 
-    if student_tokenizer is None or teacher_tokenizer is None:
-        from transformers import AutoTokenizer
+    def _bgqa_teacher_prompt(it: BenchmarkItem) -> str:
+        return format_plain_few_shot(it.question_body, bgqa_exemplars, num_shots=3)
 
-        if student_tokenizer is None:
-            student_tokenizer = cast(EncodingTokenizer, AutoTokenizer.from_pretrained(BASE_1B_ID))
-        if teacher_tokenizer is None:
-            teacher_tokenizer = cast(ChatTokenizer, AutoTokenizer.from_pretrained(model_id))
+    def _filter_within_context(
+        items: Sequence[BenchmarkItem],
+        prompt_fn: Callable[[BenchmarkItem], str],
+    ) -> tuple[list[BenchmarkItem], int]:
+        kept_items: list[BenchmarkItem] = []
+        skipped = 0
+        for it in items:
+            p_len = len(active_student_tok.encode(prompt_fn(it), add_special_tokens=False))
+            if p_len <= max_prompt_tokens:
+                kept_items.append(it)
+            else:
+                skipped += 1
+        return kept_items, skipped
 
-    assert student_tokenizer is not None and teacher_tokenizer is not None
-    active_teacher_tok = teacher_tokenizer
+    bgqa_train_items, bgqa_skipped_ctx = _filter_within_context(
+        bgqa_train_items, _bgqa_teacher_prompt
+    )
+    tabfact_train_items, tf_skipped_ctx = _filter_within_context(
+        tabfact_train_items, _tabfact_teacher_prompt
+    )
+    bgqa_val_items, bgqa_val_skipped_ctx = _filter_within_context(
+        bgqa_val_items, _bgqa_teacher_prompt
+    )
+    tabfact_val_items, tf_val_skipped_ctx = _filter_within_context(
+        tabfact_val_items, _tabfact_teacher_prompt
+    )
+    if bgqa_val_skipped_ctx > 0 or tf_val_skipped_ctx > 0:
+        raise ValueError(
+            f"Validation split contains over-context-limit items "
+            f"(max_prompt_tokens={max_prompt_tokens}): "
+            f"bgqa={bgqa_val_skipped_ctx}, tabfact={tf_val_skipped_ctx}."
+        )
 
     # Persist unfiltered 500-item val prompts right away (for epoch-to-epoch dev EM checks)
     val_prompts_df = _build_val_prompts_dataframe(
         bgqa_val_items, tabfact_val_items, bgqa_exemplars, tabfact_exemplars
     )
     val_prompts_path = output_dir / "stage2_val_prompts.parquet"
-    _atomic_write_parquet(val_prompts_df, val_prompts_path)
+    atomic_write_parquet(val_prompts_df, val_prompts_path)
 
     owns_backend = backend is None
     lazy_backend: list[SamplingGenerationBackend] = [backend] if backend is not None else []
@@ -723,34 +899,23 @@ def generate_stage2_cot(
             )
         return lazy_backend[0]
 
-    def _bgqa_teacher_prompt(it: BenchmarkItem) -> str:
-        return format_plain_few_shot(it.question_body, bgqa_exemplars, num_shots=3)
-
-    def _tabfact_teacher_prompt(it: BenchmarkItem) -> str:
-        return format_chat_zero_shot(
-            it.question_body, benchmark="tabfact", tokenizer=active_teacher_tok
-        )
-
-    def _filter_within_context(
-        items: Sequence[BenchmarkItem],
-        prompt_fn: Callable[[BenchmarkItem], str],
-    ) -> tuple[list[BenchmarkItem], int]:
-        max_prompt_tokens = MAX_CONTEXT_TOKENS - max_new_tokens
-        kept_items: list[BenchmarkItem] = []
-        skipped = 0
-        for it in items:
-            p_len = len(student_tokenizer.encode(prompt_fn(it), add_special_tokens=False))
-            if p_len <= max_prompt_tokens:
-                kept_items.append(it)
-            else:
-                skipped += 1
-        return kept_items, skipped
-
-    bgqa_train_items, bgqa_skipped_ctx = _filter_within_context(
-        bgqa_train_items, _bgqa_teacher_prompt
+    bgqa_greedy_spec = _ChunkGenSpec(
+        attempt_index=0,
+        chunk_size=bgqa_chunk_size,
+        max_new_tokens=max_new_tokens,
+        temperature=TEMPERATURE,
+        top_p=1.0,
+        seed=seed,
+        use_stop_sequences=True,
     )
-    tabfact_train_items, tf_skipped_ctx = _filter_within_context(
-        tabfact_train_items, _tabfact_teacher_prompt
+    tf_greedy_spec = _ChunkGenSpec(
+        attempt_index=0,
+        chunk_size=tabfact_chunk_size,
+        max_new_tokens=max_new_tokens,
+        temperature=TEMPERATURE,
+        top_p=1.0,
+        seed=seed,
+        use_stop_sequences=False,
     )
 
     try:
@@ -759,13 +924,7 @@ def generate_stage2_cot(
             items=bgqa_train_items,
             prompt_fn=_bgqa_teacher_prompt,
             raw_parquet=raw_dir / "bgqa_train_pass1.parquet",
-            attempt_index=0,
-            chunk_size=bgqa_chunk_size,
-            max_new_tokens=max_new_tokens,
-            temperature=TEMPERATURE,
-            top_p=1.0,
-            seed=seed,
-            use_stop_sequences=True,
+            spec=bgqa_greedy_spec,
             backend_factory=_get_backend,
             on_chunk_saved=on_chunk_saved,
         )
@@ -776,6 +935,7 @@ def generate_stage2_cot(
                 split="train",
                 attempt_index=0,
                 apply_stop_truncation=True,
+                min_rule_precision=min_rule_precision,
             )
             for it in bgqa_train_items
         ]
@@ -786,6 +946,7 @@ def generate_stage2_cot(
             seed=seed,
             max_wrong_label_false_pass_rate=max_wrong_label_false_pass_rate,
             max_swapped_rule_false_pass_rate=max_swapped_rule_false_pass_rate,
+            min_rule_precision=min_rule_precision,
         )
 
         # 3. Gated depth-3 stochastic retries (failed depth-3 proved/disproved items only)
@@ -806,10 +967,7 @@ def generate_stage2_cot(
                 ]
                 if not failed_d3:
                     break
-                retry_raw = _run_chunked_generation(
-                    items=failed_d3,
-                    prompt_fn=_bgqa_teacher_prompt,
-                    raw_parquet=raw_dir / "bgqa_train_retries.parquet",
+                retry_spec = _ChunkGenSpec(
                     attempt_index=retry_idx,
                     chunk_size=bgqa_chunk_size,
                     max_new_tokens=max_new_tokens,
@@ -817,6 +975,12 @@ def generate_stage2_cot(
                     top_p=retry_top_p,
                     seed=seed + retry_idx,
                     use_stop_sequences=True,
+                )
+                retry_raw = _run_chunked_generation(
+                    items=failed_d3,
+                    prompt_fn=_bgqa_teacher_prompt,
+                    raw_parquet=raw_dir / "bgqa_train_retries.parquet",
+                    spec=retry_spec,
                     backend_factory=_get_backend,
                     on_chunk_saved=on_chunk_saved,
                 )
@@ -827,13 +991,15 @@ def generate_stage2_cot(
                         split="train",
                         attempt_index=retry_idx,
                         apply_stop_truncation=True,
+                        min_rule_precision=min_rule_precision,
                     )
                     if cand_eval.accepted:
                         bgqa_best_by_id[it.item_id] = cand_eval
                         depth3_retry_rescued += 1
 
         # 4. Apply BoardgameQA cell (160) & per-subset `"unknown"` parity caps
-        bgqa_accepted_all = [att for att in bgqa_best_by_id.values() if att.accepted]
+        bgqa_post_retry_evals = [bgqa_best_by_id[it.item_id] for it in bgqa_train_items]
+        bgqa_accepted_all = [att for att in bgqa_post_retry_evals if att.accepted]
         bgqa_capped = apply_boardgameqa_caps(bgqa_accepted_all, cell_cap=bgqa_cell_cap, seed=seed)
 
         # 5. TabFact Train Pass 1 (strictly 1 greedy trace per prompt; never best-of-n)
@@ -841,13 +1007,7 @@ def generate_stage2_cot(
             items=tabfact_train_items,
             prompt_fn=_tabfact_teacher_prompt,
             raw_parquet=raw_dir / "tabfact_train_pass1.parquet",
-            attempt_index=0,
-            chunk_size=tabfact_chunk_size,
-            max_new_tokens=max_new_tokens,
-            temperature=TEMPERATURE,
-            top_p=1.0,
-            seed=seed,
-            use_stop_sequences=False,
+            spec=tf_greedy_spec,
             backend_factory=_get_backend,
             on_chunk_saved=on_chunk_saved,
         )
@@ -875,13 +1035,7 @@ def generate_stage2_cot(
             items=bgqa_val_items,
             prompt_fn=_bgqa_teacher_prompt,
             raw_parquet=raw_dir / "val_bgqa_pass1.parquet",
-            attempt_index=0,
-            chunk_size=bgqa_chunk_size,
-            max_new_tokens=max_new_tokens,
-            temperature=TEMPERATURE,
-            top_p=1.0,
-            seed=seed,
-            use_stop_sequences=True,
+            spec=bgqa_greedy_spec,
             backend_factory=_get_backend,
             on_chunk_saved=on_chunk_saved,
         )
@@ -889,13 +1043,7 @@ def generate_stage2_cot(
             items=tabfact_val_items,
             prompt_fn=_tabfact_teacher_prompt,
             raw_parquet=raw_dir / "val_tabfact_pass1.parquet",
-            attempt_index=0,
-            chunk_size=tabfact_chunk_size,
-            max_new_tokens=max_new_tokens,
-            temperature=TEMPERATURE,
-            top_p=1.0,
-            seed=seed,
-            use_stop_sequences=False,
+            spec=tf_greedy_spec,
             backend_factory=_get_backend,
             on_chunk_saved=on_chunk_saved,
         )
@@ -906,6 +1054,7 @@ def generate_stage2_cot(
                 split="val",
                 attempt_index=0,
                 apply_stop_truncation=True,
+                min_rule_precision=min_rule_precision,
             )
             for it in bgqa_val_items
         ] + [
@@ -928,15 +1077,15 @@ def generate_stage2_cot(
     rng = random.Random(seed)
     rng.shuffle(combined_train_attempts)
 
-    train_df = _attempts_to_cot_dataframe(combined_train_attempts, student_tokenizer)
-    val_cot_df = _attempts_to_cot_dataframe(val_accepted, student_tokenizer)
+    train_df = _attempts_to_cot_dataframe(combined_train_attempts, active_student_tok)
+    val_cot_df = _attempts_to_cot_dataframe(val_accepted, active_student_tok)
 
     train_path = output_dir / "stage2_cot_train.parquet"
     val_cot_path = output_dir / "stage2_cot_val.parquet"
-    _atomic_write_parquet(train_df, train_path)
-    _atomic_write_parquet(val_cot_df, val_cot_path)
+    atomic_write_parquet(train_df, train_path)
+    atomic_write_parquet(val_cot_df, val_cot_path)
 
-    # 8. Build rich summary JSON for Stage 2 & audit_splits.py
+    # 8. Build rich summary JSON (including rejection-sampling acceptance-rate shift)
     bgqa_train_df = train_df.filter(pl.col("benchmark") == "boardgameqa")
     bgqa_label_counts = {
         str(r["y_true"]): int(r["n"])
@@ -952,6 +1101,13 @@ def generate_stage2_cot(
         str(r["y_true"]): int(r["n"])
         for r in tf_train_df.group_by("y_true").agg(pl.len().alias("n")).iter_rows(named=True)
     }
+    acceptance_rates = _compute_acceptance_rates(
+        bgqa_p1=bgqa_p1_evals,
+        bgqa_post_retry=bgqa_post_retry_evals,
+        bgqa_kept=bgqa_capped,
+        tf_p1=tf_p1_evals,
+        tf_kept=tf_capped,
+    )
 
     summary: dict[str, Any] = {
         "teacher_model_id": model_id,
@@ -981,8 +1137,9 @@ def generate_stage2_cot(
             "pass1_accepted": len(tf_accepted_all),
             "post_cap_kept": tf_train_df.height,
             "label_counts": tf_label_counts,
-            "table_number_overlap": _summarize_tabfact_num_overlap(train_df),
+            "table_number_overlap": summarize_tabfact_num_overlap(train_df),
         },
+        "acceptance_rates": acceptance_rates,
         "val": {
             "unfiltered_total": val_prompts_df.height,
             "verified_cot_total": val_cot_df.height,
@@ -1004,7 +1161,7 @@ def generate_stage2_cot(
         },
     }
     summary_path = output_dir / "stage2_cot_summary.json"
-    _atomic_write_json(summary, summary_path)
+    atomic_write_json(summary, summary_path)
     if on_chunk_saved is not None:
         on_chunk_saved(train_path)
     return summary

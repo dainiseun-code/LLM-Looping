@@ -254,20 +254,33 @@ def test_within_item_proof_validation_passes_and_catches_weak_traces() -> None:
     assert rep_wrong.passed is False
     assert rep_wrong.wrong_label_false_pass_rate == 1.0
 
-    # Failing case 2: shotgun rule-spamming trace cites every rule 1..4 -> fails swapped-rule check
+    # Failing case 2: shotgun rule-spamming trace cites every rule 1..4 -> fails precision & swap
     spam_evals = [
         evaluate_attempt(
             good_items[0],
-            "Consider Rule 1, Rule 2, Rule 3, Rule 4.\nFinal Answer: proved",
+            "Apply Rule 1, Rule 2, Rule 3, and Rule 4.\nFinal Answer: proved",
             split="train",
             attempt_index=0,
             apply_stop_truncation=True,
+            min_rule_precision=0.0,
         ),
         good_evals[3],
     ]
-    rep_spam = validate_boardgameqa_proof_checker(spam_evals, seed=42)
+    rep_spam = validate_boardgameqa_proof_checker(spam_evals, seed=42, min_rule_precision=0.0)
     assert rep_spam.passed is False
     assert rep_spam.swapped_rule_false_pass_rate == 1.0
+
+    # Active-rule precision rejects shotgun rule-spamming directly and allows dismissed distractors
+    assert not check_boardgameqa_proof(
+        "Apply Rule 1, Rule 2, Rule 3, and Rule 4.",
+        "According to Rule 1, proved.",
+        "proved",
+    )
+    assert check_boardgameqa_proof(
+        "Rule 3 does not apply. According to Rule 1 and Rule 2, proved.",
+        "According to Rule 1 and Rule 2, and for conflicting Rule 4 we cannot prove antecedent.",
+        "proved",
+    )
 
 
 def test_boardgameqa_cell_and_unknown_parity_caps() -> None:
@@ -403,6 +416,14 @@ def test_tabfact_caps_table_limit_class_limit_total_limit_and_number_telemetry()
         table_counts[tid] = table_counts.get(tid, 0) + 1
     assert max(table_counts.values()) <= 3
     assert table_counts.get("t_hot", 0) <= 3
+
+    # Verify max_per_class is genuinely binding when max_total exceeds 2 * max_per_class
+    kept_class_bound = apply_tabfact_caps(
+        attempts, max_per_class=4, max_per_table=3, max_total=100, seed=42
+    )
+    assert len(kept_class_bound) == 8
+    assert sum(1 for a in kept_class_bound if a.item.y_true == "entailed") == 4
+    assert sum(1 for a in kept_class_bound if a.item.y_true == "refuted") == 4
 
     # Verify read-only table-number overlap telemetry normalizes 1,200 == 1200 and handles counts
     tf_item = _make_tf_item("num_test")
@@ -544,6 +565,11 @@ def test_generate_stage2_cot_e2e_strips_exemplars_gates_retries_and_resumes(
     # BoardgameQA kept = 2 (bg_d1_ok + bg_d3_retry); TabFact capped <= BoardgameQA yield (= 2)!
     assert summary["boardgameqa"]["post_cap_kept"] == 2
     assert summary["tabfact"]["post_cap_kept"] == 2
+    assert (
+        summary["acceptance_rates"]["boardgameqa"]["by_depth"]["depth_3"]["post_retry_accepted"]
+        == 1
+    )
+    assert summary["acceptance_rates"]["tabfact"]["overall"]["pass1_rate"] == 1.0
 
     # Confirm teacher received 3-shot exemplars on BoardgameQA, and retry calls ONLY hit bg_d3_retry
     retry_calls = [c for c in backend.calls if float(str(c["temperature"])) > 0.0]
@@ -721,3 +747,43 @@ def test_generate_stage2_cot_skips_over_context_limit_train_items(tmp_path: Path
     assert summary["tabfact"]["skipped_over_context_limit"] == 1
     assert summary["tabfact"]["train_candidates"] == 1
     assert summary["tabfact"]["post_cap_kept"] == 1
+
+
+def test_select_entity_disjoint_tabfact_dedupes_train_and_filters_overlong_val() -> None:
+    dup_q = _make_tf_item("tr_dup_1", label="entailed", table_id="t_a")
+    dup_q2 = BenchmarkItem(
+        item_id="tr_dup_2",
+        tier="in_domain",
+        benchmark="tabfact",
+        subtask="train",
+        answer_type="tabfact_bin",
+        question_body=dup_q.question_body,
+        y_true="entailed",
+        table_id="t_b",
+        table_rows=2,
+    )
+    train_pool = [
+        dup_q,
+        dup_q2,
+        _make_tf_item("tr_ref_1", label="refuted", table_id="t_c"),
+    ]
+    val_pool = [
+        _make_tf_item("val_huge", label="entailed", table_id="t_v0", table_text="x " * 500),
+        _make_tf_item("val_e1", label="entailed", table_id="t_v1"),
+        _make_tf_item("val_r1", label="refuted", table_id="t_v2"),
+    ]
+    tr, va = select_entity_disjoint_tabfact_splits(
+        train_pool,
+        val_pool,
+        test_table_ids=set(),
+        exemplar_source_ids=set(),
+        exemplar_table_ids=set(),
+        val_size=2,
+        train_pool_per_class=5,
+        seed=42,
+        item_filter=lambda it: len(it.question_body) < 400,
+    )
+    assert {x.item_id for x in va} == {"val_e1", "val_r1"}
+    # Duplicate question_body within train must be deduplicated
+    assert len({x.question_body for x in tr}) == len(tr)
+    assert len(tr) == 2
