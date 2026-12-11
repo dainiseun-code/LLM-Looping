@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from llm_looping.config import MAX_NEW_TOKENS
+from llm_looping.config import (
+    BBH_ALL_CANDIDATES,
+    BBH_LOCKED_SUBTASKS,
+    M1_TEACHER_ID,
+    MAX_NEW_TOKENS,
+    REF_13B_ID,
+)
 from llm_looping.data.benchmarks import (
     _clean_boardgameqa_exemplar_proof,
     _format_arc_question,
@@ -266,3 +272,13 @@ def test_boardgameqa_preserves_explicit_rule_ids_and_raises_when_missing() -> No
 
     with pytest.raises(ValueError, match="missing structured 'facts' and 'rules'"):
         format_boardgameqa_problem({"example": "Raw text only Rule1: x"})
+
+
+def test_stage1_locked_teacher_and_bbh_subtasks() -> None:
+    assert M1_TEACHER_ID == "allenai/OLMo-2-0325-32B-Instruct"
+    assert REF_13B_ID == "allenai/OLMo-2-1124-13B-Instruct"
+    assert len(BBH_LOCKED_SUBTASKS) == 5
+    assert set(BBH_LOCKED_SUBTASKS).issubset(set(BBH_ALL_CANDIDATES))
+    assert "dyck_languages" not in BBH_LOCKED_SUBTASKS
+    assert "tracking_shuffled_objects_five_objects" not in BBH_LOCKED_SUBTASKS
+    assert "tracking_shuffled_objects_seven_objects" not in BBH_LOCKED_SUBTASKS

@@ -7,7 +7,8 @@ from pathlib import Path
 import polars as pl
 
 # Locked AllenAI OLMo-2 model family IDs (docs/decisions.md §1–2)
-M1_TEACHER_ID = "allenai/OLMo-2-1124-13B-Instruct"
+M1_TEACHER_ID = "allenai/OLMo-2-0325-32B-Instruct"
+REF_13B_ID = "allenai/OLMo-2-1124-13B-Instruct"
 REF_7B_ID = "allenai/OLMo-2-1124-7B-Instruct"
 BASE_1B_ID = "allenai/OLMo-2-0425-1B"
 
@@ -51,6 +52,14 @@ BBH_BACKUP_SUBTASKS: tuple[str, ...] = (
     "dyck_languages",
 )
 BBH_ALL_CANDIDATES: tuple[str, ...] = BBH_DEFAULT_SUBTASKS + BBH_BACKUP_SUBTASKS
+# Final 5 non-collapsed BBH subtasks locked after Step 1 baseline sweep (1,250 items total)
+BBH_LOCKED_SUBTASKS: tuple[str, ...] = (
+    "logical_deduction_five_objects",
+    "logical_deduction_seven_objects",
+    "navigate",
+    "web_of_lies",
+    "boolean_expressions",
+)
 
 BBH_ANSWER_TYPES: dict[str, str] = {
     "tracking_shuffled_objects_five_objects": "mcq_letter",

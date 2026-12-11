@@ -33,6 +33,7 @@ from llm_looping.config import (
     MAX_CONTEXT_TOKENS,
     MAX_NEW_TOKENS,
     REF_7B_ID,
+    REF_13B_ID,
     TABFACT_DATASET_REPO,
     TABFACT_DATASET_REVISION,
 )
@@ -81,12 +82,14 @@ def _verify_olmo2_configs_and_tokenizers() -> tuple[Any, Any, dict[str, Any]]:
 
     tok_1b = AutoTokenizer.from_pretrained(BASE_1B_ID)
     tok_7b = AutoTokenizer.from_pretrained(REF_7B_ID)
-    tok_13b = AutoTokenizer.from_pretrained(M1_TEACHER_ID)
+    tok_13b = AutoTokenizer.from_pretrained(REF_13B_ID)
+    tok_32b = AutoTokenizer.from_pretrained(M1_TEACHER_ID)
 
     vocabs = {
         BASE_1B_ID: len(tok_1b),
         REF_7B_ID: len(tok_7b),
-        M1_TEACHER_ID: len(tok_13b),
+        REF_13B_ID: len(tok_13b),
+        M1_TEACHER_ID: len(tok_32b),
     }
     assert cfg_1b.vocab_size == EXPECTED_OLMO2_VOCAB_SIZE, (
         f"Expected vocab_size {EXPECTED_OLMO2_VOCAB_SIZE}, got {cfg_1b.vocab_size}"

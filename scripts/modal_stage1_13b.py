@@ -29,7 +29,7 @@ SRC_DIR = REPO_ROOT / "src"
 LOCAL_CANDIDATES = REPO_ROOT / "artifacts" / "stage1_candidates" / "stage1_candidate_items.parquet"
 LOCAL_SHARDS_DIR = REPO_ROOT / "artifacts" / "stage1_shards"
 
-DEFAULT_MODEL_ID = "allenai/OLMo-2-1124-13B-Instruct"
+DEFAULT_MODEL_ID = "allenai/OLMo-2-0325-32B-Instruct"
 DEFAULT_PROMPT_MODE = "0shot_chat"
 SEED = 42
 REMOTE_CANDIDATES_REL = "inputs/stage1_candidate_items.parquet"
