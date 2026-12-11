@@ -35,6 +35,23 @@ class GenerationBackend(Protocol):
     def close(self) -> None: ...
 
 
+class SamplingGenerationBackend(Protocol):
+    """Generation backend protocol supporting stochastic top_p / seed for depth-3 retries."""
+
+    def generate(
+        self,
+        prompts: Sequence[str],
+        *,
+        max_new_tokens: int = MAX_NEW_TOKENS,
+        temperature: float = TEMPERATURE,
+        top_p: float = 1.0,
+        seed: int | None = None,
+        use_stop_sequences: bool = True,
+    ) -> list[GenerationOutput]: ...
+
+    def close(self) -> None: ...
+
+
 class _VLLMCompletionOutput(Protocol):
     text: str
     token_ids: Sequence[int] | None
@@ -95,17 +112,22 @@ class VLLMBackend:
         *,
         max_new_tokens: int = MAX_NEW_TOKENS,
         temperature: float = TEMPERATURE,
+        top_p: float = 1.0,
+        seed: int | None = None,
         use_stop_sequences: bool = True,
     ) -> list[GenerationOutput]:
-        """Run batched deterministic greedy generation over `prompts`."""
+        """Run batched generation over `prompts` (greedy when `temperature == 0.0`)."""
         from vllm import SamplingParams
 
         llm = self._ensure_loaded()
         stop = STOP_SEQUENCES if use_stop_sequences else None
+        eff_top_p = 1.0 if temperature == 0.0 else top_p
         sampling_params = SamplingParams(
             temperature=temperature,
+            top_p=eff_top_p,
             max_tokens=max_new_tokens,
             stop=stop,
+            seed=seed,
         )
         raw_outputs = llm.generate(list(prompts), sampling_params)
         results: list[GenerationOutput] = []

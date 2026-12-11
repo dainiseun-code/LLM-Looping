@@ -32,6 +32,18 @@ TABFACT_TEST_COMPLEX_SIZE = 1000
 MMLU_ITEMS_PER_SUBJECT = 10  # 57 subjects x 10 = 570
 VAL_PER_TASK_SIZE = 250  # 500 total
 
+# Locked Stage 2 CoT distillation & neutral-matching constants (docs/decisions.md §4)
+STAGE2_BGQA_CELL_CAP = 160  # max per (depth, subset, label) cell
+STAGE2_TABFACT_CLASS_CAP = 3000  # max per class (6,000 max, further capped <= BoardgameQA total)
+STAGE2_TABFACT_MAX_PER_TABLE = 3  # max verified traces per TabFact table_id
+STAGE2_TABFACT_CANDIDATE_POOL_PER_CLASS = 5000  # oversampled greedy 1-pass candidate pool
+STAGE2_DEPTH3_MAX_RETRIES = 3  # stochastic retries on failed depth-3 proof-checked items only
+STAGE2_RETRY_TEMPERATURE = 0.7
+STAGE2_RETRY_TOP_P = 0.9
+FINEWEB_EDU_DATASET_REPO = "HuggingFaceFW/fineweb-edu"
+FINEWEB_EDU_SUBSET = "sample-10BT"
+DECONTAM_NGRAM_N = 13
+
 # Locked dataset provenance (no silent fallbacks)
 BBH_DATASET_REPO = "maveriq/bigbenchhard"
 BBH_DATASET_REVISION = "a493490a030bfe06c7baa2db022263afbfa04cfb"
@@ -140,4 +152,59 @@ LOOP_PROBES_SCHEMA: dict[str, pl.DataType] = {
     "max_abs_alpha": pl.Float64(),
     "mean_abs_beta": pl.Float64(),
     "step_emb_norm_ratio": pl.Float64(),
+}
+
+# Stage 2 verified 0-shot CoT training & validation traces (M3/M5; exemplars stripped)
+STAGE2_COT_SCHEMA: dict[str, pl.DataType] = {
+    "item_id": pl.Utf8(),
+    "split": pl.Utf8(),
+    "benchmark": pl.Utf8(),
+    "subtask": pl.Utf8(),
+    "answer_type": pl.Utf8(),
+    "question_body": pl.Utf8(),
+    "prompt_text": pl.Utf8(),
+    "completion_text": pl.Utf8(),
+    "y_true": pl.Utf8(),
+    "pred_extracted": pl.Utf8(),
+    "is_correct": pl.Int64(),
+    "proof_passed": pl.Int64(),
+    "attempt_index": pl.Int64(),
+    "prompt_tokens": pl.Int64(),
+    "completion_tokens": pl.Int64(),
+    "total_tokens": pl.Int64(),
+    "rule_depth": pl.Int64(),
+    "bgqa_subset": pl.Utf8(),
+    "table_id": pl.Utf8(),
+    "table_rows": pl.Int64(),
+    "table_num_overlap": pl.Float64(),
+}
+
+# Stage 2 unfiltered 500-item validation prompts (250 BoardgameQA + 250 TabFact) for dev EM checks
+STAGE2_VAL_PROMPTS_SCHEMA: dict[str, pl.DataType] = {
+    "item_id": pl.Utf8(),
+    "split": pl.Utf8(),
+    "benchmark": pl.Utf8(),
+    "subtask": pl.Utf8(),
+    "answer_type": pl.Utf8(),
+    "question_body": pl.Utf8(),
+    "y_true": pl.Utf8(),
+    "prompt_0shot_plain": pl.Utf8(),
+    "prompt_fewshot_plain": pl.Utf8(),
+    "rule_depth": pl.Int64(),
+    "bgqa_subset": pl.Utf8(),
+    "table_id": pl.Utf8(),
+    "table_rows": pl.Int64(),
+    "gold_proof": pl.Utf8(),
+}
+
+# Stage 2 M4 FineWeb-Edu (P_j + C_j) length-matched neutral corpus schema
+STAGE2_NEUTRAL_SCHEMA: dict[str, pl.DataType] = {
+    "item_id": pl.Utf8(),
+    "matched_cot_item_id": pl.Utf8(),
+    "source_doc_id": pl.Utf8(),
+    "input_ids": pl.List(pl.Int64()),
+    "prompt_tokens": pl.Int64(),
+    "completion_tokens": pl.Int64(),
+    "total_tokens": pl.Int64(),
+    "text": pl.Utf8(),
 }

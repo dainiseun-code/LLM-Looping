@@ -8,6 +8,7 @@ import re
 import urllib.request
 import zipfile
 from collections import defaultdict
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,9 +24,11 @@ from llm_looping.config import (
     DEFAULT_CACHE_DIR,
     DEFAULT_SEED,
     MMLU_ITEMS_PER_SUBJECT,
+    STAGE2_TABFACT_CANDIDATE_POOL_PER_CLASS,
     TABFACT_DATASET_REPO,
     TABFACT_DATASET_REVISION,
     TABFACT_TEST_COMPLEX_SIZE,
+    VAL_PER_TASK_SIZE,
 )
 from llm_looping.data.parsing import canonicalize_answer
 from llm_looping.data.prompts import WorkedExemplar
@@ -366,63 +369,18 @@ def inspect_boardgameqa_subsets(cache_dir: Path = DEFAULT_CACHE_DIR) -> dict[str
     return summary
 
 
-def load_boardgameqa_test_and_exemplars(
+def _stratify_boardgameqa_cells(
+    cells: Mapping[tuple[int, str, str], list[BenchmarkItem]],
+    subsets_meta: Mapping[str, Mapping[str, Any]],
     *,
-    cache_dir: Path = DEFAULT_CACHE_DIR,
-    test_size: int = BOARDGAMEQA_TEST_SIZE,
+    target_size: int,
     seed: int = DEFAULT_SEED,
-) -> tuple[list[BenchmarkItem], list[WorkedExemplar]]:
-    """Load stratified 500-item BoardgameQA test set (by depth/subset/label) + 3 valid exemplars."""
-    subsets_meta = inspect_boardgameqa_subsets(cache_dir)
+) -> list[BenchmarkItem]:
+    """Stratify BoardgameQA items evenly across subsets and labels with deterministic shuffle."""
     rng = random.Random(seed)
-
-    # Group all test records into 45 (depth, subset, label) cells
-    cells: dict[tuple[int, str, str], list[BenchmarkItem]] = defaultdict(list)
-    valid_candidates: dict[tuple[int, str], list[tuple[int, WorkedExemplar]]] = defaultdict(list)
-
-    for subset_name, meta in sorted(subsets_meta.items()):
-        sdir = Path(meta["dir"])
-        depth = int(meta["depth"])
-        test_rows = _load_json_records(sdir / "test.json")
-        for idx, rec in enumerate(test_rows):
-            label = canonicalize_answer(str(rec["label"]), "bgqa_tri")
-            if not label:
-                raise RuntimeError(f"Unparseable BoardgameQA label: {rec['label']!r}")
-            item = BenchmarkItem(
-                item_id=f"bgqa_{subset_name}_test_{idx}",
-                tier="in_domain",
-                benchmark="boardgameqa",
-                subtask=subset_name,
-                answer_type="bgqa_tri",
-                question_body=format_boardgameqa_problem(rec),
-                y_true=label,
-                rule_depth=depth,
-                bgqa_subset=subset_name,
-                gold_proof=str(rec.get("proof") or ""),
-            )
-            cells[(depth, subset_name, label)].append(item)
-
-        # Collect compact valid items for 3-shot exemplars (prefer Main subsets)
-        if "Main" in subset_name:
-            valid_rows = _load_json_records(sdir / "valid.json")
-            for v_idx, rec in enumerate(valid_rows[:100]):
-                label = canonicalize_answer(str(rec["label"]), "bgqa_tri")
-                proof = _clean_boardgameqa_exemplar_proof(str(rec.get("proof") or ""))
-                q_body = format_boardgameqa_problem(rec)
-                if label and proof:
-                    ex = WorkedExemplar(
-                        question_body=q_body,
-                        cot=proof,
-                        y_true=label,
-                        source_id=f"bgqa_{subset_name}_valid_{v_idx}",
-                    )
-                    valid_candidates[(depth, label)].append((len(q_body) + len(proof), ex))
-
-    # Stratified sample matching the 15-subset training mix (33-34 per subset = 500 total),
-    # evenly stratified across labels within each subset (`Binary-*` has 2 labels, others have 3).
     subset_names = sorted(subsets_meta.keys())
-    base_per_subset = test_size // len(subset_names)
-    rem_subsets = test_size % len(subset_names)
+    base_per_subset = target_size // len(subset_names)
+    rem_subsets = target_size % len(subset_names)
     priority_subsets = sorted(
         subset_names,
         key=lambda s: (0 if subsets_meta[s]["depth"] in {1, 3} else 1, s),
@@ -434,23 +392,151 @@ def load_boardgameqa_test_and_exemplars(
         depth = int(subsets_meta[sname]["depth"])
         sub_quota = base_per_subset + (1 if sname in bonus_subsets else 0)
         sub_labels = sorted(lbl for (d, s, lbl) in cells if d == depth and s == sname)
+        if not sub_labels:
+            continue
         per_lbl = sub_quota // len(sub_labels)
         lbl_rem = sub_quota % len(sub_labels)
         for l_idx, lbl in enumerate(sub_labels):
             pool = list(cells[(depth, sname, lbl)])
             rng.shuffle(pool)
             take = per_lbl + (1 if l_idx < lbl_rem else 0)
+            if len(pool) < take:
+                raise RuntimeError(
+                    f"BoardgameQA cell ({depth}, {sname}, {lbl}) has only {len(pool)} items "
+                    f"(needed {take})."
+                )
             sampled.extend(pool[:take])
+    return sampled
 
-    # Pick 3 shortest valid exemplars: (d1, proved), (d2, disproved), (d3, unknown)
+
+def _load_boardgameqa_exemplars_from_meta(
+    subsets_meta: Mapping[str, Mapping[str, Any]],
+) -> list[WorkedExemplar]:
+    """Select the 3 canonical compact BoardgameQA Main-valid exemplars."""
+    valid_candidates: dict[tuple[int, str], list[tuple[int, WorkedExemplar]]] = defaultdict(list)
+    for subset_name, meta in sorted(subsets_meta.items()):
+        if "Main" not in subset_name:
+            continue
+        sdir = Path(meta["dir"])
+        depth = int(meta["depth"])
+        valid_rows = _load_json_records(sdir / "valid.json")
+        for v_idx, rec in enumerate(valid_rows[:100]):
+            label = canonicalize_answer(str(rec["label"]), "bgqa_tri")
+            proof = _clean_boardgameqa_exemplar_proof(str(rec.get("proof") or ""))
+            q_body = format_boardgameqa_problem(rec)
+            if label and proof:
+                ex = WorkedExemplar(
+                    question_body=q_body,
+                    cot=proof,
+                    y_true=label,
+                    source_id=f"bgqa_{subset_name}_valid_{v_idx}",
+                )
+                valid_candidates[(depth, label)].append((len(q_body) + len(proof), ex))
+
     exemplars: list[WorkedExemplar] = []
     for target_pair in ((1, "proved"), (2, "disproved"), (3, "unknown")):
         cands = sorted(valid_candidates[target_pair], key=lambda pair: pair[0])
         if not cands:
             raise RuntimeError(f"No valid BoardgameQA exemplar found for {target_pair}")
         exemplars.append(cands[0][1])
+    return exemplars
 
+
+def _build_boardgameqa_split_items(
+    subsets_meta: Mapping[str, Mapping[str, Any]],
+    *,
+    split: str,
+    exclude_item_ids: Collection[str] = (),
+    exclude_questions: Collection[str] = (),
+) -> list[BenchmarkItem]:
+    """Load all BoardgameQA items for `split` (`train`, `valid`, or `test`) across 15 subsets."""
+    excluded_ids = set(exclude_item_ids)
+    excluded_qs = set(exclude_questions)
+    items: list[BenchmarkItem] = []
+    for subset_name, meta in sorted(subsets_meta.items()):
+        sdir = Path(meta["dir"])
+        depth = int(meta["depth"])
+        rows = _load_json_records(sdir / f"{split}.json")
+        for idx, rec in enumerate(rows):
+            item_id = f"bgqa_{subset_name}_{split}_{idx}"
+            if item_id in excluded_ids:
+                continue
+            label = canonicalize_answer(str(rec["label"]), "bgqa_tri")
+            if not label:
+                raise RuntimeError(f"Unparseable BoardgameQA label: {rec['label']!r}")
+            q_body = format_boardgameqa_problem(rec)
+            if q_body in excluded_qs:
+                continue
+            items.append(
+                BenchmarkItem(
+                    item_id=item_id,
+                    tier="in_domain",
+                    benchmark="boardgameqa",
+                    subtask=subset_name,
+                    answer_type="bgqa_tri",
+                    question_body=q_body,
+                    y_true=label,
+                    rule_depth=depth,
+                    bgqa_subset=subset_name,
+                    gold_proof=str(rec.get("proof") or ""),
+                )
+            )
+    return items
+
+
+def load_boardgameqa_test_and_exemplars(
+    *,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    test_size: int = BOARDGAMEQA_TEST_SIZE,
+    seed: int = DEFAULT_SEED,
+) -> tuple[list[BenchmarkItem], list[WorkedExemplar]]:
+    """Load stratified 500-item BoardgameQA test set (by depth/subset/label) + 3 valid exemplars."""
+    subsets_meta = inspect_boardgameqa_subsets(cache_dir)
+    test_items = _build_boardgameqa_split_items(subsets_meta, split="test")
+    cells: dict[tuple[int, str, str], list[BenchmarkItem]] = defaultdict(list)
+    for item in test_items:
+        assert item.rule_depth is not None and item.bgqa_subset is not None
+        cells[(item.rule_depth, item.bgqa_subset, item.y_true)].append(item)
+    sampled = _stratify_boardgameqa_cells(cells, subsets_meta, target_size=test_size, seed=seed)
+    exemplars = _load_boardgameqa_exemplars_from_meta(subsets_meta)
     return sampled, exemplars
+
+
+def load_boardgameqa_stage2_splits(
+    *,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    val_size: int = VAL_PER_TASK_SIZE,
+    seed: int = DEFAULT_SEED,
+    exclude_questions: Collection[str] = (),
+) -> tuple[list[BenchmarkItem], list[BenchmarkItem], list[WorkedExemplar]]:
+    """Load BoardgameQA Stage 2 train (15k pooled), val (250, excl. exemplars), and 3 exemplars."""
+    subsets_meta = inspect_boardgameqa_subsets(cache_dir)
+    exemplars = _load_boardgameqa_exemplars_from_meta(subsets_meta)
+    ex_ids = {ex.source_id for ex in exemplars if ex.source_id}
+    ex_qs = {ex.question_body for ex in exemplars} | set(exclude_questions)
+
+    valid_items = _build_boardgameqa_split_items(
+        subsets_meta,
+        split="valid",
+        exclude_item_ids=ex_ids,
+        exclude_questions=ex_qs,
+    )
+    val_cells: dict[tuple[int, str, str], list[BenchmarkItem]] = defaultdict(list)
+    for item in valid_items:
+        assert item.rule_depth is not None and item.bgqa_subset is not None
+        val_cells[(item.rule_depth, item.bgqa_subset, item.y_true)].append(item)
+    val_sampled = _stratify_boardgameqa_cells(
+        val_cells, subsets_meta, target_size=val_size, seed=seed
+    )
+
+    val_qs = {item.question_body for item in val_sampled}
+    train_items = _build_boardgameqa_split_items(
+        subsets_meta,
+        split="train",
+        exclude_item_ids=ex_ids,
+        exclude_questions=ex_qs | val_qs,
+    )
+    return train_items, val_sampled, exemplars
 
 
 def _load_tabfact_split(split: str) -> Dataset:
@@ -479,6 +565,159 @@ def _format_tabfact_question(
         "Answer with one of: entailed, refuted."
     )
     return body, data_rows
+
+
+def _build_tabfact_exemplars(
+    val_ds: Dataset,
+    test_table_ids: Collection[str],
+) -> list[WorkedExemplar]:
+    """Build the 3 verified non-test worked exemplars from distinct TabFact validation tables."""
+    val_lookup: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+    for v_idx, row in enumerate(val_ds):
+        key = (str(row["table_id"]), str(row["statement"]).strip())
+        if key not in val_lookup:
+            val_lookup[key] = (v_idx, dict(row))
+
+    blocked_tables = set(test_table_ids)
+    exemplars: list[WorkedExemplar] = []
+    seen_ex_tables: set[str] = set()
+    for tid, stmt, expected_label, worked_cot in _TABFACT_EXEMPLAR_SPECS:
+        found = val_lookup.get((tid, stmt))
+        if found is None:
+            raise RuntimeError(
+                f"TabFact validation exemplar not found: table_id={tid!r}, statement={stmt!r}"
+            )
+        v_idx, row = found
+        actual_label = "entailed" if int(row["label"]) == 1 else "refuted"
+        if actual_label != expected_label:
+            raise RuntimeError(
+                f"TabFact exemplar label mismatch for {tid!r}: "
+                f"{actual_label!r} != {expected_label!r}"
+            )
+        if tid in blocked_tables:
+            raise RuntimeError(f"TabFact exemplar table_id {tid!r} overlaps held-out test-complex")
+        if tid in seen_ex_tables:
+            raise RuntimeError(f"Duplicate TabFact exemplar table_id: {tid!r}")
+        seen_ex_tables.add(tid)
+        q_body, _ = _format_tabfact_question(
+            str(row.get("table_caption") or ""),
+            str(row["table_text"]),
+            str(row["statement"]),
+        )
+        exemplars.append(
+            WorkedExemplar(
+                question_body=q_body,
+                cot=worked_cot,
+                y_true=actual_label,
+                source_id=f"tabfact_valid_{v_idx}",
+                table_id=tid,
+            )
+        )
+    return exemplars
+
+
+def _interleave_balanced_tabfact(
+    items: list[BenchmarkItem],
+    *,
+    per_class: int,
+    max_per_table: int,
+    seed: int,
+    require_exact: bool = True,
+) -> list[BenchmarkItem]:
+    """Select balanced entailed/refuted TabFact items with a combined per-table_id cap."""
+    rng = random.Random(seed)
+    by_label: dict[str, list[BenchmarkItem]] = {"entailed": [], "refuted": []}
+    for item in sorted(items, key=lambda x: x.item_id):
+        if item.y_true in by_label:
+            by_label[item.y_true].append(item)
+    for lbl in ("entailed", "refuted"):
+        rng.shuffle(by_label[lbl])
+
+    selected: list[BenchmarkItem] = []
+    class_counts = {"entailed": 0, "refuted": 0}
+    table_counts: dict[str, int] = defaultdict(int)
+    cursors = {"entailed": 0, "refuted": 0}
+    labels = ("entailed", "refuted")
+
+    while any(class_counts[lbl] < per_class for lbl in labels):
+        progressed = False
+        for lbl in labels:
+            if class_counts[lbl] >= per_class:
+                continue
+            pool = by_label[lbl]
+            while cursors[lbl] < len(pool):
+                cand = pool[cursors[lbl]]
+                cursors[lbl] += 1
+                tid = cand.table_id or ""
+                if table_counts[tid] < max_per_table:
+                    selected.append(cand)
+                    class_counts[lbl] += 1
+                    table_counts[tid] += 1
+                    progressed = True
+                    break
+        if not progressed:
+            break
+
+    if require_exact:
+        for lbl in labels:
+            if class_counts[lbl] < per_class:
+                raise RuntimeError(
+                    f"TabFact pool yielded only {class_counts[lbl]} items for {lbl!r} "
+                    f"(needed {per_class})."
+                )
+    return selected
+
+
+def select_entity_disjoint_tabfact_splits(
+    train_items: list[BenchmarkItem],
+    val_items: list[BenchmarkItem],
+    *,
+    test_table_ids: Collection[str],
+    exemplar_source_ids: Collection[str],
+    exemplar_table_ids: Collection[str],
+    val_size: int = VAL_PER_TASK_SIZE,
+    train_pool_per_class: int = STAGE2_TABFACT_CANDIDATE_POOL_PER_CLASS,
+    max_val_per_table: int = 2,
+    max_train_per_table: int = 4,
+    seed: int = DEFAULT_SEED,
+    require_exact_train_pool: bool = False,
+) -> tuple[list[BenchmarkItem], list[BenchmarkItem]]:
+    """Select entity-disjoint Stage 2 TabFact val and train pools with zero table/exemplar leak."""
+    blocked_val_tables = set(test_table_ids) | set(exemplar_table_ids)
+    blocked_ids = set(exemplar_source_ids)
+
+    eligible_val = [
+        it
+        for it in val_items
+        if it.item_id not in blocked_ids and (it.table_id or "") not in blocked_val_tables
+    ]
+    selected_val = _interleave_balanced_tabfact(
+        eligible_val,
+        per_class=val_size // 2,
+        max_per_table=max_val_per_table,
+        seed=seed,
+        require_exact=True,
+    )
+
+    val_table_ids = {it.table_id for it in selected_val if it.table_id}
+    val_questions = {it.question_body for it in selected_val}
+    blocked_train_tables = blocked_val_tables | val_table_ids
+
+    eligible_train = [
+        it
+        for it in train_items
+        if it.item_id not in blocked_ids
+        and (it.table_id or "") not in blocked_train_tables
+        and it.question_body not in val_questions
+    ]
+    selected_train = _interleave_balanced_tabfact(
+        eligible_train,
+        per_class=train_pool_per_class,
+        max_per_table=max_train_per_table,
+        seed=seed,
+        require_exact=require_exact_train_pool,
+    )
+    return selected_train, selected_val
 
 
 def load_tabfact_test_complex_and_exemplars(
@@ -543,51 +782,72 @@ def load_tabfact_test_complex_and_exemplars(
             )
         sampled.extend(picked)
 
-    # Build 3 verified worked exemplars from 3 distinct TabFact validation tables
     val_ds = _load_tabfact_split("validation")
-    val_lookup: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
-    for v_idx, row in enumerate(val_ds):
-        key = (str(row["table_id"]), str(row["statement"]).strip())
-        if key not in val_lookup:
-            val_lookup[key] = (v_idx, dict(row))
-
     test_table_ids = {item.table_id for item in sampled if item.table_id}
-    exemplars: list[WorkedExemplar] = []
-    seen_ex_tables: set[str] = set()
-    for tid, stmt, expected_label, worked_cot in _TABFACT_EXEMPLAR_SPECS:
-        found = val_lookup.get((tid, stmt))
-        if found is None:
-            raise RuntimeError(
-                f"TabFact validation exemplar not found: table_id={tid!r}, statement={stmt!r}"
-            )
-        v_idx, row = found
-        actual_label = "entailed" if int(row["label"]) == 1 else "refuted"
-        if actual_label != expected_label:
-            raise RuntimeError(
-                f"TabFact exemplar label mismatch for {tid!r}: "
-                f"{actual_label!r} != {expected_label!r}"
-            )
-        if tid in test_table_ids:
-            raise RuntimeError(f"TabFact exemplar table_id {tid!r} overlaps held-out test-complex")
-        if tid in seen_ex_tables:
-            raise RuntimeError(f"Duplicate TabFact exemplar table_id: {tid!r}")
-        seen_ex_tables.add(tid)
-        q_body, _ = _format_tabfact_question(
+    exemplars = _build_tabfact_exemplars(val_ds, test_table_ids)
+    return sampled, exemplars
+
+
+def _tabfact_dataset_to_items(ds: Dataset, *, split_tag: str) -> list[BenchmarkItem]:
+    items: list[BenchmarkItem] = []
+    for idx, row in enumerate(ds):
+        table_id = str(row["table_id"])
+        label_str = "entailed" if int(row["label"]) == 1 else "refuted"
+        q_body, n_rows = _format_tabfact_question(
             str(row.get("table_caption") or ""),
             str(row["table_text"]),
             str(row["statement"]),
         )
-        exemplars.append(
-            WorkedExemplar(
+        items.append(
+            BenchmarkItem(
+                item_id=f"tabfact_{split_tag}_{idx}",
+                tier="in_domain",
+                benchmark="tabfact",
+                subtask=split_tag,
+                answer_type="tabfact_bin",
                 question_body=q_body,
-                cot=worked_cot,
-                y_true=actual_label,
-                source_id=f"tabfact_valid_{v_idx}",
-                table_id=tid,
+                y_true=label_str,
+                table_id=table_id,
+                table_rows=n_rows,
             )
         )
+    return items
 
-    return sampled, exemplars
+
+def load_tabfact_stage2_splits(
+    *,
+    val_size: int = VAL_PER_TASK_SIZE,
+    train_pool_per_class: int = STAGE2_TABFACT_CANDIDATE_POOL_PER_CLASS,
+    max_train_per_table: int = 4,
+    seed: int = DEFAULT_SEED,
+    exclude_table_ids: Collection[str] = (),
+) -> tuple[list[BenchmarkItem], list[BenchmarkItem], list[WorkedExemplar]]:
+    """Load entity-disjoint Stage 2 TabFact train pool, 250-item val split, and 3 val exemplars."""
+    test_ds = _load_tabfact_split("test")
+    val_ds = _load_tabfact_split("validation")
+    train_ds = _load_tabfact_split("train")
+
+    all_test_tables = {str(row["table_id"]) for row in test_ds} | set(exclude_table_ids)
+    exemplars = _build_tabfact_exemplars(val_ds, all_test_tables)
+    exemplar_ids = {ex.source_id for ex in exemplars if ex.source_id}
+    exemplar_tables = {ex.table_id for ex in exemplars if ex.table_id}
+
+    val_items = _tabfact_dataset_to_items(val_ds, split_tag="valid")
+    train_items = _tabfact_dataset_to_items(train_ds, split_tag="train")
+    selected_train, selected_val = select_entity_disjoint_tabfact_splits(
+        train_items,
+        val_items,
+        test_table_ids=all_test_tables,
+        exemplar_source_ids=exemplar_ids,
+        exemplar_table_ids=exemplar_tables,
+        val_size=val_size,
+        train_pool_per_class=train_pool_per_class,
+        max_val_per_table=2,
+        max_train_per_table=max_train_per_table,
+        seed=seed,
+        require_exact_train_pool=False,
+    )
+    return selected_train, selected_val, exemplars
 
 
 def format_bbh_question(raw_input: str, answer_type: str) -> tuple[str, tuple[str, ...]]:
