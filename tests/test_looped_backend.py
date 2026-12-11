@@ -9,16 +9,35 @@ import polars as pl
 import pytest
 import torch
 from transformers import AutoModelForCausalLM, Olmo2Config, Olmo2ForCausalLM
+from typer.testing import CliRunner
 
-from llm_looping.config import CANDIDATE_ITEMS_SCHEMA, EVAL_PREDICTIONS_SCHEMA
+from llm_looping.cli import app
+from llm_looping.config import (
+    CANDIDATE_ITEMS_SCHEMA,
+    EVAL_PREDICTIONS_SCHEMA,
+    LOOP_PROBES_SCHEMA,
+    M1_TEACHER_ID,
+    REF_7B_ID,
+    REF_13B_ID,
+)
 from llm_looping.eval.looped_backend import (
     LoopedPyTorchBackend,
     check_stop_condition,
     default_batch_size_for_k,
     verify_vllm_parity,
 )
-from llm_looping.eval.runner import run_stage1_baseline_eval
+from llm_looping.eval.runner import (
+    filter_locked_stage5_candidates,
+    merge_stage5_eval_shards,
+    run_stage1_baseline_eval,
+    run_stage5_looped_eval,
+)
 from llm_looping.models.looped_olmo2 import LoopedOLMo2, LoopPartition
+from llm_looping.models.probes import (
+    merge_loop_probe_shards,
+    run_checkpoint_probes,
+    select_stratified_probe_items,
+)
 
 
 class _FakeTokenTokenizer:
@@ -472,3 +491,308 @@ def test_verify_vllm_parity_gates() -> None:
     assert rep_fail.passed is False
     assert rep_fail.per_prompt_mode["3shot"]["passed"] is False
     assert rep_fail.per_prompt_mode["0shot"]["passed"] is True
+
+
+def _write_mixed_candidates(path: Path) -> Path:
+    rows = [
+        {
+            "item_id": "bgqa_d1_1",
+            "tier": "in_domain",
+            "benchmark": "boardgameqa",
+            "subtask": "BoardgameQA-Main-depth1",
+            "answer_type": "bgqa_tri",
+            "valid_choices": "",
+            "question_body": "BGQA depth1",
+            "y_true": "proved",
+            "prompt_0shot_plain": "10 20 30",
+            "prompt_0shot_chat": "10 20 30",
+            "prompt_fewshot_plain": "10 20 30 40",
+            "fewshot_mode": "3shot",
+            "tokens_0shot_plain": 3,
+            "tokens_0shot_chat": 3,
+            "tokens_fewshot_plain": 4,
+            "rule_depth": 1,
+            "bgqa_subset": "BoardgameQA-Main-depth1",
+            "table_id": None,
+            "table_rows": None,
+            "mmlu_subject": None,
+        },
+        {
+            "item_id": "bgqa_d3_1",
+            "tier": "in_domain",
+            "benchmark": "boardgameqa",
+            "subtask": "BoardgameQA-Main-depth3",
+            "answer_type": "bgqa_tri",
+            "valid_choices": "",
+            "question_body": "BGQA depth3",
+            "y_true": "disproved",
+            "prompt_0shot_plain": "11 21 31",
+            "prompt_0shot_chat": "11 21 31",
+            "prompt_fewshot_plain": "11 21 31 41",
+            "fewshot_mode": "3shot",
+            "tokens_0shot_plain": 3,
+            "tokens_0shot_chat": 3,
+            "tokens_fewshot_plain": 4,
+            "rule_depth": 3,
+            "bgqa_subset": "BoardgameQA-Main-depth3",
+            "table_id": None,
+            "table_rows": None,
+            "mmlu_subject": None,
+        },
+        {
+            "item_id": "bbh_locked_1",
+            "tier": "near_ood",
+            "benchmark": "bbh",
+            "subtask": "navigate",
+            "answer_type": "bool_yn",
+            "valid_choices": "",
+            "question_body": "BBH locked",
+            "y_true": "Yes",
+            "prompt_0shot_plain": "12 22 32",
+            "prompt_0shot_chat": "12 22 32",
+            "prompt_fewshot_plain": "12 22 32 42",
+            "fewshot_mode": "3shot",
+            "tokens_0shot_plain": 3,
+            "tokens_0shot_chat": 3,
+            "tokens_fewshot_plain": 4,
+            "rule_depth": None,
+            "bgqa_subset": None,
+            "table_id": None,
+            "table_rows": None,
+            "mmlu_subject": None,
+        },
+        {
+            "item_id": "bbh_dropped_1",
+            "tier": "near_ood",
+            "benchmark": "bbh",
+            "subtask": "dyck_languages",
+            "answer_type": "dyck",
+            "valid_choices": "",
+            "question_body": "BBH dropped candidate",
+            "y_true": ") ]",
+            "prompt_0shot_plain": "13 23 33",
+            "prompt_0shot_chat": "13 23 33",
+            "prompt_fewshot_plain": "13 23 33 43",
+            "fewshot_mode": "3shot",
+            "tokens_0shot_plain": 3,
+            "tokens_0shot_chat": 3,
+            "tokens_fewshot_plain": 4,
+            "rule_depth": None,
+            "bgqa_subset": None,
+            "table_id": None,
+            "table_rows": None,
+            "mmlu_subject": None,
+        },
+        {
+            "item_id": "arc_1",
+            "tier": "near_ood",
+            "benchmark": "arc_challenge",
+            "subtask": "arc_challenge",
+            "answer_type": "mcq_letter",
+            "valid_choices": "A,B,C,D",
+            "question_body": "ARC q1",
+            "y_true": "A",
+            "prompt_0shot_plain": "14 24 34",
+            "prompt_0shot_chat": "14 24 34",
+            "prompt_fewshot_plain": "14 24 34 44",
+            "fewshot_mode": "3shot",
+            "tokens_0shot_plain": 3,
+            "tokens_0shot_chat": 3,
+            "tokens_fewshot_plain": 4,
+            "rule_depth": None,
+            "bgqa_subset": None,
+            "table_id": None,
+            "table_rows": None,
+            "mmlu_subject": None,
+        },
+    ]
+    pl.DataFrame(rows, schema=CANDIDATE_ITEMS_SCHEMA).write_parquet(path)
+    return path
+
+
+def test_stage5_locked_filter_merge_probes_and_cli(tmp_path: Path) -> None:
+    """Verify locked BBH filtering, Stage 5 merge with Stage 1 refs, checkpoint probes, and CLI."""
+    cand_path = _write_mixed_candidates(tmp_path / "candidates.parquet")
+    filtered = filter_locked_stage5_candidates(pl.read_parquet(cand_path))
+    assert "bbh_dropped_1" not in set(filtered["item_id"].to_list())
+    assert set(filtered["item_id"].to_list()) == {"bgqa_d1_1", "bgqa_d3_1", "bbh_locked_1", "arc_1"}
+
+    _, looped = _make_tiny_olmo2(seed=77, nonzero_stabilizers=True)
+    tok = _FakeTokenTokenizer(
+        token_overrides={tid: "\nFinal Answer: proved\n" for tid in range(2, 128)}
+    )
+    backend = LoopedPyTorchBackend(loop_k=1, batch_size=2, model=looped, tokenizer=tok)
+
+    shards_dir = tmp_path / "stage5_shards"
+    m2_shard = shards_dir / "m2__0shot__seed42__k1.parquet"
+    df_m2 = run_stage5_looped_eval(
+        candidates_parquet=cand_path,
+        output_parquet=m2_shard,
+        checkpoint_path="unused",
+        model_id="m2",
+        prompt_mode="0shot",
+        seed=42,
+        loop_k=1,
+        max_new_tokens=4,
+        locked_only=True,
+        backend=backend,
+    )
+    assert df_m2.height == 4
+    assert "bbh_dropped_1" not in set(df_m2["item_id"].to_list())
+
+    # Build a Stage 1 reference parquet containing M1 (0shot+3shot BGQA), 13B, 7B, and vLLM 1B
+    stage1_rows: list[dict[str, object]] = []
+    for mid, modes in (
+        (M1_TEACHER_ID, ("0shot", "3shot")),
+        (REF_13B_ID, ("0shot",)),
+        (REF_7B_ID, ("0shot",)),
+        ("allenai/OLMo-2-0425-1B", ("0shot",)),
+    ):
+        for mode in modes:
+            for item_id, bench, sub, y_t in (
+                ("bgqa_d1_1", "boardgameqa", "BoardgameQA-Main-depth1", "proved"),
+                ("bgqa_d3_1", "boardgameqa", "BoardgameQA-Main-depth3", "disproved"),
+                ("bbh_locked_1", "bbh", "navigate", "Yes"),
+                ("bbh_dropped_1", "bbh", "dyck_languages", ") ]"),
+                ("arc_1", "arc_challenge", "arc_challenge", "A"),
+            ):
+                if mid == M1_TEACHER_ID and mode == "3shot" and bench != "boardgameqa":
+                    continue
+                pred_ext = "proved" if mid == "allenai/OLMo-2-0425-1B" else y_t
+                stage1_rows.append(
+                    {
+                        "item_id": item_id,
+                        "tier": "in_domain" if bench == "boardgameqa" else "near_ood",
+                        "benchmark": bench,
+                        "subtask": sub,
+                        "model_id": mid,
+                        "seed": 42,
+                        "prompt_mode": mode,
+                        "loop_k": 1,
+                        "y_true": y_t,
+                        "pred_raw": f"Final Answer: {pred_ext}",
+                        "pred_extracted": pred_ext
+                        if bench == "boardgameqa" or mid != "allenai/OLMo-2-0425-1B"
+                        else "",
+                        "is_correct": int(
+                            (
+                                pred_ext
+                                if bench == "boardgameqa" or mid != "allenai/OLMo-2-0425-1B"
+                                else ""
+                            )
+                            == y_t
+                        ),
+                        "prompt_tokens": 3,
+                        "gen_tokens": 4,
+                        "rule_depth": 1
+                        if item_id == "bgqa_d1_1"
+                        else (3 if item_id == "bgqa_d3_1" else None),
+                        "bgqa_subset": sub if bench == "boardgameqa" else None,
+                        "table_rows": None,
+                        "mmlu_subject": None,
+                    }
+                )
+    stage1_path = tmp_path / "stage1_baseline_predictions.parquet"
+    pl.DataFrame(stage1_rows, schema=EVAL_PREDICTIONS_SCHEMA).write_parquet(stage1_path)
+
+    # Merge Stage 5 shards + Stage 1 references -> M1 must use 3shot BGQA & 0shot others; no vLLM 1B
+    merged_path = tmp_path / "eval_predictions.parquet"
+    merged = merge_stage5_eval_shards(
+        shards_dir,
+        merged_path,
+        stage1_predictions_parquet=stage1_path,
+        locked_only=True,
+    )
+    assert "allenai/OLMo-2-0425-1B" not in set(merged["model_id"].to_list())
+    assert "bbh_dropped_1" not in set(merged["item_id"].to_list())
+    m1_rows = merged.filter(pl.col("model_id") == M1_TEACHER_ID)
+    assert m1_rows.height == 4
+    assert set(m1_rows.filter(pl.col("benchmark") == "boardgameqa")["prompt_mode"].to_list()) == {
+        "3shot"
+    }
+    assert set(m1_rows.filter(pl.col("benchmark") != "boardgameqa")["prompt_mode"].to_list()) == {
+        "0shot"
+    }
+
+    # Stratified probe selection + checkpoint probe run + probe shard merge
+    probe_sel = select_stratified_probe_items(cand_path, items_per_benchmark=2, seed=42)
+    assert "bbh_dropped_1" not in set(probe_sel["item_id"].to_list())
+    assert probe_sel.height == 4
+
+    probe_dir = tmp_path / "probe_shards"
+    p_m2 = probe_dir / "m2.parquet"
+    p_m5 = probe_dir / "m5.parquet"
+    df_p2 = run_checkpoint_probes(
+        candidates_parquet=cand_path,
+        output_parquet=p_m2,
+        model_id="m2",
+        seed=42,
+        max_k=3,
+        items_per_benchmark=2,
+        batch_size=2,
+        model=looped,
+        tokenizer=tok,
+    )
+    df_p5 = run_checkpoint_probes(
+        candidates_parquet=cand_path,
+        output_parquet=p_m5,
+        model_id="m5",
+        seed=42,
+        max_k=3,
+        items_per_benchmark=2,
+        batch_size=2,
+        model=looped,
+        tokenizer=tok,
+    )
+    assert df_p2.schema == LOOP_PROBES_SCHEMA
+    assert df_p5.height == 4 * 3
+
+    merged_probes_path = tmp_path / "loop_probes.parquet"
+    merged_probes = merge_loop_probe_shards(probe_dir, merged_probes_path)
+    assert merged_probes.height == 24
+
+    # CLI smoke tests: check-parity (PASS), merge-evals, merge-probes
+    runner = CliRunner()
+    parity_json = tmp_path / "parity.json"
+    res_parity = runner.invoke(
+        app,
+        [
+            "check-parity",
+            "--vllm-parquet",
+            str(stage1_path),
+            "--pytorch-shards-dir",
+            str(shards_dir),
+            "--pytorch-model-id",
+            "m2",
+            "--output-json",
+            str(parity_json),
+        ],
+    )
+    assert res_parity.exit_code == 0, res_parity.output
+    assert parity_json.exists()
+
+    res_merge_evals = runner.invoke(
+        app,
+        [
+            "merge-evals",
+            "--shards-dir",
+            str(shards_dir),
+            "--output-parquet",
+            str(tmp_path / "cli_eval.parquet"),
+            "--stage1-predictions",
+            str(stage1_path),
+        ],
+    )
+    assert res_merge_evals.exit_code == 0, res_merge_evals.output
+
+    res_merge_probes = runner.invoke(
+        app,
+        [
+            "merge-probes",
+            "--shards-dir",
+            str(probe_dir),
+            "--output-parquet",
+            str(tmp_path / "cli_probes.parquet"),
+        ],
+    )
+    assert res_merge_probes.exit_code == 0, res_merge_probes.output

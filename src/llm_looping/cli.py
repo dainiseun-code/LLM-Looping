@@ -39,16 +39,25 @@ from llm_looping.config import (
     STAGE4_VAL_EVERY_STEPS,
     STAGE4_WARMUP_RATIO,
     STAGE4_WEIGHT_DECAY,
+    STAGE5_PARITY_MAX_ACC_DIFF_PP,
+    STAGE5_PARITY_MIN_EXACT_AGREEMENT,
+    STAGE5_PROBE_DEFAULT_MAX_K,
+    STAGE5_PROBE_ITEMS_PER_BENCHMARK,
 )
-from llm_looping.data.cot_gen import generate_stage2_cot
+from llm_looping.data.cot_gen import atomic_write_json, generate_stage2_cot
 from llm_looping.data.neutral_match import build_neutral_matched_corpus
+from llm_looping.eval.looped_backend import verify_vllm_parity
 from llm_looping.eval.runner import (
     merge_stage1_shards,
+    merge_stage5_eval_shards,
     print_stage1_staircase_summary,
+    print_stage5_eval_summary,
     rescore_stage1_predictions,
     run_stage1_baseline_eval,
+    run_stage5_looped_eval,
     stage1_shard_path,
 )
+from llm_looping.models.probes import merge_loop_probe_shards, run_checkpoint_probes
 from llm_looping.train.trainer import (
     TrainingConfig,
     probe_gate_init,
@@ -582,6 +591,278 @@ def train(
     )
     summary = run_training(cfg)
     typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command("eval-looped")
+def eval_looped(
+    candidates_parquet: Annotated[
+        Path, typer.Option(..., help="Path to frozen stage1_candidate_items.parquet")
+    ],
+    checkpoint: Annotated[
+        str, typer.Option(..., help="HF model ID (e.g. OLMo-2-0425-1B) or local checkpoint dir")
+    ],
+    model_id: Annotated[
+        str, typer.Option(..., help="Canonical schema model tag (e.g. m2, m3, m4, m5)")
+    ],
+    output_parquet: Annotated[
+        Path | None,
+        typer.Option(help="Explicit output Parquet path for this run's shard"),
+    ] = None,
+    shards_dir: Annotated[
+        Path | None,
+        typer.Option(help="Directory where a unique per-run shard Parquet will be written"),
+    ] = None,
+    prompt_mode: Annotated[
+        str, typer.Option(help="Plain-text prompt mode: 0shot or fewshot")
+    ] = "0shot",
+    seed: Annotated[int, typer.Option(help="Checkpoint seed tag (42 or 137)")] = DEFAULT_SEED,
+    loop_k: Annotated[int, typer.Option(help="Number of looped Core passes (k >= 1)")] = 1,
+    max_new_tokens: Annotated[int, typer.Option(help="Max generated tokens")] = MAX_NEW_TOKENS,
+    batch_size: Annotated[
+        int | None,
+        typer.Option(help="Eval batch size (defaults to L4 k-capped size: 32/32/24/16)"),
+    ] = None,
+    stop_on_final_answer: Annotated[
+        bool,
+        typer.Option(
+            "--stop-on-final-answer/--no-stop-on-final-answer",
+            help="Evict sequence early on newline after a non-empty `Final Answer: ...` line",
+        ),
+    ] = True,
+    locked_only: Annotated[
+        bool,
+        typer.Option(
+            "--locked-only/--all-candidates",
+            help="Evaluate only the 6 locked benchmarks (5 locked BBH subtasks, 5,811 items)",
+        ),
+    ] = True,
+    bf16: Annotated[
+        bool, typer.Option("--bf16/--no-bf16", help="Use bfloat16 weights on CUDA")
+    ] = True,
+    tokenizer_path: Annotated[
+        str | None,
+        typer.Option(help="Optional tokenizer HF ID or directory override"),
+    ] = None,
+    benchmarks: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--benchmark",
+            "-b",
+            help="Optional benchmark name(s) to evaluate (repeatable); defaults to all locked",
+        ),
+    ] = None,
+    overwrite: Annotated[
+        bool,
+        typer.Option(
+            "--overwrite",
+            help="Re-evaluate and replace existing slices instead of skipping via resume",
+        ),
+    ] = False,
+) -> None:
+    """Run unified Stage 5 PyTorch greedy evaluation for M2-M5 at any loop depth k."""
+    if output_parquet is not None and shards_dir is not None:
+        raise typer.BadParameter("Specify only one of --output-parquet or --shards-dir.")
+    if output_parquet is not None:
+        target_path = output_parquet
+    elif shards_dir is not None:
+        target_path = stage1_shard_path(
+            shards_dir,
+            model_id=model_id,
+            prompt_mode=prompt_mode,
+            seed=seed,
+            loop_k=loop_k,
+        )
+    else:
+        raise typer.BadParameter("Specify one of --output-parquet or --shards-dir.")
+
+    run_stage5_looped_eval(
+        candidates_parquet=candidates_parquet,
+        output_parquet=target_path,
+        checkpoint_path=checkpoint,
+        model_id=model_id,
+        prompt_mode=prompt_mode,
+        seed=seed,
+        loop_k=loop_k,
+        max_new_tokens=max_new_tokens,
+        batch_size=batch_size,
+        stop_on_final_answer_newline=stop_on_final_answer,
+        bf16=bf16,
+        tokenizer_id_or_path=tokenizer_path,
+        benchmarks=benchmarks,
+        locked_only=locked_only,
+        overwrite=overwrite,
+    )
+    print_stage5_eval_summary(target_path)
+
+
+@app.command("check-parity")
+def check_parity(
+    vllm_parquet: Annotated[
+        Path, typer.Option(..., help="Path to Stage 1 vLLM predictions Parquet")
+    ],
+    pytorch_parquets: Annotated[
+        list[Path] | None,
+        typer.Option("--pytorch-parquet", help="PyTorch M2 k=1 shard Parquet path (repeatable)"),
+    ] = None,
+    pytorch_shards_dir: Annotated[
+        Path | None,
+        typer.Option(help="Directory of PyTorch shards (filtered by --pytorch-model-id)"),
+    ] = None,
+    pytorch_model_id: Annotated[
+        str, typer.Option(help="Model tag in PyTorch predictions to check")
+    ] = "m2",
+    vllm_model_id: Annotated[
+        str, typer.Option(help="Model ID in Stage 1 vLLM predictions")
+    ] = BASE_1B_ID,
+    max_acc_diff_pp: Annotated[
+        float, typer.Option(help="Max allowed accuracy difference in percentage points")
+    ] = STAGE5_PARITY_MAX_ACC_DIFF_PP,
+    min_exact_agreement: Annotated[
+        float, typer.Option(help="Min required exact extracted-answer agreement (0..1)")
+    ] = STAGE5_PARITY_MIN_EXACT_AGREEMENT,
+    output_json: Annotated[
+        Path | None, typer.Option(help="Optional path to save parity_report.json")
+    ] = None,
+) -> None:
+    """Verify Milestone 5 M2 (k=1) PyTorch vs Stage 1 vLLM greedy parity gate."""
+    import polars as pl
+
+    paths: list[Path] = list(pytorch_parquets or ())
+    if pytorch_shards_dir is not None:
+        paths.extend(sorted(p for p in pytorch_shards_dir.glob("*.parquet") if p.is_file()))
+    if not paths:
+        raise typer.BadParameter("Specify --pytorch-parquet (repeatable) or --pytorch-shards-dir.")
+
+    pt_df = pl.concat([pl.read_parquet(p) for p in paths], how="vertical")
+    vllm_df = pl.read_parquet(vllm_parquet)
+    report = verify_vllm_parity(
+        pt_df,
+        vllm_df,
+        pytorch_model_id=pytorch_model_id,
+        vllm_model_id=vllm_model_id,
+        max_acc_diff_pp=max_acc_diff_pp,
+        min_exact_agreement=min_exact_agreement,
+    )
+    payload = report.to_dict()
+    if output_json is not None:
+        atomic_write_json(payload, output_json)
+    typer.echo(json.dumps(payload, indent=2))
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("merge-evals")
+def merge_evals(
+    shards_dir: Annotated[
+        Path, typer.Option(..., help="Directory containing Stage 5 1B shard Parquets")
+    ],
+    output_parquet: Annotated[
+        Path, typer.Option(..., help="Output path for canonical eval_predictions.parquet")
+    ],
+    stage1_predictions: Annotated[
+        Path | None,
+        typer.Option(
+            help="Optional stage1_baseline_predictions.parquet to append M1/13B/7B references"
+        ),
+    ] = None,
+    locked_only: Annotated[
+        bool,
+        typer.Option(
+            "--locked-only/--all-candidates",
+            help="Filter merged rows to the 6 locked benchmarks (5 locked BBH subtasks)",
+        ),
+    ] = True,
+) -> None:
+    """Merge Stage 5 1B evaluation shards (+ optional Stage 1 references) into one Parquet."""
+    merge_stage5_eval_shards(
+        shards_dir=shards_dir,
+        merged_output=output_parquet,
+        stage1_predictions_parquet=stage1_predictions,
+        locked_only=locked_only,
+    )
+    print_stage5_eval_summary(output_parquet)
+
+
+@app.command("probe")
+def probe_cmd(
+    candidates_parquet: Annotated[
+        Path, typer.Option(..., help="Path to frozen stage1_candidate_items.parquet")
+    ],
+    checkpoint: Annotated[
+        str, typer.Option(..., help="HF model ID or local LoopedOLMo2 checkpoint directory")
+    ],
+    model_id: Annotated[str, typer.Option(..., help="Canonical model tag (e.g. m2, m4, m5)")],
+    output_parquet: Annotated[
+        Path, typer.Option(..., help="Output Parquet path for this model's loop_probes shard")
+    ],
+    prompt_mode: Annotated[
+        str, typer.Option(help="Plain-text prompt mode: 0shot or fewshot")
+    ] = "0shot",
+    seed: Annotated[int, typer.Option(help="Checkpoint seed tag")] = DEFAULT_SEED,
+    max_k: Annotated[int, typer.Option(help="Max loop depth k to probe")] = (
+        STAGE5_PROBE_DEFAULT_MAX_K
+    ),
+    items_per_benchmark: Annotated[
+        int, typer.Option(help="Stratified prompts per locked benchmark (default 25 -> 150 total)")
+    ] = STAGE5_PROBE_ITEMS_PER_BENCHMARK,
+    batch_size: Annotated[int, typer.Option(help="Probe forward batch size")] = 8,
+    bf16: Annotated[
+        bool, typer.Option("--bf16/--no-bf16", help="Use bfloat16 weights on CUDA")
+    ] = True,
+    tokenizer_path: Annotated[
+        str | None, typer.Option(help="Optional tokenizer HF ID or directory override")
+    ] = None,
+) -> None:
+    """Collect single-pass per-loop hidden-state and early-exit activation probes."""
+    df = run_checkpoint_probes(
+        checkpoint_path=checkpoint,
+        candidates_parquet=candidates_parquet,
+        output_parquet=output_parquet,
+        model_id=model_id,
+        prompt_mode=prompt_mode,
+        seed=seed,
+        max_k=max_k,
+        items_per_benchmark=items_per_benchmark,
+        batch_size=batch_size,
+        bf16=bf16,
+        tokenizer_id_or_path=tokenizer_path,
+    )
+    typer.echo(
+        json.dumps(
+            {
+                "output_parquet": str(output_parquet),
+                "model_id": model_id,
+                "seed": seed,
+                "max_k": max_k,
+                "rows": df.height,
+                "prompts": df["item_id"].n_unique(),
+            },
+            indent=2,
+        )
+    )
+
+
+@app.command("merge-probes")
+def merge_probes(
+    shards_dir: Annotated[
+        Path, typer.Option(..., help="Directory containing per-model loop_probes shard Parquets")
+    ],
+    output_parquet: Annotated[
+        Path, typer.Option(..., help="Output path for canonical loop_probes.parquet")
+    ],
+) -> None:
+    """Merge per-model loop_probes shard Parquets into one canonical loop_probes.parquet."""
+    merged = merge_loop_probe_shards(shards_dir=shards_dir, merged_output=output_parquet)
+    typer.echo(
+        json.dumps(
+            {
+                "output_parquet": str(output_parquet),
+                "rows": merged.height,
+                "models": sorted(str(m) for m in merged["model_id"].unique().to_list()),
+            },
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

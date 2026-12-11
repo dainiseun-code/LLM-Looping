@@ -13,12 +13,18 @@ from rich.table import Table
 
 from llm_looping.config import (
     BBH_ALL_CANDIDATES,
+    BBH_LOCKED_SUBTASKS,
     DEFAULT_SEED,
     EVAL_PREDICTIONS_SCHEMA,
+    LOCKED_STAGE5_BENCHMARKS,
+    M1_TEACHER_ID,
     MAX_NEW_TOKENS,
+    REF_7B_ID,
+    REF_13B_ID,
     TEMPERATURE,
 )
 from llm_looping.data.parsing import extract_final_answer, parse_valid_choices, score_prediction
+from llm_looping.eval.looped_backend import LoopedPyTorchBackend
 from llm_looping.eval.vllm_backend import GenerationBackend, VLLMBackend
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -81,6 +87,16 @@ def _slice_mask(
     )
 
 
+def filter_locked_stage5_candidates(df: pl.DataFrame) -> pl.DataFrame:
+    """Filter a candidate or prediction frame to the 6 locked benchmarks (5 locked BBH subtasks)."""
+    locked_benches = list(LOCKED_STAGE5_BENCHMARKS)
+    locked_bbh = list(BBH_LOCKED_SUBTASKS)
+    return df.filter(
+        pl.col("benchmark").is_in(locked_benches)
+        & ((pl.col("benchmark") != "bbh") | pl.col("subtask").is_in(locked_bbh))
+    )
+
+
 def run_stage1_baseline_eval(
     *,
     candidates_parquet: Path,
@@ -92,14 +108,17 @@ def run_stage1_baseline_eval(
     max_new_tokens: int = MAX_NEW_TOKENS,
     gpu_memory_utilization: float = 0.90,
     benchmarks: Collection[str] | None = None,
+    locked_only: bool = False,
     overwrite: bool = False,
     backend: GenerationBackend | None = None,
 ) -> pl.DataFrame:
-    """Evaluate `model_id` over frozen Stage 1 candidate items with exact item-ID slice resume."""
+    """Evaluate `model_id` over frozen candidate items with exact item-ID slice resume."""
     if prompt_mode not in {"0shot_chat", "0shot", "fewshot"}:
         raise ValueError(f"Unsupported prompt_mode: {prompt_mode!r}")
 
     cand_df = pl.read_parquet(candidates_parquet)
+    if locked_only:
+        cand_df = filter_locked_stage5_candidates(cand_df)
     if benchmarks is not None:
         requested = {b.strip() for b in benchmarks if b.strip()}
         if not requested:
@@ -292,6 +311,153 @@ def rescore_stage1_predictions(
     target = output_parquet if output_parquet is not None else predictions_parquet
     _atomic_write_parquet(rescored, target)
     return rescored
+
+
+def run_stage5_looped_eval(
+    *,
+    candidates_parquet: Path,
+    output_parquet: Path,
+    checkpoint_path: str | Path,
+    model_id: str,
+    prompt_mode: str = "0shot",
+    seed: int = DEFAULT_SEED,
+    loop_k: int = 1,
+    max_new_tokens: int = MAX_NEW_TOKENS,
+    batch_size: int | None = None,
+    stop_on_final_answer_newline: bool = True,
+    bf16: bool = True,
+    tokenizer_id_or_path: str | Path | None = None,
+    benchmarks: Collection[str] | None = None,
+    locked_only: bool = True,
+    overwrite: bool = False,
+    backend: GenerationBackend | None = None,
+) -> pl.DataFrame:
+    """Run Stage 5 unified PyTorch 1B evaluation (M2-M5) over locked held-out benchmarks."""
+    if prompt_mode not in {"0shot", "fewshot"}:
+        raise ValueError(
+            f"Stage 5 1B models use plain-text prompt modes ('0shot' or 'fewshot'); "
+            f"got {prompt_mode!r}."
+        )
+    owns_backend = backend is None
+    active_backend: GenerationBackend
+    if backend is not None:
+        active_backend = backend
+    else:
+        import torch
+
+        dtype = torch.bfloat16 if (bf16 and torch.cuda.is_available()) else torch.float32
+        active_backend = LoopedPyTorchBackend(
+            checkpoint_path,
+            loop_k=loop_k,
+            batch_size=batch_size,
+            dtype=dtype,
+            stop_on_final_answer_newline=stop_on_final_answer_newline,
+            tokenizer_id_or_path=tokenizer_id_or_path,
+        )
+    try:
+        return run_stage1_baseline_eval(
+            candidates_parquet=candidates_parquet,
+            output_parquet=output_parquet,
+            model_id=model_id,
+            prompt_mode=prompt_mode,
+            seed=seed,
+            loop_k=loop_k,
+            max_new_tokens=max_new_tokens,
+            benchmarks=benchmarks,
+            locked_only=locked_only,
+            overwrite=overwrite,
+            backend=active_backend,
+        )
+    finally:
+        if owns_backend:
+            active_backend.close()
+
+
+def _extract_stage1_reference_rows(stage1_df: pl.DataFrame) -> pl.DataFrame:
+    """Extract canonical Stage 1 ceiling/reference rows (M1 32B, 13B, 7B) on locked benchmarks."""
+    locked = filter_locked_stage5_candidates(stage1_df)
+    m1_rows = locked.filter(
+        (pl.col("model_id") == M1_TEACHER_ID)
+        & (
+            ((pl.col("benchmark") == "boardgameqa") & (pl.col("prompt_mode") == "3shot"))
+            | ((pl.col("benchmark") != "boardgameqa") & (pl.col("prompt_mode") == "0shot"))
+        )
+    )
+    ref_rows = locked.filter(
+        pl.col("model_id").is_in([REF_13B_ID, REF_7B_ID]) & (pl.col("prompt_mode") == "0shot")
+    )
+    return pl.concat([m1_rows, ref_rows], how="vertical")
+
+
+def merge_stage5_eval_shards(
+    shards_dir: Path,
+    merged_output: Path,
+    *,
+    stage1_predictions_parquet: Path | None = None,
+    locked_only: bool = True,
+) -> pl.DataFrame:
+    """Merge Stage 5 1B shard Parquets (+ optional Stage 1 M1/13B/7B refs) into one file."""
+    shard_paths = sorted(p for p in shards_dir.glob("*.parquet") if p.is_file())
+    if not shard_paths:
+        raise FileNotFoundError(f"No shard Parquet files found in {shards_dir}")
+
+    frames: list[pl.DataFrame] = []
+    for path in shard_paths:
+        df = _load_existing_predictions(path)
+        if locked_only:
+            df = filter_locked_stage5_candidates(df)
+        frames.append(df)
+
+    if stage1_predictions_parquet is not None:
+        stage1_df = _load_existing_predictions(stage1_predictions_parquet)
+        ref_df = _extract_stage1_reference_rows(stage1_df)
+        if ref_df.height > 0:
+            frames.append(ref_df)
+
+    merged = pl.concat(frames, how="vertical")
+    key_cols = ["model_id", "seed", "prompt_mode", "loop_k", "item_id"]
+    dup_count = merged.height - merged.unique(subset=key_cols).height
+    if dup_count > 0:
+        raise RuntimeError(
+            f"Detected {dup_count} duplicate prediction rows across Stage 5 shards "
+            f"(key={key_cols})."
+        )
+    merged = merged.sort(["model_id", "seed", "prompt_mode", "loop_k", "benchmark", "item_id"])
+    _atomic_write_parquet(merged, merged_output)
+    return merged
+
+
+def print_stage5_eval_summary(predictions_parquet: Path) -> None:
+    """Print Stage 5 accuracy, parse-failure, and token summary grouped by model/seed/mode/k."""
+    df = pl.read_parquet(predictions_parquet)
+    console = Console()
+
+    grouped = (
+        df.group_by(["model_id", "seed", "prompt_mode", "loop_k", "benchmark"])
+        .agg(
+            pl.col("is_correct").mean().alias("acc"),
+            (pl.col("pred_extracted") == "").mean().alias("parse_fail"),
+            pl.col("gen_tokens").mean().alias("mean_gen_tok"),
+            pl.len().alias("n"),
+        )
+        .sort(["benchmark", "model_id", "seed", "prompt_mode", "loop_k"])
+    )
+    tbl = Table(title="Stage 5 Evaluation Summary by Benchmark x (Model, Seed, Mode, k)")
+    for col in ("Benchmark", "Model", "Seed", "Mode", "k", "N", "Accuracy", "Parse Fail", "GenTok"):
+        tbl.add_column(col)
+    for row in grouped.iter_rows(named=True):
+        tbl.add_row(
+            str(row["benchmark"]),
+            str(row["model_id"]),
+            str(row["seed"]),
+            str(row["prompt_mode"]),
+            str(row["loop_k"]),
+            str(row["n"]),
+            f"{100.0 * float(row['acc']):.2f}%",
+            f"{100.0 * float(row['parse_fail']):.2f}%",
+            f"{float(row['mean_gen_tok']):.1f}",
+        )
+    console.print(tbl)
 
 
 def merge_stage1_shards(shards_dir: Path, merged_output: Path) -> pl.DataFrame:

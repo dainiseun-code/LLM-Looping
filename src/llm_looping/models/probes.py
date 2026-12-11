@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
+import gc
 import os
+import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 import torch
 import torch.nn.functional as F
+from transformers import AutoTokenizer
 
-from llm_looping.config import DEFAULT_SEED, LOOP_PROBES_SCHEMA
-from llm_looping.models.looped_olmo2 import LoopedOLMo2
+from llm_looping.config import (
+    BASE_1B_ID,
+    BBH_LOCKED_SUBTASKS,
+    DEFAULT_SEED,
+    LOCKED_STAGE5_BENCHMARKS,
+    LOOP_PROBES_SCHEMA,
+    STAGE5_PROBE_DEFAULT_MAX_K,
+    STAGE5_PROBE_ITEMS_PER_BENCHMARK,
+)
+from llm_looping.models.looped_olmo2 import LoopedOLMo2, LoopPartition
 
 
 @dataclass(frozen=True)
@@ -189,3 +201,176 @@ def run_loop_probes(
     if output_parquet is not None:
         _atomic_write_parquet(df, output_parquet)
     return df
+
+
+def select_stratified_probe_items(
+    candidates_parquet: Path,
+    *,
+    items_per_benchmark: int = STAGE5_PROBE_ITEMS_PER_BENCHMARK,
+    seed: int = DEFAULT_SEED,
+    locked_only: bool = True,
+) -> pl.DataFrame:
+    """Deterministically sample a stratified ~100-200 prompt subset across locked benchmarks."""
+    if items_per_benchmark < 1:
+        raise ValueError(f"items_per_benchmark must be >= 1, got {items_per_benchmark}")
+
+    cand_df = pl.read_parquet(candidates_parquet)
+    if locked_only:
+        cand_df = cand_df.filter(
+            pl.col("benchmark").is_in(list(LOCKED_STAGE5_BENCHMARKS))
+            & ((pl.col("benchmark") != "bbh") | pl.col("subtask").is_in(list(BBH_LOCKED_SUBTASKS)))
+        )
+
+    rng = random.Random(seed)
+    selected_ids: list[str] = []
+    benchmarks = sorted(str(b) for b in cand_df["benchmark"].unique().to_list())
+
+    for bench in benchmarks:
+        bench_df = cand_df.filter(pl.col("benchmark") == bench).sort("item_id")
+        if bench_df.height <= items_per_benchmark:
+            selected_ids.extend(str(x) for x in bench_df["item_id"].to_list())
+            continue
+
+        # Stratify by rule_depth for boardgameqa and by subtask otherwise (round-robin allocation)
+        strata_col = "rule_depth" if bench == "boardgameqa" else "subtask"
+        buckets: dict[str, list[str]] = {}
+        for row in bench_df.select(["item_id", strata_col]).iter_rows(named=True):
+            key = str(row[strata_col])
+            buckets.setdefault(key, []).append(str(row["item_id"]))
+
+        sorted_keys = sorted(buckets)
+        for key in sorted_keys:
+            rng.shuffle(buckets[key])
+
+        chosen: list[str] = []
+        cursor = 0
+        while len(chosen) < items_per_benchmark:
+            progressed = False
+            for key in sorted_keys:
+                bucket = buckets[key]
+                if cursor < len(bucket) and len(chosen) < items_per_benchmark:
+                    chosen.append(bucket[cursor])
+                    progressed = True
+            if not progressed:
+                break
+            cursor += 1
+        selected_ids.extend(sorted(chosen))
+
+    return cand_df.filter(pl.col("item_id").is_in(selected_ids)).sort(["benchmark", "item_id"])
+
+
+def run_checkpoint_probes(
+    *,
+    checkpoint_path: str | Path | None = None,
+    candidates_parquet: Path,
+    output_parquet: Path,
+    model_id: str,
+    prompt_mode: str = "0shot",
+    seed: int = DEFAULT_SEED,
+    max_k: int = STAGE5_PROBE_DEFAULT_MAX_K,
+    items_per_benchmark: int = STAGE5_PROBE_ITEMS_PER_BENCHMARK,
+    batch_size: int = 8,
+    bf16: bool = True,
+    locked_only: bool = True,
+    tokenizer_id_or_path: str | Path | None = None,
+    partition: LoopPartition | None = None,
+    model: LoopedOLMo2 | None = None,
+    tokenizer: Any | None = None,
+) -> pl.DataFrame:
+    """Run stratified mechanistic loop probes for a saved checkpoint (or pre-loaded model)."""
+    if prompt_mode not in {"0shot", "fewshot"}:
+        raise ValueError(f"Unsupported probe prompt_mode: {prompt_mode!r}")
+    if (model is None) != (tokenizer is None):
+        raise ValueError("Provide both `model` and `tokenizer` together, or neither.")
+    if model is None and checkpoint_path is None:
+        raise ValueError("Provide either `checkpoint_path` or pre-loaded `(model, tokenizer)`.")
+
+    probe_df = select_stratified_probe_items(
+        candidates_parquet,
+        items_per_benchmark=items_per_benchmark,
+        seed=DEFAULT_SEED,
+        locked_only=locked_only,
+    )
+    prompt_col = "prompt_0shot_plain" if prompt_mode == "0shot" else "prompt_fewshot_plain"
+
+    owns_model = model is None
+    active_model: LoopedOLMo2
+    active_tokenizer: Any
+    if model is not None and tokenizer is not None:
+        active_model = model
+        active_tokenizer = tokenizer
+    else:
+        assert checkpoint_path is not None
+        ckpt_ref = str(checkpoint_path)
+        tok_source = str(tokenizer_id_or_path) if tokenizer_id_or_path is not None else ckpt_ref
+        if tokenizer_id_or_path is None:
+            cand_dir = Path(ckpt_ref)
+            if cand_dir.is_dir() and not (
+                (cand_dir / "tokenizer.json").exists()
+                or (cand_dir / "tokenizer_config.json").exists()
+            ):
+                tok_source = BASE_1B_ID
+        active_tokenizer = AutoTokenizer.from_pretrained(tok_source)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if (bf16 and device.type == "cuda") else torch.float32
+        active_model = LoopedOLMo2.from_pretrained(
+            checkpoint_path,
+            partition=partition,
+            loop_gradient_checkpointing=False,
+            torch_dtype=dtype,
+        )
+        active_model.to(device=device)
+        active_model.eval()
+
+    try:
+        pad_id_raw = getattr(active_tokenizer, "pad_token_id", None)
+        pad_id = (
+            int(pad_id_raw)
+            if isinstance(pad_id_raw, int)
+            else int(getattr(active_model.config, "pad_token_id", 0) or 0)
+        )
+        probe_prompts = [
+            ProbePrompt(
+                item_id=str(row["item_id"]),
+                benchmark=str(row["benchmark"]),
+                input_ids=list(
+                    active_tokenizer.encode(str(row[prompt_col]), add_special_tokens=False)
+                ),
+            )
+            for row in probe_df.iter_rows(named=True)
+        ]
+        return run_loop_probes(
+            active_model,
+            probe_prompts,
+            model_id=model_id,
+            seed=seed,
+            max_k=max_k,
+            batch_size=batch_size,
+            pad_token_id=pad_id,
+            output_parquet=output_parquet,
+        )
+    finally:
+        if owns_model:
+            del active_model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+
+def merge_loop_probe_shards(shards_dir: Path, merged_output: Path) -> pl.DataFrame:
+    """Merge per-model `loop_probes` shard Parquets without duplicates."""
+    shard_paths = sorted(p for p in shards_dir.glob("*.parquet") if p.is_file())
+    if not shard_paths:
+        raise FileNotFoundError(f"No probe shard Parquet files found in {shards_dir}")
+    frames = [pl.read_parquet(path).select(list(LOOP_PROBES_SCHEMA.keys())) for path in shard_paths]
+    merged = pl.concat(frames, how="vertical")
+    key_cols = ["model_id", "seed", "max_k", "item_id", "loop_step"]
+    dup_count = merged.height - merged.unique(subset=key_cols).height
+    if dup_count > 0:
+        raise RuntimeError(
+            f"Detected {dup_count} duplicate probe rows across shards in {shards_dir} "
+            f"(key={key_cols})."
+        )
+    merged = merged.sort(["model_id", "seed", "benchmark", "item_id", "loop_step"])
+    _atomic_write_parquet(merged, merged_output)
+    return merged
