@@ -34,7 +34,6 @@ from llm_looping.config import (
     PILOT_MIN_ALPHA_PATH_EFFICIENCY,
     PILOT_MIN_ALPHA_RETENTION_RATIO,
     PILOT_MIN_FRAC_ACTIVE_CHANNELS,
-    PILOT_MIN_MAX_ABS_ALPHA,
     PILOT_MIN_MEAN_ABS_ALPHA,
     PILOT_MIN_VAL_LOSS_GAIN,
     PILOT_PREOPEN_TARGET_STEPS,
@@ -1319,9 +1318,7 @@ def evaluate_pilot_gates(
     gate_lr_peak: float = STAGE4_LR_GATE_A,
     alpha_path_metrics: dict[str, Any] | None = None,
     final_gate_grad_stats: dict[str, Any] | None = None,
-    require_path_efficiency: bool | None = None,
     min_mean_abs_alpha: float = PILOT_MIN_MEAN_ABS_ALPHA,
-    min_max_abs_alpha: float = PILOT_MIN_MAX_ABS_ALPHA,
     min_val_loss_gain: float = PILOT_MIN_VAL_LOSS_GAIN,
     min_alpha_path_efficiency: float = PILOT_MIN_ALPHA_PATH_EFFICIENCY,
     min_frac_active_channels: float = PILOT_MIN_FRAC_ACTIVE_CHANNELS,
@@ -1329,7 +1326,12 @@ def evaluate_pilot_gates(
     max_grad_norm_abs: float = PILOT_MAX_GRAD_NORM_ABS,
     max_grad_norm_spike_mult: float = PILOT_MAX_GRAD_NORM_SPIKE_MULT,
 ) -> dict[str, Any]:
-    """Evaluate Milestone 3.5 M5 stabilizer pilot gates (legacy `a=0` & pre-open paths)."""
+    """Evaluate Milestone 3.5 M5 stability pilot gates (decisions.md §6).
+
+    Blocking: no grad-norm spikes or non-finite values, `mean|α| >= max(0.02, 0.5·|tanh(a_init)|)`,
+    and `>= 50%` active gate channels. The k3-vs-k1 val margin and α path efficiency are
+    reported in `reported_checks` but do not gate.
+    """
     mean_abs_alpha = float(final_val_metrics.get("mean_abs_alpha", 0.0))
     max_abs_alpha = float(final_val_metrics.get("max_abs_alpha", 0.0))
     val_k1 = float(final_val_metrics.get("val_loss_k1", float("nan")))
@@ -1369,65 +1371,37 @@ def evaluate_pilot_gates(
         and max_post <= spike_limit
     )
 
-    use_preopen_gates = (
-        require_path_efficiency if require_path_efficiency is not None else (init_gate_a != 0.0)
-    )
     alpha_retention_floor = max(
         min_mean_abs_alpha, min_alpha_retention_ratio * abs(math.tanh(float(init_gate_a)))
     )
-
-    if use_preopen_gates:
-        alpha_retained_ok = (
-            math.isfinite(mean_abs_alpha) and mean_abs_alpha >= alpha_retention_floor
-        )
-        frac_active_ok = math.isfinite(frac_active) and frac_active >= min_frac_active_channels
-        path_eff_ok = (
-            path_eff is not None
-            and math.isfinite(float(path_eff))
-            and float(path_eff) >= min_alpha_path_efficiency
-        )
-        gates: dict[str, bool] = {
-            "alpha_retained_passed": alpha_retained_ok,
-            "frac_active_channels_passed": frac_active_ok,
-            "alpha_path_efficiency_passed": path_eff_ok,
-            "val_loss_margin_passed": val_margin_ok,
-            "no_grad_norm_spikes": no_spikes_ok,
-        }
-        all_passed = all(gates.values())
-        extend_recommended = (
-            alpha_retained_ok
-            and frac_active_ok
-            and path_eff_ok
-            and no_spikes_ok
-            and not val_margin_ok
-        )
-        thresholds: dict[str, Any] = {
-            "min_mean_abs_alpha": min_mean_abs_alpha,
-            "alpha_retention_floor": alpha_retention_floor,
-            "min_frac_active_channels": min_frac_active_channels,
-            "min_alpha_path_efficiency": min_alpha_path_efficiency,
-            "min_val_loss_gain": min_val_loss_gain,
-            "max_grad_norm_abs": max_grad_norm_abs,
-            "max_grad_norm_spike_mult": max_grad_norm_spike_mult,
-        }
-    else:
-        mean_alpha_ok = math.isfinite(mean_abs_alpha) and mean_abs_alpha >= min_mean_abs_alpha
-        max_alpha_ok = math.isfinite(max_abs_alpha) and max_abs_alpha >= min_max_abs_alpha
-        gates = {
-            "mean_abs_alpha_passed": mean_alpha_ok,
-            "max_abs_alpha_passed": max_alpha_ok,
-            "val_loss_margin_passed": val_margin_ok,
-            "no_grad_norm_spikes": no_spikes_ok,
-        }
-        all_passed = mean_alpha_ok and max_alpha_ok and val_margin_ok and no_spikes_ok
-        extend_recommended = mean_alpha_ok and max_alpha_ok and no_spikes_ok and not val_margin_ok
-        thresholds = {
-            "min_mean_abs_alpha": min_mean_abs_alpha,
-            "min_max_abs_alpha": min_max_abs_alpha,
-            "min_val_loss_gain": min_val_loss_gain,
-            "max_grad_norm_abs": max_grad_norm_abs,
-            "max_grad_norm_spike_mult": max_grad_norm_spike_mult,
-        }
+    alpha_retained_ok = math.isfinite(mean_abs_alpha) and mean_abs_alpha >= alpha_retention_floor
+    frac_active_ok = math.isfinite(frac_active) and frac_active >= min_frac_active_channels
+    path_eff_met = (
+        path_eff is not None
+        and math.isfinite(float(path_eff))
+        and float(path_eff) >= min_alpha_path_efficiency
+    )
+    # Blocking stability gates (decisions.md §6). The k3-vs-k1 val margin and alpha path
+    # efficiency are reported only: M5(3) - M5(1) is a measured outcome of the synergy test.
+    gates: dict[str, bool] = {
+        "alpha_retained_passed": alpha_retained_ok,
+        "frac_active_channels_passed": frac_active_ok,
+        "no_grad_norm_spikes": no_spikes_ok,
+    }
+    reported_checks: dict[str, bool] = {
+        "val_loss_margin_met": val_margin_ok,
+        "alpha_path_efficiency_met": path_eff_met,
+    }
+    all_passed = all(gates.values())
+    thresholds: dict[str, Any] = {
+        "min_mean_abs_alpha": min_mean_abs_alpha,
+        "alpha_retention_floor": alpha_retention_floor,
+        "min_frac_active_channels": min_frac_active_channels,
+        "max_grad_norm_abs": max_grad_norm_abs,
+        "max_grad_norm_spike_mult": max_grad_norm_spike_mult,
+        "reported_min_alpha_path_efficiency": min_alpha_path_efficiency,
+        "reported_min_val_loss_gain": min_val_loss_gain,
+    }
 
     return {
         "init_gate_a": float(init_gate_a),
@@ -1461,8 +1435,8 @@ def evaluate_pilot_gates(
         "grad_norm_spike_limit": spike_limit,
         "thresholds": thresholds,
         "gates": gates,
+        "reported_checks": reported_checks,
         "all_gates_passed": all_passed,
-        "extend_to_300_recommended": extend_recommended,
     }
 
 
