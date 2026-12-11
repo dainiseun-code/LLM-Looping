@@ -44,6 +44,35 @@ FINEWEB_EDU_DATASET_REPO = "HuggingFaceFW/fineweb-edu"
 FINEWEB_EDU_SUBSET = "sample-10BT"
 DECONTAM_NGRAM_N = 13
 
+# Locked Stage 4 matched training & Milestone 3.5 pilot hyperparameters (docs/decisions.md §6)
+STAGE4_MAX_SEQ_LEN = 1536  # locked from Stage 2 verified prompt + CoT p99 = 1,445
+STAGE4_NUM_EPOCHS = 3
+STAGE4_MICRO_BATCH_SIZE = 2
+STAGE4_GRAD_ACCUM_STEPS = 16  # effective_batch_size = 32
+STAGE4_LR_BACKBONE = 2e-5
+STAGE4_LR_GATE_A = 2e-3
+STAGE4_LR_ANCHOR_STEP = 5e-4
+STAGE4_WEIGHT_DECAY = 0.01
+STAGE4_ADAM_BETAS: tuple[float, float] = (0.9, 0.95)
+STAGE4_ADAM_EPS = 1e-8
+STAGE4_WARMUP_RATIO = 0.05
+STAGE4_MIN_LR_RATIO = 0.10
+STAGE4_MAX_GRAD_NORM = 1.0
+STAGE4_TRAIN_LOOP_KS: tuple[int, ...] = (1, 2, 3)
+STAGE4_PRIMARY_SEED = 42
+STAGE4_SECOND_SEED = 137
+STAGE4_LOG_EVERY_STEPS = 10
+STAGE4_VAL_EVERY_EPOCHS = 0.5
+
+# Milestone 3.5 M5 stabilizer pilot gate thresholds (docs/implementation-plan.md §3D)
+PILOT_TARGET_STEPS = 150
+PILOT_DATA_FRACTION = 0.15
+PILOT_MIN_MEAN_ABS_ALPHA = 0.02
+PILOT_MIN_MAX_ABS_ALPHA = 0.05
+PILOT_MIN_VAL_LOSS_GAIN = 0.01
+PILOT_MAX_GRAD_NORM_ABS = 50.0
+PILOT_MAX_GRAD_NORM_SPIKE_MULT = 10.0
+
 # Locked dataset provenance (no silent fallbacks)
 BBH_DATASET_REPO = "maveriq/bigbenchhard"
 BBH_DATASET_REVISION = "a493490a030bfe06c7baa2db022263afbfa04cfb"
