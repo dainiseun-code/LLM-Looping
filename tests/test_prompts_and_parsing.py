@@ -230,6 +230,7 @@ def test_boardgameqa_formatting_and_citations() -> None:
     assert "Fact 2: The cat has a ball." in formatted
     assert "Rule 1: If X sees Y and Y has a ball, then X likes Y." in formatted
     assert "Preference 1: Rule 1 is preferred over Rule 2." in formatted
+    assert "(proved = yes, disproved = no, unknown = not enough information)" in formatted
     assert "Answer with exactly one word: proved, disproved, or unknown." in formatted
 
     trace = "From Fact 1 and Fact2, applying Rule 1 and Rule4 yields proved. Final Answer: proved"

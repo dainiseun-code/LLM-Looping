@@ -273,7 +273,8 @@ def format_boardgameqa_problem(record: dict[str, Any]) -> str:
     if query:
         lines.append(f"Question: {query}")
     lines.append(
-        "Determine whether the claim is proved, disproved, or unknown. "
+        "Determine whether the claim is proved, disproved, or unknown "
+        "(proved = yes, disproved = no, unknown = not enough information). "
         "Answer with exactly one word: proved, disproved, or unknown."
     )
     return "\n".join(lines)
