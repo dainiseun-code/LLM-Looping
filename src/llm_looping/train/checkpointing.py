@@ -42,6 +42,9 @@ class TrainingResumeState:
     had_non_finite: bool = False
     latest_val_metrics: dict[str, Any] = field(default_factory=dict)
     epoch_val_history: list[dict[str, Any]] = field(default_factory=list)
+    init_gate_a: float = 0.0
+    gate_freeze_steps: int = 0
+    gate_ramp_steps: int = 0
 
 
 class MetricsLogger:
@@ -146,6 +149,7 @@ def save_checkpoint(
     tokenizer: Any | None = None,
     val_metrics: dict[str, Any] | None = None,
     include_resume_state: bool = True,
+    alpha_snapshots: list[tuple[int, torch.Tensor]] | None = None,
 ) -> Path:
     """Atomically save model weights, metadata, and optional full optimizer/RNG resume state."""
     checkpoint_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -176,6 +180,10 @@ def save_checkpoint(
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scheduler_state_dict": scheduler.state_dict(),
                 "rng_states": capture_rng_states(k_sampler_rng=k_sampler_rng),
+                "alpha_snapshots": [
+                    (int(step_idx), snap.detach().cpu().float())
+                    for step_idx, snap in (alpha_snapshots or [])
+                ],
             }
             torch.save(payload, stage_dir / RESUME_STATE_FILENAME)
 
@@ -229,6 +237,7 @@ def load_resume_checkpoint(
     scheduler: LRScheduler,
     k_sampler_rng: random.Random,
     device: torch.device,
+    alpha_snapshots_out: list[tuple[int, torch.Tensor]] | None = None,
 ) -> TrainingResumeState:
     """Restore model weights, stabilizers, optimizer, scheduler, and exact RNG states."""
     resume_file = checkpoint_dir / RESUME_STATE_FILENAME
@@ -263,6 +272,11 @@ def load_resume_checkpoint(
     _move_optimizer_state_to_device(optimizer, device)
     scheduler.load_state_dict(payload["scheduler_state_dict"])
     restore_rng_states(payload["rng_states"], k_sampler_rng=k_sampler_rng)
+    if alpha_snapshots_out is not None:
+        alpha_snapshots_out.clear()
+        for step_idx, snap in payload.get("alpha_snapshots", []):
+            if isinstance(snap, torch.Tensor):
+                alpha_snapshots_out.append((int(step_idx), snap.detach().cpu().float()))
 
     raw_state = payload["resume_state"]
     return TrainingResumeState(
@@ -280,4 +294,7 @@ def load_resume_checkpoint(
         had_non_finite=bool(raw_state.get("had_non_finite", False)),
         latest_val_metrics=dict(raw_state.get("latest_val_metrics", {})),
         epoch_val_history=list(raw_state.get("epoch_val_history", [])),
+        init_gate_a=float(raw_state.get("init_gate_a", 0.0)),
+        gate_freeze_steps=int(raw_state.get("gate_freeze_steps", 0)),
+        gate_ramp_steps=int(raw_state.get("gate_ramp_steps", 0)),
     )

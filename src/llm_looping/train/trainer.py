@@ -8,7 +8,7 @@ import math
 import random
 import statistics
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -26,16 +26,30 @@ from transformers import AutoTokenizer, Olmo2ForCausalLM
 from llm_looping.config import (
     BASE_1B_ID,
     MAX_NEW_TOKENS,
+    PILOT_ALPHA_ACTIVE_PATH_EPS,
     PILOT_DATA_FRACTION,
+    PILOT_INCREMENT_COS_DELTA_STEPS,
     PILOT_MAX_GRAD_NORM_ABS,
     PILOT_MAX_GRAD_NORM_SPIKE_MULT,
+    PILOT_MIN_ALPHA_PATH_EFFICIENCY,
+    PILOT_MIN_ALPHA_RETENTION_RATIO,
+    PILOT_MIN_FRAC_ACTIVE_CHANNELS,
     PILOT_MIN_MAX_ABS_ALPHA,
     PILOT_MIN_MEAN_ABS_ALPHA,
     PILOT_MIN_VAL_LOSS_GAIN,
+    PILOT_PREOPEN_TARGET_STEPS,
     PILOT_TARGET_STEPS,
+    PILOT_VAL_EVERY_STEPS,
+    PROBE_DEFAULT_INIT_GATE_AS,
+    PROBE_MAX_EFFECTIVE_KICK,
+    PROBE_MIN_CORE_GRAD_SHIFT,
+    PROBE_NUM_GRAD_DRAWS,
     STAGE4_ADAM_BETAS,
     STAGE4_ADAM_EPS,
+    STAGE4_GATE_FREEZE_STEPS,
+    STAGE4_GATE_RAMP_STEPS,
     STAGE4_GRAD_ACCUM_STEPS,
+    STAGE4_INIT_GATE_A,
     STAGE4_LOG_EVERY_STEPS,
     STAGE4_LR_ANCHOR_STEP,
     STAGE4_LR_BACKBONE,
@@ -48,6 +62,7 @@ from llm_looping.config import (
     STAGE4_PRIMARY_SEED,
     STAGE4_TRAIN_LOOP_KS,
     STAGE4_VAL_EVERY_EPOCHS,
+    STAGE4_VAL_EVERY_STEPS,
     STAGE4_WARMUP_RATIO,
     STAGE4_WEIGHT_DECAY,
 )
@@ -71,6 +86,7 @@ ModelType = Literal["m3", "m4", "m5"]
 VALID_MODEL_TYPES: tuple[ModelType, ...] = ("m3", "m4", "m5")
 TRAIN_SUMMARY_FILENAME = "train_summary.json"
 PILOT_REPORT_FILENAME = "pilot_report.json"
+PROBE_REPORT_FILENAME = "probe_gate_init.json"
 
 
 @dataclass(frozen=True)
@@ -104,6 +120,7 @@ class _TrainRunResult:
     summary: dict[str, Any]
     grad_norms: list[float]
     warmup_steps: int
+    alpha_snapshots: list[tuple[int, torch.Tensor]]
 
 
 @dataclass(frozen=True)
@@ -133,6 +150,10 @@ class TrainingConfig:
     max_grad_norm: float = STAGE4_MAX_GRAD_NORM
     train_loop_ks: tuple[int, ...] = STAGE4_TRAIN_LOOP_KS
     val_every_epochs: float = STAGE4_VAL_EVERY_EPOCHS
+    val_every_steps: int = STAGE4_VAL_EVERY_STEPS
+    init_gate_a: float = STAGE4_INIT_GATE_A
+    gate_freeze_steps: int = STAGE4_GATE_FREEZE_STEPS
+    gate_ramp_steps: int = STAGE4_GATE_RAMP_STEPS
     bf16: bool = True
     use_8bit_adam: bool | None = None
     gradient_checkpointing: bool = True
@@ -465,23 +486,390 @@ def compute_warmup_cosine_scale(
     return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
 
 
+def gate_lr_scale(
+    step: int,
+    *,
+    freeze_steps: int,
+    ramp_steps: int,
+    total_steps: int,
+    warmup_ratio: float = STAGE4_WARMUP_RATIO,
+    min_lr_ratio: float = STAGE4_MIN_LR_RATIO,
+) -> float:
+    """Return LR multiplier for `gate_a` (0.0 while frozen; linear ramp + cosine after).
+
+    Used identically by both `LambdaLR` and the gradient freeze mask (`scale == 0.0`) so the
+    unfreeze boundary is off-by-one-safe. Reduces to `compute_warmup_cosine_scale` when
+    `freeze_steps <= 0`.
+    """
+    if freeze_steps <= 0:
+        return compute_warmup_cosine_scale(
+            step,
+            total_steps=total_steps,
+            warmup_ratio=warmup_ratio,
+            min_lr_ratio=min_lr_ratio,
+        )
+    if step < freeze_steps:
+        return 0.0
+    post_step = step - freeze_steps
+    post_total = max(1, total_steps - freeze_steps)
+    if post_total <= 1:
+        return 1.0
+    eff_ramp = min(max(0, ramp_steps), post_total)
+    if eff_ramp > 0 and post_step < eff_ramp:
+        return float(post_step + 1) / float(eff_ramp)
+    decay_steps = max(1, post_total - eff_ramp)
+    progress = min(1.0, max(0.0, float(post_step - eff_ramp + 1) / float(decay_steps)))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+
 def build_warmup_cosine_scheduler(
     optimizer: Optimizer,
     *,
     total_steps: int,
     warmup_ratio: float = STAGE4_WARMUP_RATIO,
     min_lr_ratio: float = STAGE4_MIN_LR_RATIO,
+    gate_freeze_steps: int = STAGE4_GATE_FREEZE_STEPS,
+    gate_ramp_steps: int = STAGE4_GATE_RAMP_STEPS,
+    expect_gate_group: bool | None = None,
 ) -> LambdaLR:
-    """Build synchronized warmup + cosine decay scheduler scaling every param group equally."""
-    return LambdaLR(
-        optimizer,
-        lr_lambda=lambda step: compute_warmup_cosine_scale(
+    """Build per-group warmup + cosine decay scheduler (supporting gate freeze/unfreeze)."""
+
+    def _standard_fn(step: int) -> float:
+        return compute_warmup_cosine_scale(
             step,
             total_steps=total_steps,
             warmup_ratio=warmup_ratio,
             min_lr_ratio=min_lr_ratio,
-        ),
+        )
+
+    def _gate_fn(step: int) -> float:
+        return gate_lr_scale(
+            step,
+            freeze_steps=gate_freeze_steps,
+            ramp_steps=gate_ramp_steps,
+            total_steps=total_steps,
+            warmup_ratio=warmup_ratio,
+            min_lr_ratio=min_lr_ratio,
+        )
+
+    by_group_name: dict[str, Callable[[int], float]] = {
+        "gate_a": _gate_fn,
+        "anchor_and_step": _standard_fn,
+        "backbone_decay": _standard_fn,
+        "backbone_no_decay": _standard_fn,
+    }
+    group_names: list[str] = []
+    lr_lambdas: list[Callable[[int], float]] = []
+    for idx, group in enumerate(optimizer.param_groups):
+        raw_name = group.get("group_name")
+        if not isinstance(raw_name, str) or raw_name not in by_group_name:
+            raise ValueError(
+                f"Optimizer param_group[{idx}] has missing/unknown group_name={raw_name!r}; "
+                f"expected one of {sorted(by_group_name)}."
+            )
+        group_names.append(raw_name)
+        lr_lambdas.append(by_group_name[raw_name])
+
+    has_gate = "gate_a" in group_names
+    if expect_gate_group is not None and has_gate != expect_gate_group:
+        raise ValueError(
+            f"Expected gate_a param group={expect_gate_group}, but optimizer groups={group_names}"
+        )
+    return LambdaLR(optimizer, lr_lambda=lr_lambdas)
+
+
+def compute_alpha_delta_rms(alpha: torch.Tensor, *, init_gate_a: float) -> float:
+    """Return RMS movement of `alpha = tanh(a)` away from its initial `tanh(init_gate_a)`."""
+    alpha_f = alpha.detach().float()
+    alpha0 = math.tanh(float(init_gate_a))
+    return float(((alpha_f - alpha0) ** 2).mean().sqrt().item())
+
+
+def compute_alpha_path_metrics(
+    snapshots: Sequence[tuple[int, torch.Tensor]],
+    *,
+    freeze_steps: int = 0,
+    active_path_eps: float = PILOT_ALPHA_ACTIVE_PATH_EPS,
+    increment_delta_steps: int = PILOT_INCREMENT_COS_DELTA_STEPS,
+) -> dict[str, Any]:
+    """Compute per-channel post-unfreeze path efficiency and disjoint-increment cosine.
+
+    For post-unfreeze snapshots `t_0 ... t_K` (starting at `t_0 >= freeze_steps`):
+        `net_j  = |α_j(t_K) − α_j(t_0)|`
+        `path_j = Σ_k |α_j(t_k) − α_j(t_{k−1})|`
+        `eff_j  = net_j / path_j` over active channels (`path_j > active_path_eps`)
+    """
+    dedup: dict[int, torch.Tensor] = {}
+    for step_idx, snap in snapshots:
+        if step_idx >= freeze_steps:
+            dedup[int(step_idx)] = snap.detach().cpu().float()
+    ordered_steps = sorted(dedup)
+    post_snaps = [dedup[s] for s in ordered_steps]
+
+    if len(post_snaps) < 2:
+        return {
+            "alpha_path_efficiency": None,
+            "frac_active_channels": 0.0,
+            "num_post_unfreeze_intervals": 0,
+            "alpha_increment_cos": None,
+            "alpha_increment_delta_steps": None,
+        }
+
+    net = (post_snaps[-1] - post_snaps[0]).abs()
+    path = torch.zeros_like(net)
+    for idx in range(1, len(post_snaps)):
+        path = path + (post_snaps[idx] - post_snaps[idx - 1]).abs()
+
+    active_mask = path > active_path_eps
+    frac_active = float(active_mask.float().mean().item())
+    path_eff = (
+        float((net[active_mask] / path[active_mask]).mean().item())
+        if bool(active_mask.any())
+        else 0.0
     )
+
+    inc_cos: float | None = None
+    inc_delta_used: int | None = None
+    t_now = ordered_steps[-1]
+    t_mid = t_now - increment_delta_steps
+    t_prev = t_now - 2 * increment_delta_steps
+    if t_mid in dedup and t_prev in dedup:
+        d1 = dedup[t_mid] - dedup[t_prev]
+        d2 = dedup[t_now] - dedup[t_mid]
+        inc_delta_used = increment_delta_steps
+    elif len(post_snaps) >= 3:
+        d1 = post_snaps[-2] - post_snaps[-3]
+        d2 = post_snaps[-1] - post_snaps[-2]
+        inc_delta_used = ordered_steps[-1] - ordered_steps[-2]
+    else:
+        d1 = None
+        d2 = None
+
+    if d1 is not None and d2 is not None:
+        n1 = float(d1.norm().item())
+        n2 = float(d2.norm().item())
+        if n1 > 1e-12 and n2 > 1e-12:
+            inc_cos = float(F.cosine_similarity(d1.unsqueeze(0), d2.unsqueeze(0)).item())
+
+    return {
+        "alpha_path_efficiency": path_eff,
+        "frac_active_channels": frac_active,
+        "num_post_unfreeze_intervals": len(post_snaps) - 1,
+        "alpha_increment_cos": inc_cos,
+        "alpha_increment_delta_steps": inc_delta_used,
+    }
+
+
+def _pairwise_cosine_mean(vectors: Sequence[torch.Tensor]) -> float | None:
+    """Return mean pairwise cosine similarity across `>= 2` vectors (computed in fp32)."""
+    if len(vectors) < 2:
+        return None
+    cos_vals: list[float] = []
+    for i in range(len(vectors)):
+        vi = vectors[i].float()
+        ni = float(vi.norm().item())
+        if ni <= 1e-12:
+            continue
+        for j in range(i + 1, len(vectors)):
+            vj = vectors[j].float()
+            nj = float(vj.norm().item())
+            if nj <= 1e-12:
+                continue
+            cos_vals.append(float(torch.dot(vi, vj).item() / (ni * nj)))
+    if not cos_vals:
+        return None
+    return float(sum(cos_vals) / float(len(cos_vals)))
+
+
+def _build_effective_batch_draws(
+    examples: Sequence[Stage4Example],
+    *,
+    num_draws: int,
+    micro_batch_size: int,
+    grad_accum_steps: int,
+    seed: int,
+) -> list[list[list[Stage4Example]]]:
+    """Build `num_draws` deterministic effective-batch micro-batch windows (wrapping if tiny)."""
+    if not examples or num_draws <= 0:
+        return []
+    eff_bsz = micro_batch_size * grad_accum_steps
+    rng = random.Random(seed)
+    pool: list[Stage4Example] = []
+    needed = num_draws * eff_bsz
+    while len(pool) < needed:
+        order = list(examples)
+        rng.shuffle(order)
+        pool.extend(order)
+
+    draws: list[list[list[Stage4Example]]] = []
+    for d in range(num_draws):
+        chunk = pool[d * eff_bsz : (d + 1) * eff_bsz]
+        mbs = [
+            chunk[start : start + micro_batch_size]
+            for start in range(0, len(chunk), micro_batch_size)
+        ]
+        draws.append(mbs)
+    return draws
+
+
+def _accumulate_draw_gradients(
+    model: LoopedOLMo2,
+    window: Sequence[Sequence[Stage4Example]],
+    *,
+    num_loops: int,
+    pad_token_id: int,
+    max_seq_len: int,
+    device: torch.device,
+    bf16: bool,
+    pad_to_multiple_of: int = 8,
+    capture_core_grad: bool = False,
+) -> dict[str, Any]:
+    """Run one token-weighted effective-batch backward pass matching training accumulation."""
+    model.zero_grad(set_to_none=True)
+    window_valid_tokens = sum(ex.supervised_tokens for mb in window for ex in mb)
+    loss_sum_total = 0.0
+    valid_total = 0
+    for mb_examples in window:
+        input_ids, attn_mask, pos_ids, labels = collate_stage4_batch(
+            mb_examples,
+            pad_token_id=pad_token_id,
+            max_seq_len=max_seq_len,
+            device=device,
+            pad_to_multiple_of=pad_to_multiple_of,
+        )
+        with _autocast_context(device, bf16):
+            mb_loss_sum_t, mb_loss_sum_val, mb_valid, _ = _forward_model(
+                model,
+                input_ids=input_ids,
+                attention_mask=attn_mask,
+                position_ids=pos_ids,
+                labels=labels,
+                num_loops=num_loops,
+                capture_hidden_norm=False,
+            )
+        if mb_valid > 0 and window_valid_tokens > 0:
+            (mb_loss_sum_t / float(window_valid_tokens)).backward()
+            loss_sum_total += mb_loss_sum_val
+            valid_total += mb_valid
+
+    sq_norm = 0.0
+    for p in model.parameters():
+        if p.grad is not None:
+            sq_norm += float(p.grad.detach().float().pow(2).sum().item())
+    total_grad_norm = math.sqrt(sq_norm)
+
+    gate_grad = (
+        model.loop_gate_a.grad.detach().cpu().float().clone()
+        if model.loop_gate_a.grad is not None
+        else torch.zeros_like(model.loop_gate_a, device="cpu", dtype=torch.float32)
+    )
+    beta_grad_norm = (
+        float(model.prelude_anchor_beta.grad.detach().float().norm().item())
+        if model.prelude_anchor_beta.grad is not None
+        else 0.0
+    )
+    step_grad_norm = (
+        float(model.refinement_step_emb.grad.detach().float().norm().item())
+        if model.refinement_step_emb.grad is not None
+        else 0.0
+    )
+
+    core_grad: torch.Tensor | None = None
+    if capture_core_grad:
+        core_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        parts = [
+            p.grad.detach().to(device="cpu", dtype=core_dtype).reshape(-1)
+            for p in model.core.parameters()
+            if p.grad is not None
+        ]
+        core_grad = torch.cat(parts) if parts else torch.empty(0, dtype=core_dtype)
+
+    model.zero_grad(set_to_none=True)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    return {
+        "loss": loss_sum_total / float(valid_total) if valid_total > 0 else float("nan"),
+        "total_grad_norm": total_grad_norm,
+        "gate_grad": gate_grad,
+        "beta_grad_norm": beta_grad_norm,
+        "step_emb_grad_norm": step_grad_norm,
+        "core_grad": core_grad,
+    }
+
+
+def measure_gate_grad_coherence(
+    model: LoopedOLMo2,
+    train_examples: Sequence[Stage4Example],
+    *,
+    pad_token_id: int,
+    max_seq_len: int,
+    micro_batch_size: int,
+    grad_accum_steps: int,
+    device: torch.device,
+    bf16: bool = True,
+    pad_to_multiple_of: int = 8,
+    num_loops: int = 3,
+    num_draws: int = PROBE_NUM_GRAD_DRAWS,
+    seed: int = STAGE4_PRIMARY_SEED,
+) -> dict[str, Any]:
+    """Measure 4-draw cross-batch `g_a` cosine coherence without mutating model weights."""
+    draws = _build_effective_batch_draws(
+        train_examples,
+        num_draws=num_draws,
+        micro_batch_size=micro_batch_size,
+        grad_accum_steps=grad_accum_steps,
+        seed=seed + 9_973,
+    )
+    if not draws:
+        return {
+            "num_draws": 0,
+            "num_loops": num_loops,
+            "gate_grad_cos": None,
+            "gate_grad_mean": None,
+            "gate_grad_std": None,
+            "gate_grad_norm": None,
+            "gate_grad_frac_pos": None,
+            "gate_grad_frac_neg": None,
+        }
+
+    was_training = model.training
+    model.train()
+    gate_grads: list[torch.Tensor] = []
+    try:
+        for window in draws:
+            res = _accumulate_draw_gradients(
+                model,
+                window,
+                num_loops=num_loops,
+                pad_token_id=pad_token_id,
+                max_seq_len=max_seq_len,
+                device=device,
+                bf16=bf16,
+                pad_to_multiple_of=pad_to_multiple_of,
+                capture_core_grad=False,
+            )
+            gate_grads.append(cast(torch.Tensor, res["gate_grad"]))
+    finally:
+        model.zero_grad(set_to_none=True)
+        if not was_training:
+            model.eval()
+
+    return {
+        "num_draws": len(gate_grads),
+        "num_loops": num_loops,
+        "gate_grad_cos": _pairwise_cosine_mean(gate_grads),
+        "gate_grad_mean": float(sum(float(g.mean().item()) for g in gate_grads) / len(gate_grads)),
+        "gate_grad_std": float(sum(float(g.std().item()) for g in gate_grads) / len(gate_grads)),
+        "gate_grad_norm": float(sum(float(g.norm().item()) for g in gate_grads) / len(gate_grads)),
+        "gate_grad_frac_pos": float(
+            sum(float((g > 0.0).float().mean().item()) for g in gate_grads) / len(gate_grads)
+        ),
+        "gate_grad_frac_neg": float(
+            sum(float((g < 0.0).float().mean().item()) for g in gate_grads) / len(gate_grads)
+        ),
+    }
 
 
 def compute_supervised_loss(
@@ -925,18 +1313,44 @@ def evaluate_pilot_gates(
     grad_norms: Sequence[float],
     warmup_steps: int,
     had_non_finite: bool = False,
+    init_gate_a: float = STAGE4_INIT_GATE_A,
+    gate_freeze_steps: int = STAGE4_GATE_FREEZE_STEPS,
+    gate_ramp_steps: int = STAGE4_GATE_RAMP_STEPS,
+    gate_lr_peak: float = STAGE4_LR_GATE_A,
+    alpha_path_metrics: dict[str, Any] | None = None,
+    final_gate_grad_stats: dict[str, Any] | None = None,
+    require_path_efficiency: bool | None = None,
     min_mean_abs_alpha: float = PILOT_MIN_MEAN_ABS_ALPHA,
     min_max_abs_alpha: float = PILOT_MIN_MAX_ABS_ALPHA,
     min_val_loss_gain: float = PILOT_MIN_VAL_LOSS_GAIN,
+    min_alpha_path_efficiency: float = PILOT_MIN_ALPHA_PATH_EFFICIENCY,
+    min_frac_active_channels: float = PILOT_MIN_FRAC_ACTIVE_CHANNELS,
+    min_alpha_retention_ratio: float = PILOT_MIN_ALPHA_RETENTION_RATIO,
     max_grad_norm_abs: float = PILOT_MAX_GRAD_NORM_ABS,
     max_grad_norm_spike_mult: float = PILOT_MAX_GRAD_NORM_SPIKE_MULT,
 ) -> dict[str, Any]:
-    """Evaluate the 4 Milestone 3.5 M5 stabilizer pilot gates (`implementation-plan.md` §3D)."""
-    mean_alpha = float(final_val_metrics.get("mean_abs_alpha", 0.0))
-    max_alpha = float(final_val_metrics.get("max_abs_alpha", 0.0))
+    """Evaluate Milestone 3.5 M5 stabilizer pilot gates (legacy `a=0` & pre-open paths)."""
+    mean_abs_alpha = float(final_val_metrics.get("mean_abs_alpha", 0.0))
+    max_abs_alpha = float(final_val_metrics.get("max_abs_alpha", 0.0))
     val_k1 = float(final_val_metrics.get("val_loss_k1", float("nan")))
     val_k3 = float(final_val_metrics.get("val_loss_k3", float("nan")))
     val_gain = val_k1 - val_k3 if math.isfinite(val_k1) and math.isfinite(val_k3) else float("nan")
+
+    path_m = alpha_path_metrics or {}
+    path_eff = path_m.get("alpha_path_efficiency", final_val_metrics.get("alpha_path_efficiency"))
+    frac_active = float(
+        path_m.get("frac_active_channels", final_val_metrics.get("frac_active_channels", 0.0))
+    )
+    inc_cos = path_m.get("alpha_increment_cos", final_val_metrics.get("alpha_increment_cos"))
+    inc_delta = path_m.get(
+        "alpha_increment_delta_steps", final_val_metrics.get("alpha_increment_delta_steps")
+    )
+    num_intervals = int(
+        path_m.get(
+            "num_post_unfreeze_intervals",
+            final_val_metrics.get("num_post_unfreeze_intervals", 0),
+        )
+    )
 
     finite_grads = all(math.isfinite(g) for g in grad_norms) and len(grad_norms) > 0
     max_grad = max(grad_norms) if finite_grads else float("inf")
@@ -947,8 +1361,6 @@ def evaluate_pilot_gates(
     spike_limit = min(max_grad_norm_abs, max_grad_norm_spike_mult * max(1.0, median_post))
     max_post = max(post_warmup) if finite_grads and post_warmup else float("inf")
 
-    mean_alpha_ok = math.isfinite(mean_alpha) and mean_alpha >= min_mean_abs_alpha
-    max_alpha_ok = math.isfinite(max_alpha) and max_alpha >= min_max_abs_alpha
     val_margin_ok = math.isfinite(val_gain) and val_gain >= min_val_loss_gain
     no_spikes_ok = (
         not had_non_finite
@@ -957,12 +1369,88 @@ def evaluate_pilot_gates(
         and max_post <= spike_limit
     )
 
-    all_passed = mean_alpha_ok and max_alpha_ok and val_margin_ok and no_spikes_ok
-    extend_recommended = mean_alpha_ok and max_alpha_ok and no_spikes_ok and not val_margin_ok
+    use_preopen_gates = (
+        require_path_efficiency if require_path_efficiency is not None else (init_gate_a != 0.0)
+    )
+    alpha_retention_floor = max(
+        min_mean_abs_alpha, min_alpha_retention_ratio * abs(math.tanh(float(init_gate_a)))
+    )
+
+    if use_preopen_gates:
+        alpha_retained_ok = (
+            math.isfinite(mean_abs_alpha) and mean_abs_alpha >= alpha_retention_floor
+        )
+        frac_active_ok = math.isfinite(frac_active) and frac_active >= min_frac_active_channels
+        path_eff_ok = (
+            path_eff is not None
+            and math.isfinite(float(path_eff))
+            and float(path_eff) >= min_alpha_path_efficiency
+        )
+        gates: dict[str, bool] = {
+            "alpha_retained_passed": alpha_retained_ok,
+            "frac_active_channels_passed": frac_active_ok,
+            "alpha_path_efficiency_passed": path_eff_ok,
+            "val_loss_margin_passed": val_margin_ok,
+            "no_grad_norm_spikes": no_spikes_ok,
+        }
+        all_passed = all(gates.values())
+        extend_recommended = (
+            alpha_retained_ok
+            and frac_active_ok
+            and path_eff_ok
+            and no_spikes_ok
+            and not val_margin_ok
+        )
+        thresholds: dict[str, Any] = {
+            "min_mean_abs_alpha": min_mean_abs_alpha,
+            "alpha_retention_floor": alpha_retention_floor,
+            "min_frac_active_channels": min_frac_active_channels,
+            "min_alpha_path_efficiency": min_alpha_path_efficiency,
+            "min_val_loss_gain": min_val_loss_gain,
+            "max_grad_norm_abs": max_grad_norm_abs,
+            "max_grad_norm_spike_mult": max_grad_norm_spike_mult,
+        }
+    else:
+        mean_alpha_ok = math.isfinite(mean_abs_alpha) and mean_abs_alpha >= min_mean_abs_alpha
+        max_alpha_ok = math.isfinite(max_abs_alpha) and max_abs_alpha >= min_max_abs_alpha
+        gates = {
+            "mean_abs_alpha_passed": mean_alpha_ok,
+            "max_abs_alpha_passed": max_alpha_ok,
+            "val_loss_margin_passed": val_margin_ok,
+            "no_grad_norm_spikes": no_spikes_ok,
+        }
+        all_passed = mean_alpha_ok and max_alpha_ok and val_margin_ok and no_spikes_ok
+        extend_recommended = mean_alpha_ok and max_alpha_ok and no_spikes_ok and not val_margin_ok
+        thresholds = {
+            "min_mean_abs_alpha": min_mean_abs_alpha,
+            "min_max_abs_alpha": min_max_abs_alpha,
+            "min_val_loss_gain": min_val_loss_gain,
+            "max_grad_norm_abs": max_grad_norm_abs,
+            "max_grad_norm_spike_mult": max_grad_norm_spike_mult,
+        }
 
     return {
-        "mean_abs_alpha": mean_alpha,
-        "max_abs_alpha": max_alpha,
+        "init_gate_a": float(init_gate_a),
+        "gate_freeze_steps": int(gate_freeze_steps),
+        "gate_ramp_steps": int(gate_ramp_steps),
+        "gate_lr_peak": float(gate_lr_peak),
+        "mean_alpha": final_val_metrics.get("mean_alpha"),
+        "mean_abs_alpha": mean_abs_alpha,
+        "max_abs_alpha": max_abs_alpha,
+        "frac_pos_alpha": final_val_metrics.get("frac_pos_alpha"),
+        "alpha_mean_abs_ratio": final_val_metrics.get("alpha_mean_abs_ratio"),
+        "alpha_delta_rms": final_val_metrics.get("alpha_delta_rms"),
+        "alpha_path_efficiency": path_eff,
+        "frac_active_channels": frac_active,
+        "num_post_unfreeze_intervals": num_intervals,
+        "alpha_increment_cos": inc_cos,
+        "alpha_increment_delta_steps": inc_delta,
+        "final_gate_grad_cos": (
+            final_gate_grad_stats.get("gate_grad_cos")
+            if final_gate_grad_stats is not None
+            else None
+        ),
+        "final_gate_grad_stats": final_gate_grad_stats,
         "mean_abs_beta": final_val_metrics.get("mean_abs_beta"),
         "step_emb_norm_ratio": final_val_metrics.get("step_emb_norm_ratio"),
         "val_loss_k1": val_k1,
@@ -971,19 +1459,8 @@ def evaluate_pilot_gates(
         "max_grad_norm": max_grad,
         "median_post_warmup_grad_norm": median_post,
         "grad_norm_spike_limit": spike_limit,
-        "thresholds": {
-            "min_mean_abs_alpha": min_mean_abs_alpha,
-            "min_max_abs_alpha": min_max_abs_alpha,
-            "min_val_loss_gain": min_val_loss_gain,
-            "max_grad_norm_abs": max_grad_norm_abs,
-            "max_grad_norm_spike_mult": max_grad_norm_spike_mult,
-        },
-        "gates": {
-            "mean_abs_alpha_passed": mean_alpha_ok,
-            "max_abs_alpha_passed": max_alpha_ok,
-            "val_loss_margin_passed": val_margin_ok,
-            "no_grad_norm_spikes": no_spikes_ok,
-        },
+        "thresholds": thresholds,
+        "gates": gates,
         "all_gates_passed": all_passed,
         "extend_to_300_recommended": extend_recommended,
     }
@@ -1004,6 +1481,12 @@ def _train_with_loaded_components(
         raise ValueError("Training dataset is empty after max_seq_len filtering.")
     if cfg.run_dev_em and cfg.val_prompts_parquet is None:
         raise ValueError("run_dev_em=True requires val_prompts_parquet to be set.")
+    if cfg.gate_freeze_steps < 0:
+        raise ValueError(f"gate_freeze_steps must be >= 0, got {cfg.gate_freeze_steps}")
+    if cfg.gate_ramp_steps < 0:
+        raise ValueError(f"gate_ramp_steps must be >= 0, got {cfg.gate_ramp_steps}")
+    if cfg.val_every_steps < 0:
+        raise ValueError(f"val_every_steps must be >= 0, got {cfg.val_every_steps}")
 
     pad_token_id = int(
         getattr(tokenizer, "pad_token_id", None)
@@ -1011,6 +1494,13 @@ def _train_with_loaded_components(
         or 0
     )
     is_looped = isinstance(model, LoopedOLMo2)
+    if (cfg.init_gate_a != 0.0 or cfg.gate_freeze_steps > 0) and (
+        cfg.model_type == "m3" or not is_looped
+    ):
+        raise ValueError(
+            "init_gate_a and gate_freeze_steps are only supported for looped models (m4/m5), "
+            f"got model_type={cfg.model_type!r} ({type(model).__name__})."
+        )
     use_8bit = cfg.use_8bit_adam if cfg.use_8bit_adam is not None else (device.type == "cuda")
 
     steps_per_epoch = math.ceil(
@@ -1027,6 +1517,14 @@ def _train_with_loaded_components(
     _seed_everything(cfg.seed)
     k_sampler_rng = random.Random(cfg.seed + 17)
 
+    cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    resume_dir = find_latest_resume_checkpoint(cfg.output_dir) if cfg.resume else None
+    # Pre-open loop_gate_a ONLY on fresh looped start, before optimizer construction
+    if resume_dir is None and is_looped and cfg.init_gate_a != 0.0:
+        assert isinstance(model, LoopedOLMo2)
+        with torch.no_grad():
+            model.loop_gate_a.fill_(float(cfg.init_gate_a))
+
     optimizer = build_optimizer(
         model,
         lr_backbone=cfg.lr_backbone,
@@ -1042,9 +1540,11 @@ def _train_with_loaded_components(
         total_steps=schedule_total_steps,
         warmup_ratio=cfg.warmup_ratio,
         min_lr_ratio=cfg.min_lr_ratio,
+        gate_freeze_steps=cfg.gate_freeze_steps if is_looped else 0,
+        gate_ramp_steps=cfg.gate_ramp_steps,
+        expect_gate_group=is_looped,
     )
 
-    cfg.output_dir.mkdir(parents=True, exist_ok=True)
     resolved_metrics_path = (
         cfg.metrics_path
         if cfg.metrics_path is not None
@@ -1063,43 +1563,58 @@ def _train_with_loaded_components(
     had_non_finite = False
     latest_val_metrics: dict[str, Any] = {}
     epoch_val_history: list[dict[str, Any]] = []
+    alpha_snapshots: list[tuple[int, torch.Tensor]] = []
     resumed_from: str | None = None
 
-    if cfg.resume:
-        resume_dir = find_latest_resume_checkpoint(cfg.output_dir)
-        if resume_dir is not None:
-            loaded_state = load_resume_checkpoint(
-                checkpoint_dir=resume_dir,
-                model=model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                k_sampler_rng=k_sampler_rng,
-                device=device,
+    if resume_dir is not None:
+        loaded_state = load_resume_checkpoint(
+            checkpoint_dir=resume_dir,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            k_sampler_rng=k_sampler_rng,
+            device=device,
+            alpha_snapshots_out=alpha_snapshots,
+        )
+        if loaded_state.model_type != cfg.model_type:
+            raise ValueError(
+                f"Resume checkpoint model_type={loaded_state.model_type!r} != "
+                f"configured {cfg.model_type!r}"
             )
-            if loaded_state.model_type != cfg.model_type:
-                raise ValueError(
-                    f"Resume checkpoint model_type={loaded_state.model_type!r} != "
-                    f"configured {cfg.model_type!r}"
-                )
-            if loaded_state.seed != cfg.seed:
-                raise ValueError(
-                    f"Resume checkpoint seed={loaded_state.seed} != configured {cfg.seed}"
-                )
-            if loaded_state.total_steps != schedule_total_steps:
-                raise ValueError(
-                    f"Resume checkpoint total_steps={loaded_state.total_steps} != "
-                    f"configured schedule_total_steps={schedule_total_steps}"
-                )
-            start_epoch = loaded_state.epoch
-            start_step_in_epoch = loaded_state.next_step_in_epoch
-            global_step = loaded_state.global_step
-            supervised_tokens_seen = loaded_state.supervised_tokens_seen
-            cumulative_k_counts.update(loaded_state.cumulative_k_counts)
-            grad_norms_history = list(loaded_state.grad_norms_history)
-            had_non_finite = loaded_state.had_non_finite
-            latest_val_metrics = dict(loaded_state.latest_val_metrics)
-            epoch_val_history = list(loaded_state.epoch_val_history)
-            resumed_from = str(resume_dir)
+        if loaded_state.seed != cfg.seed:
+            raise ValueError(f"Resume checkpoint seed={loaded_state.seed} != configured {cfg.seed}")
+        if loaded_state.total_steps != schedule_total_steps:
+            raise ValueError(
+                f"Resume checkpoint total_steps={loaded_state.total_steps} != "
+                f"configured schedule_total_steps={schedule_total_steps}"
+            )
+        if not math.isclose(loaded_state.init_gate_a, cfg.init_gate_a, abs_tol=1e-9):
+            raise ValueError(
+                f"Resume checkpoint init_gate_a={loaded_state.init_gate_a} != "
+                f"configured {cfg.init_gate_a}"
+            )
+        if loaded_state.gate_freeze_steps != cfg.gate_freeze_steps:
+            raise ValueError(
+                f"Resume checkpoint gate_freeze_steps={loaded_state.gate_freeze_steps} != "
+                f"configured {cfg.gate_freeze_steps}"
+            )
+        if cfg.gate_freeze_steps > 0 and loaded_state.gate_ramp_steps != cfg.gate_ramp_steps:
+            raise ValueError(
+                f"Resume checkpoint gate_ramp_steps={loaded_state.gate_ramp_steps} != "
+                f"configured {cfg.gate_ramp_steps}"
+            )
+        start_epoch = loaded_state.epoch
+        start_step_in_epoch = loaded_state.next_step_in_epoch
+        global_step = loaded_state.global_step
+        supervised_tokens_seen = loaded_state.supervised_tokens_seen
+        cumulative_k_counts.update(loaded_state.cumulative_k_counts)
+        grad_norms_history = list(loaded_state.grad_norms_history)
+        had_non_finite = loaded_state.had_non_finite
+        latest_val_metrics = dict(loaded_state.latest_val_metrics)
+        epoch_val_history = list(loaded_state.epoch_val_history)
+        resumed_from = str(resume_dir)
+    elif isinstance(model, LoopedOLMo2) and cfg.gate_freeze_steps == 0:
+        alpha_snapshots.append((0, model.alpha.detach().cpu().float()))
 
     # Exact token-weighted windowed train-loss accumulators
     win_loss_sum = 0.0
@@ -1122,6 +1637,9 @@ def _train_with_loaded_components(
             had_non_finite=had_non_finite,
             latest_val_metrics=dict(latest_val_metrics),
             epoch_val_history=list(epoch_val_history),
+            init_gate_a=float(cfg.init_gate_a),
+            gate_freeze_steps=int(cfg.gate_freeze_steps),
+            gate_ramp_steps=int(cfg.gate_ramp_steps),
         )
 
     def _save_latest_checkpoint(ep: int, next_step_idx: int) -> None:
@@ -1135,6 +1653,22 @@ def _train_with_loaded_components(
             tokenizer=tokenizer,
             val_metrics=latest_val_metrics or None,
             include_resume_state=True,
+            alpha_snapshots=alpha_snapshots,
+        )
+
+    def _is_gate_frozen_at(step_idx: int) -> bool:
+        if not is_looped or cfg.gate_freeze_steps <= 0:
+            return False
+        return (
+            gate_lr_scale(
+                step_idx,
+                freeze_steps=cfg.gate_freeze_steps,
+                ramp_steps=cfg.gate_ramp_steps,
+                total_steps=schedule_total_steps,
+                warmup_ratio=cfg.warmup_ratio,
+                min_lr_ratio=cfg.min_lr_ratio,
+            )
+            == 0.0
         )
 
     def _run_val_and_log(
@@ -1152,6 +1686,7 @@ def _train_with_loaded_components(
             "step": global_step,
             "epoch": ep_display,
             "epoch_fraction": round(ep_fraction, 4),
+            "alpha_frozen": _is_gate_frozen_at(max(0, global_step - 1)),
         }
         if val_examples:
             val_metrics = evaluate_val_losses(
@@ -1165,6 +1700,18 @@ def _train_with_loaded_components(
                 pad_to_multiple_of=cfg.pad_to_multiple_of,
             )
             val_rec.update(val_metrics)
+        if isinstance(model, LoopedOLMo2):
+            alpha_now = model.alpha.detach().cpu().float()
+            alpha_snapshots.append((global_step, alpha_now))
+            val_rec["alpha_delta_rms"] = compute_alpha_delta_rms(
+                alpha_now, init_gate_a=cfg.init_gate_a
+            )
+            val_rec.update(
+                compute_alpha_path_metrics(
+                    alpha_snapshots,
+                    freeze_steps=cfg.gate_freeze_steps,
+                )
+            )
         if (
             include_dev_em
             and cfg.run_dev_em
@@ -1190,9 +1737,11 @@ def _train_with_loaded_components(
         val_k1 = val_rec.get("val_loss_k1")
         val_k3 = val_rec.get("val_loss_k3")
         alpha_m = val_rec.get("mean_abs_alpha")
+        path_eff = val_rec.get("alpha_path_efficiency")
         print(
             f"[val] {cfg.model_type} step={global_step}/{target_stop_step} "
-            f"ep={ep_fraction:.2f} val_k1={val_k1} val_k3={val_k3} mean|a|={alpha_m}",
+            f"ep={ep_fraction:.2f} val_k1={val_k1} val_k3={val_k3} "
+            f"mean|a|={alpha_m} path_eff={path_eff} frozen={val_rec['alpha_frozen']}",
             flush=True,
         )
         return val_rec
@@ -1266,6 +1815,10 @@ def _train_with_loaded_components(
                 cumulative_k_counts[k_key] = cumulative_k_counts.get(k_key, 0) + 1
                 win_k_counts[k_key] += 1
 
+            alpha_frozen_now = _is_gate_frozen_at(global_step)
+            if alpha_frozen_now and isinstance(model, LoopedOLMo2):
+                model.loop_gate_a.grad = None
+
             grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
             grad_norm_val = float(grad_norm_t.detach().item())
             if not math.isfinite(grad_norm_val):
@@ -1277,6 +1830,14 @@ def _train_with_loaded_components(
             optimizer.zero_grad(set_to_none=True)
             scheduler.step()
             global_step += 1
+
+            # Capture exact unfreeze-boundary snapshot t_0 when exiting gate freeze
+            if (
+                isinstance(model, LoopedOLMo2)
+                and cfg.gate_freeze_steps > 0
+                and global_step == cfg.gate_freeze_steps
+            ):
+                alpha_snapshots.append((global_step, model.alpha.detach().cpu().float()))
 
             next_ep = epoch_idx + 1 if (win_idx + 1) >= len(windows) else epoch_idx
             next_win = 0 if (win_idx + 1) >= len(windows) else (win_idx + 1)
@@ -1290,6 +1851,7 @@ def _train_with_loaded_components(
                     "step": global_step,
                     "epoch": epoch_idx + 1,
                     "epoch_fraction": round(epoch_fraction, 4),
+                    "alpha_frozen": alpha_frozen_now,
                     "train_loss": (
                         win_loss_sum / float(win_valid_tokens)
                         if win_valid_tokens > 0
@@ -1318,11 +1880,14 @@ def _train_with_loaded_components(
                 }
                 if isinstance(model, LoopedOLMo2):
                     train_rec.update(model.stabilizer_stats(hidden_norm=step_hidden_norm))
+                    train_rec["alpha_delta_rms"] = compute_alpha_delta_rms(
+                        model.alpha, init_gate_a=cfg.init_gate_a
+                    )
                 metrics_logger.log(train_rec)
                 print(
                     f"[train] {cfg.model_type} step={global_step}/{target_stop_step} "
                     f"loss={train_rec['train_loss']:.4f} grad={grad_norm_val:.3f} "
-                    f"mean|a|={train_rec.get('mean_abs_alpha')}",
+                    f"mean|a|={train_rec.get('mean_abs_alpha')} frozen={alpha_frozen_now}",
                     flush=True,
                 )
                 win_loss_sum = 0.0
@@ -1332,43 +1897,49 @@ def _train_with_loaded_components(
                 win_k_counts.clear()
 
             is_epoch_end = (win_idx + 1) == len(windows)
-            is_mid_epoch_val = (win_idx + 1) in mid_epoch_val_steps and not is_epoch_end
             is_final_target = global_step >= target_stop_step
-
-            if is_mid_epoch_val and not is_final_target:
-                latest_val_metrics = _run_val_and_log(
-                    epoch_idx + 1,
-                    epoch_fraction,
-                    include_dev_em=False,
-                )
+            use_step_val = cfg.val_every_steps > 0
+            is_step_val = use_step_val and (global_step % cfg.val_every_steps == 0)
+            is_mid_epoch_val = (
+                (not use_step_val) and ((win_idx + 1) in mid_epoch_val_steps) and not is_epoch_end
+            )
 
             if is_epoch_end:
-                latest_val_metrics = _run_val_and_log(
-                    epoch_idx + 1,
-                    float(epoch_idx + 1),
-                    include_dev_em=True,
+                should_val_on_epoch_end = (
+                    (not use_step_val)
+                    or is_step_val
+                    or is_final_target
+                    or cfg.save_epoch_checkpoints
+                    or cfg.run_dev_em
                 )
-                epoch_val_history.append(latest_val_metrics)
+                if should_val_on_epoch_end:
+                    latest_val_metrics = _run_val_and_log(
+                        epoch_idx + 1,
+                        float(epoch_idx + 1),
+                        include_dev_em=True,
+                    )
+                    epoch_val_history.append(latest_val_metrics)
                 if cfg.save_epoch_checkpoints:
                     save_checkpoint(
                         checkpoint_dir=cfg.output_dir / f"epoch_{epoch_idx + 1}",
                         model=model,
                         resume_state=_make_state(next_ep, next_win),
                         tokenizer=tokenizer,
-                        val_metrics=latest_val_metrics,
+                        val_metrics=latest_val_metrics or None,
                         include_resume_state=False,
                     )
                 _save_latest_checkpoint(next_ep, next_win)
-            elif is_final_target or (
-                cfg.save_every_steps > 0 and global_step % cfg.save_every_steps == 0
-            ):
-                if is_final_target:
+            else:
+                if is_step_val or is_mid_epoch_val or is_final_target:
                     latest_val_metrics = _run_val_and_log(
                         epoch_idx + 1,
                         epoch_fraction,
                         include_dev_em=False,
                     )
-                _save_latest_checkpoint(next_ep, next_win)
+                if is_final_target or (
+                    cfg.save_every_steps > 0 and global_step % cfg.save_every_steps == 0
+                ):
+                    _save_latest_checkpoint(next_ep, next_win)
 
             if is_final_target:
                 stop_requested = True
@@ -1396,6 +1967,11 @@ def _train_with_loaded_components(
         "global_step": global_step,
         "target_stop_step": target_stop_step,
         "schedule_total_steps": schedule_total_steps,
+        "init_gate_a": float(cfg.init_gate_a),
+        "gate_freeze_steps": int(cfg.gate_freeze_steps),
+        "gate_ramp_steps": int(cfg.gate_ramp_steps),
+        "gate_lr_peak": float(cfg.lr_gate_a) if is_looped else None,
+        "val_every_steps": int(cfg.val_every_steps),
         "supervised_tokens_seen": supervised_tokens_seen,
         "cumulative_k_counts": cumulative_k_counts,
         "resumed_from": resumed_from,
@@ -1418,6 +1994,7 @@ def _train_with_loaded_components(
         summary=summary,
         grad_norms=grad_norms_history,
         warmup_steps=warmup_steps,
+        alpha_snapshots=alpha_snapshots,
     )
 
 
@@ -1478,23 +2055,35 @@ def run_stabilizer_pilot(
     model_id_or_path: str = BASE_1B_ID,
     metrics_path: Path | None = None,
     seed: int = STAGE4_PRIMARY_SEED,
-    target_steps: int = PILOT_TARGET_STEPS,
+    target_steps: int | None = None,
     data_fraction: float = PILOT_DATA_FRACTION,
     max_seq_len: int = STAGE4_MAX_SEQ_LEN,
     micro_batch_size: int = STAGE4_MICRO_BATCH_SIZE,
     grad_accum_steps: int = STAGE4_GRAD_ACCUM_STEPS,
+    lr_gate_a: float = STAGE4_LR_GATE_A,
+    init_gate_a: float = STAGE4_INIT_GATE_A,
+    gate_freeze_steps: int = STAGE4_GATE_FREEZE_STEPS,
+    gate_ramp_steps: int = STAGE4_GATE_RAMP_STEPS,
+    val_every_steps: int = PILOT_VAL_EVERY_STEPS,
     bf16: bool = True,
     use_8bit_adam: bool | None = None,
     gradient_checkpointing: bool = True,
     log_every_steps: int = STAGE4_LOG_EVERY_STEPS,
     save_every_steps: int = 50,
     resume: bool = True,
+    measure_final_gate_grad_cos: bool = True,
+    num_grad_draws: int = PROBE_NUM_GRAD_DRAWS,
     partition: LoopPartition | None = None,
     model: LoopedOLMo2 | None = None,
     tokenizer: Any | None = None,
     device: torch.device | None = None,
 ) -> dict[str, Any]:
-    """Run Milestone 3.5 ~150-step M5 stabilizer pilot and evaluate all 4 pass gates."""
+    """Run Milestone 3.5 M5 stabilizer pilot and evaluate pass gates (legacy & pre-open)."""
+    resolved_target_steps = (
+        target_steps
+        if target_steps is not None
+        else (PILOT_PREOPEN_TARGET_STEPS if init_gate_a != 0.0 else PILOT_TARGET_STEPS)
+    )
     resolved_device = (
         device
         if device is not None
@@ -1533,7 +2122,7 @@ def run_stabilizer_pilot(
     )
     pilot_epochs = max(
         STAGE4_NUM_EPOCHS,
-        math.ceil(target_steps / max(1, pilot_steps_per_epoch)),
+        math.ceil(resolved_target_steps / max(1, pilot_steps_per_epoch)),
     )
     pilot_train_stats = Stage4DatasetStats(
         total_rows_read=full_train_stats.total_rows_read,
@@ -1556,6 +2145,11 @@ def run_stabilizer_pilot(
         max_seq_len=max_seq_len,
         micro_batch_size=micro_batch_size,
         grad_accum_steps=grad_accum_steps,
+        lr_gate_a=lr_gate_a,
+        init_gate_a=init_gate_a,
+        gate_freeze_steps=gate_freeze_steps,
+        gate_ramp_steps=gate_ramp_steps,
+        val_every_steps=val_every_steps,
         bf16=bf16,
         use_8bit_adam=use_8bit_adam,
         gradient_checkpointing=gradient_checkpointing,
@@ -1563,7 +2157,7 @@ def run_stabilizer_pilot(
         save_every_steps=save_every_steps,
         save_epoch_checkpoints=False,
         resume=resume,
-        max_steps=target_steps,
+        max_steps=resolved_target_steps,
         schedule_total_steps=full_schedule_steps,
         partition=partition,
     )
@@ -1582,15 +2176,48 @@ def run_stabilizer_pilot(
         device=resolved_device,
     )
     summary = result.summary
+    path_metrics = compute_alpha_path_metrics(
+        result.alpha_snapshots,
+        freeze_steps=gate_freeze_steps,
+    )
+    final_gate_grad_stats: dict[str, Any] | None = None
+    if measure_final_gate_grad_cos and isinstance(resolved_model, LoopedOLMo2) and pilot_examples:
+        pad_id = int(
+            getattr(resolved_tokenizer, "pad_token_id", None)
+            or getattr(getattr(resolved_model, "config", None), "pad_token_id", None)
+            or 0
+        )
+        final_gate_grad_stats = measure_gate_grad_coherence(
+            resolved_model,
+            pilot_examples,
+            pad_token_id=pad_id,
+            max_seq_len=max_seq_len,
+            micro_batch_size=micro_batch_size,
+            grad_accum_steps=grad_accum_steps,
+            device=resolved_device,
+            bf16=bf16,
+            pad_to_multiple_of=cfg.pad_to_multiple_of,
+            num_loops=3,
+            num_draws=num_grad_draws,
+            seed=seed,
+        )
+
     gate_report = evaluate_pilot_gates(
         final_val_metrics=cast(dict[str, Any], summary["final_val_metrics"]),
         grad_norms=result.grad_norms,
         warmup_steps=result.warmup_steps,
         had_non_finite=bool(summary["had_non_finite"]),
+        init_gate_a=init_gate_a,
+        gate_freeze_steps=gate_freeze_steps,
+        gate_ramp_steps=gate_ramp_steps,
+        gate_lr_peak=lr_gate_a,
+        alpha_path_metrics=path_metrics,
+        final_gate_grad_stats=final_gate_grad_stats,
     )
     report: dict[str, Any] = {
-        "target_steps": target_steps,
+        "target_steps": resolved_target_steps,
         "data_fraction": data_fraction,
+        "val_every_steps": val_every_steps,
         "pilot_examples": len(pilot_examples),
         "full_train_examples": len(full_train_examples),
         "full_schedule_steps": full_schedule_steps,
@@ -1599,4 +2226,348 @@ def run_stabilizer_pilot(
         "train_summary_path": str(output_dir / TRAIN_SUMMARY_FILENAME),
     }
     atomic_write_json(report, output_dir / PILOT_REPORT_FILENAME)
+    return report
+
+
+def probe_gate_init(
+    *,
+    output_path: Path,
+    train_parquet: Path,
+    val_parquet: Path,
+    model_id_or_path: str = BASE_1B_ID,
+    init_gate_as: Sequence[float] = PROBE_DEFAULT_INIT_GATE_AS,
+    probe_ks: Sequence[int] = (2, 3),
+    num_grad_draws: int = PROBE_NUM_GRAD_DRAWS,
+    seed: int = STAGE4_PRIMARY_SEED,
+    max_seq_len: int = STAGE4_MAX_SEQ_LEN,
+    micro_batch_size: int = STAGE4_MICRO_BATCH_SIZE,
+    grad_accum_steps: int = STAGE4_GRAD_ACCUM_STEPS,
+    bf16: bool = True,
+    gradient_checkpointing: bool = True,
+    val_max_items: int = 0,
+    delta_ratio_max_items: int = 32,
+    partition: LoopPartition | None = None,
+    model: LoopedOLMo2 | None = None,
+    tokenizer: Any | None = None,
+    device: torch.device | None = None,
+) -> dict[str, Any]:
+    """Read-only step-0 probe sweeping `a_init` across `k=1..3` losses, kicks, and 4-draw grads."""
+    resolved_device = (
+        device
+        if device is not None
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    resolved_tokenizer = (
+        tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(model_id_or_path)
+    )
+    train_examples, _ = load_stage4_examples(
+        train_parquet,
+        model_type="m5",
+        max_seq_len=max_seq_len,
+        tokenizer=resolved_tokenizer,
+    )
+    val_examples, _ = load_stage4_examples(
+        val_parquet,
+        model_type="m5",
+        max_seq_len=max_seq_len,
+        tokenizer=resolved_tokenizer,
+    )
+    if val_max_items > 0 and len(val_examples) > val_max_items:
+        rng = random.Random(seed)
+        val_copy = list(val_examples)
+        rng.shuffle(val_copy)
+        val_examples = val_copy[:val_max_items]
+
+    if model is not None:
+        resolved_model = model
+    else:
+        base_model = Olmo2ForCausalLM.from_pretrained(model_id_or_path, dtype=torch.float32)
+        base_model.config.use_cache = False
+        resolved_model = LoopedOLMo2(
+            base_model,
+            partition=partition,
+            loop_gradient_checkpointing=gradient_checkpointing,
+        )
+    nn.Module.to(resolved_model, device=resolved_device)
+
+    pad_id = int(
+        getattr(resolved_tokenizer, "pad_token_id", None)
+        or getattr(getattr(resolved_model, "config", None), "pad_token_id", None)
+        or 0
+    )
+    orig_gate_a = resolved_model.loop_gate_a.detach().clone()
+    orig_beta = resolved_model.prelude_anchor_beta.detach().clone()
+    orig_step = resolved_model.refinement_step_emb.detach().clone()
+
+    draws = _build_effective_batch_draws(
+        train_examples,
+        num_draws=num_grad_draws,
+        micro_batch_size=micro_batch_size,
+        grad_accum_steps=grad_accum_steps,
+        seed=seed + 13_337,
+    )
+    delta_subset = val_examples[: min(len(val_examples), max(1, delta_ratio_max_items))]
+    ks_tuple = tuple(sorted({int(k) for k in probe_ks if int(k) >= 2}))
+    max_probe_k = max(ks_tuple) if ks_tuple else 3
+
+    try:
+        with torch.no_grad():
+            resolved_model.loop_gate_a.zero_()
+            resolved_model.prelude_anchor_beta.zero_()
+            resolved_model.refinement_step_emb.zero_()
+
+        # 1. Baseline k=1 val loss and k=1 Core gradients (invariant across a_init)
+        k1_val_metrics = evaluate_val_losses(
+            resolved_model,
+            val_examples,
+            pad_token_id=pad_id,
+            max_seq_len=max_seq_len,
+            batch_size=micro_batch_size,
+            device=resolved_device,
+            bf16=bf16,
+            eval_ks=(1,),
+        )
+        val_loss_k1 = float(k1_val_metrics["val_loss_k1"])
+
+        resolved_model.train()
+        k1_core_grads: list[torch.Tensor] = []
+        k1_core_norms: list[float] = []
+        k1_total_grad_norms: list[float] = []
+        for window in draws:
+            res_k1 = _accumulate_draw_gradients(
+                resolved_model,
+                window,
+                num_loops=1,
+                pad_token_id=pad_id,
+                max_seq_len=max_seq_len,
+                device=resolved_device,
+                bf16=bf16,
+                capture_core_grad=True,
+            )
+            cg = cast(torch.Tensor, res_k1["core_grad"])
+            k1_core_grads.append(cg)
+            k1_core_norms.append(float(cg.float().norm().item()))
+            k1_total_grad_norms.append(float(res_k1["total_grad_norm"]))
+
+        # 2. Sweep each candidate init_gate_a
+        results_by_a: list[dict[str, Any]] = []
+        for a_val in init_gate_as:
+            a_f = float(a_val)
+            alpha_f = math.tanh(a_f)
+            with torch.no_grad():
+                resolved_model.loop_gate_a.fill_(a_f)
+
+            # 2a. Val losses at k in ks_tuple
+            val_m = evaluate_val_losses(
+                resolved_model,
+                val_examples,
+                pad_token_id=pad_id,
+                max_seq_len=max_seq_len,
+                batch_size=micro_batch_size,
+                device=resolved_device,
+                bf16=bf16,
+                eval_ks=ks_tuple,
+            )
+            val_by_k: dict[int, float] = {1: val_loss_k1}
+            for k in ks_tuple:
+                val_by_k[k] = float(val_m.get(f"val_loss_k{k}", float("nan")))
+
+            # 2b. Residual delta ratio & effective kick on Passes 2..max_probe_k
+            resolved_model.eval()
+            delta_sums: dict[int, float] = defaultdict(float)
+            kick_sums: dict[int, float] = defaultdict(float)
+            delta_batches = 0
+            with torch.no_grad():
+                for start in range(0, len(delta_subset), micro_batch_size):
+                    batch = delta_subset[start : start + micro_batch_size]
+                    in_ids, attn_m, pos_ids, _ = collate_stage4_batch(
+                        batch,
+                        pad_token_id=pad_id,
+                        max_seq_len=max_seq_len,
+                        device=resolved_device,
+                    )
+                    with _autocast_context(resolved_device, bf16):
+                        ratios = resolved_model.measure_loop_delta_ratios(
+                            input_ids=in_ids,
+                            attention_mask=attn_m,
+                            position_ids=pos_ids,
+                            num_loops=max_probe_k,
+                        )
+                    for pass_idx, (d_ratio, eff_kick) in ratios.items():
+                        delta_sums[pass_idx] += d_ratio
+                        kick_sums[pass_idx] += eff_kick
+                    delta_batches += 1
+
+            pass_perturbation: dict[str, dict[str, float]] = {}
+            for pass_idx in range(2, max_probe_k + 1):
+                denom = float(max(1, delta_batches))
+                pass_perturbation[f"pass_{pass_idx}"] = {
+                    "delta_ratio": delta_sums[pass_idx] / denom,
+                    "effective_kick": kick_sums[pass_idx] / denom,
+                }
+
+            # 2c. 4-draw gradient diagnostics at each k in ks_tuple
+            resolved_model.train()
+            per_k_grads: dict[str, dict[str, Any]] = {}
+            for k in ks_tuple:
+                gate_grads: list[torch.Tensor] = []
+                core_diffs: list[torch.Tensor] = []
+                shift_ratios: list[float] = []
+                cos_to_k1: list[float] = []
+                beta_norms: list[float] = []
+                step_norms: list[float] = []
+                total_norms: list[float] = []
+
+                for draw_idx, window in enumerate(draws):
+                    res_k = _accumulate_draw_gradients(
+                        resolved_model,
+                        window,
+                        num_loops=k,
+                        pad_token_id=pad_id,
+                        max_seq_len=max_seq_len,
+                        device=resolved_device,
+                        bf16=bf16,
+                        capture_core_grad=True,
+                    )
+                    gate_grads.append(cast(torch.Tensor, res_k["gate_grad"]))
+                    beta_norms.append(float(res_k["beta_grad_norm"]))
+                    step_norms.append(float(res_k["step_emb_grad_norm"]))
+                    total_norms.append(float(res_k["total_grad_norm"]))
+
+                    cg_k = cast(torch.Tensor, res_k["core_grad"]).float()
+                    cg_1 = k1_core_grads[draw_idx].float()
+                    diff = cg_k - cg_1
+                    norm_1 = max(1e-12, k1_core_norms[draw_idx])
+                    norm_k = max(1e-12, float(cg_k.norm().item()))
+                    shift_ratios.append(float(diff.norm().item() / norm_1))
+                    cos_to_k1.append(float(torch.dot(cg_k, cg_1).item() / (norm_k * norm_1)))
+                    core_diffs.append(
+                        diff.to(
+                            dtype=torch.bfloat16
+                            if resolved_device.type == "cuda"
+                            else torch.float32
+                        )
+                    )
+
+                n_draws_actual = max(1, len(gate_grads))
+                per_k_grads[f"k{k}"] = {
+                    "val_loss": val_by_k[k],
+                    "val_gap_vs_k1": val_by_k[k] - val_loss_k1,
+                    "gate_grad_cos": _pairwise_cosine_mean(gate_grads),
+                    "gate_grad_mean": float(
+                        sum(float(g.mean().item()) for g in gate_grads) / n_draws_actual
+                    ),
+                    "gate_grad_std": float(
+                        sum(float(g.std().item()) for g in gate_grads) / n_draws_actual
+                    ),
+                    "gate_grad_norm": float(
+                        sum(float(g.norm().item()) for g in gate_grads) / n_draws_actual
+                    ),
+                    "gate_grad_frac_pos": float(
+                        sum(float((g > 0.0).float().mean().item()) for g in gate_grads)
+                        / n_draws_actual
+                    ),
+                    "gate_grad_frac_neg": float(
+                        sum(float((g < 0.0).float().mean().item()) for g in gate_grads)
+                        / n_draws_actual
+                    ),
+                    "core_grad_shift_ratio": float(sum(shift_ratios) / n_draws_actual),
+                    "core_grad_cos_to_k1": float(sum(cos_to_k1) / n_draws_actual),
+                    "core_diff_cross_batch_cos": _pairwise_cosine_mean(core_diffs),
+                    "beta_grad_norm": float(sum(beta_norms) / n_draws_actual),
+                    "step_emb_grad_norm": float(sum(step_norms) / n_draws_actual),
+                    "total_grad_norm": float(sum(total_norms) / n_draws_actual),
+                }
+
+            loss_seq = [val_by_k[1]] + [val_by_k[k] for k in ks_tuple]
+            all_finite = all(math.isfinite(x) for x in loss_seq) and all(
+                math.isfinite(float(per_k_grads[f"k{k}"]["total_grad_norm"])) for k in ks_tuple
+            )
+            monotone_nondecreasing = all_finite and all(
+                loss_seq[i] <= loss_seq[i + 1] + 1e-12 for i in range(len(loss_seq) - 1)
+            )
+            max_kick = max(
+                (v["effective_kick"] for v in pass_perturbation.values()),
+                default=0.0,
+            )
+            k3_stats = per_k_grads.get("k3") or per_k_grads.get(f"k{max_probe_k}", {})
+            qualifies = (
+                a_f > 0.0
+                and all_finite
+                and max_kick <= PROBE_MAX_EFFECTIVE_KICK
+                and float(k3_stats.get("core_grad_shift_ratio", 0.0)) >= PROBE_MIN_CORE_GRAD_SHIFT
+                and (k3_stats.get("core_diff_cross_batch_cos") or 0.0) > 0.0
+                and (k3_stats.get("gate_grad_cos") or 0.0) > 0.0
+                and float(k3_stats.get("total_grad_norm", float("inf"))) <= PILOT_MAX_GRAD_NORM_ABS
+            )
+
+            row_entry: dict[str, Any] = {
+                "init_gate_a": a_f,
+                "alpha_init": alpha_f,
+                "val_loss_k1": val_loss_k1,
+                "val_loss_k2": val_by_k.get(2),
+                "val_loss_k3": val_by_k.get(3),
+                "val_gap_k2_vs_k1": (val_by_k[2] - val_loss_k1) if 2 in val_by_k else None,
+                "val_gap_k3_vs_k1": (val_by_k[3] - val_loss_k1) if 3 in val_by_k else None,
+                "monotone_nondecreasing": monotone_nondecreasing,
+                "all_finite": all_finite,
+                "max_effective_kick": max_kick,
+                "pass_perturbation": pass_perturbation,
+                "per_k": per_k_grads,
+                "qualifies": qualifies,
+            }
+            results_by_a.append(row_entry)
+            print(
+                f"[probe] a={a_f:.3f} (alpha={alpha_f:.4f}) "
+                f"val_k1={val_loss_k1:.4f} k2={val_by_k.get(2)} k3={val_by_k.get(3)} "
+                f"max_kick={max_kick:.3f} "
+                f"core_shift_k3={k3_stats.get('core_grad_shift_ratio')} "
+                f"core_cos_k3={k3_stats.get('core_diff_cross_batch_cos')} "
+                f"gate_cos_k3={k3_stats.get('gate_grad_cos')} qualifies={qualifies}",
+                flush=True,
+            )
+    finally:
+        with torch.no_grad():
+            resolved_model.loop_gate_a.copy_(orig_gate_a)
+            resolved_model.prelude_anchor_beta.copy_(orig_beta)
+            resolved_model.refinement_step_emb.copy_(orig_step)
+        resolved_model.zero_grad(set_to_none=True)
+
+    qualifying = [r for r in results_by_a if r["qualifies"]]
+    qualifying.sort(key=lambda r: float(r["init_gate_a"]))
+    best = qualifying[0] if qualifying else None
+    suggested_lr_gate_a = STAGE4_LR_GATE_A
+    if best is not None:
+        best_k3 = best["per_k"].get("k3") or best["per_k"].get(f"k{max_probe_k}", {})
+        g_cos = best_k3.get("gate_grad_cos") or 0.0
+        g_mean = best_k3.get("gate_grad_mean") or 0.0
+        if g_cos >= 0.30 and g_mean > 0.0:
+            suggested_lr_gate_a = 1e-3
+
+    report: dict[str, Any] = {
+        "model_id_or_path": model_id_or_path,
+        "seed": seed,
+        "num_val_examples": len(val_examples),
+        "num_delta_ratio_examples": len(delta_subset),
+        "num_grad_draws": num_grad_draws,
+        "micro_batch_size": micro_batch_size,
+        "grad_accum_steps": grad_accum_steps,
+        "val_loss_k1": val_loss_k1,
+        "k1_mean_total_grad_norm": float(
+            sum(k1_total_grad_norms) / max(1, len(k1_total_grad_norms))
+        ),
+        "selection_criteria": {
+            "min_core_grad_shift_ratio": PROBE_MIN_CORE_GRAD_SHIFT,
+            "max_effective_kick": PROBE_MAX_EFFECTIVE_KICK,
+            "require_core_diff_cross_batch_cos_gt_0": True,
+            "require_gate_grad_cos_gt_0": True,
+            "max_grad_norm_abs": PILOT_MAX_GRAD_NORM_ABS,
+            "pick_rule": "smallest qualifying a_init > 0",
+        },
+        "recommended_init_gate_a": best["init_gate_a"] if best is not None else None,
+        "suggested_lr_gate_a": suggested_lr_gate_a if best is not None else None,
+        "results": results_by_a,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(report, output_path)
     return report

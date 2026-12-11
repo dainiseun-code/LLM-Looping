@@ -63,15 +63,35 @@ STAGE4_PRIMARY_SEED = 42
 STAGE4_SECOND_SEED = 137
 STAGE4_LOG_EVERY_STEPS = 10
 STAGE4_VAL_EVERY_EPOCHS = 0.5
+STAGE4_VAL_EVERY_STEPS = 0  # 0 = disabled (full runs use 0.5-epoch val cadence)
+STAGE4_INIT_GATE_A = 0.0  # safe default; trainer pre-opens only when explicitly configured
+STAGE4_GATE_FREEZE_STEPS = 0  # safe default; 0 = unfrozen from step 0
+STAGE4_GATE_RAMP_STEPS = 25  # linear ramp steps after gate unfreeze
 
 # Milestone 3.5 M5 stabilizer pilot gate thresholds (docs/implementation-plan.md §3D)
 PILOT_TARGET_STEPS = 150
-PILOT_DATA_FRACTION = 0.15
+PILOT_PREOPEN_TARGET_STEPS = 300  # 150 frozen / 150 unfrozen when init_gate_a != 0.0
+PILOT_DATA_FRACTION = 1.0  # 100% data avoids 15%-subset Epoch-3 memorization at peak LR
+PILOT_VAL_EVERY_STEPS = 25  # 12 val points across 300 steps (6 across 150 steps)
 PILOT_MIN_MEAN_ABS_ALPHA = 0.02
 PILOT_MIN_MAX_ABS_ALPHA = 0.05
 PILOT_MIN_VAL_LOSS_GAIN = 0.01
 PILOT_MAX_GRAD_NORM_ABS = 50.0
 PILOT_MAX_GRAD_NORM_SPIKE_MULT = 10.0
+# Calibrated via 200-trial pure-noise AdamW null (betas=(0.9, 0.95), d=2048):
+# K=6 (150 unfrozen, val=25): p50=0.4873, p99=0.5013, max=0.5095
+# K=4 (100 unfrozen, val=25): p50=0.5873, p99=0.6048, max=0.6076
+PILOT_MIN_ALPHA_PATH_EFFICIENCY = 0.65
+PILOT_ALPHA_ACTIVE_PATH_EPS = 1e-4
+PILOT_MIN_FRAC_ACTIVE_CHANNELS = 0.50
+PILOT_MIN_ALPHA_RETENTION_RATIO = 0.50
+PILOT_INCREMENT_COS_DELTA_STEPS = 50
+
+# Step-0 gate-init probe defaults (read-only diagnostic on pretrained OLMo-2-1B)
+PROBE_DEFAULT_INIT_GATE_AS: tuple[float, ...] = (0.0, 0.02, 0.05, 0.10, 0.15, 0.25)
+PROBE_NUM_GRAD_DRAWS = 4
+PROBE_MIN_CORE_GRAD_SHIFT = 0.15
+PROBE_MAX_EFFECTIVE_KICK = 0.50
 
 # Locked dataset provenance (no silent fallbacks)
 BBH_DATASET_REPO = "maveriq/bigbenchhard"

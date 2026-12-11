@@ -15,12 +15,17 @@ from llm_looping.config import (
     M1_TEACHER_ID,
     MAX_NEW_TOKENS,
     PILOT_DATA_FRACTION,
-    PILOT_TARGET_STEPS,
+    PILOT_VAL_EVERY_STEPS,
+    PROBE_DEFAULT_INIT_GATE_AS,
+    PROBE_NUM_GRAD_DRAWS,
     STAGE2_BGQA_CELL_CAP,
     STAGE2_DEPTH3_MAX_RETRIES,
     STAGE2_TABFACT_CLASS_CAP,
     STAGE2_TABFACT_MAX_PER_TABLE,
+    STAGE4_GATE_FREEZE_STEPS,
+    STAGE4_GATE_RAMP_STEPS,
     STAGE4_GRAD_ACCUM_STEPS,
+    STAGE4_INIT_GATE_A,
     STAGE4_LOG_EVERY_STEPS,
     STAGE4_LR_ANCHOR_STEP,
     STAGE4_LR_BACKBONE,
@@ -31,6 +36,7 @@ from llm_looping.config import (
     STAGE4_MIN_LR_RATIO,
     STAGE4_NUM_EPOCHS,
     STAGE4_PRIMARY_SEED,
+    STAGE4_VAL_EVERY_STEPS,
     STAGE4_WARMUP_RATIO,
     STAGE4_WEIGHT_DECAY,
 )
@@ -45,6 +51,7 @@ from llm_looping.eval.runner import (
 )
 from llm_looping.train.trainer import (
     TrainingConfig,
+    probe_gate_init,
     run_stabilizer_pilot,
     run_training,
 )
@@ -267,6 +274,67 @@ def prep_neutral(
     typer.echo(json.dumps(summary, indent=2))
 
 
+@app.command("probe-gate-init")
+def probe_gate_init_cmd(
+    output_path: Annotated[
+        Path, typer.Option(..., help="Output JSON path for probe_gate_init.json")
+    ],
+    train_parquet: Annotated[
+        Path, typer.Option(..., help="Path to verified stage2_cot_train.parquet")
+    ],
+    val_parquet: Annotated[Path, typer.Option(..., help="Path to verified stage2_cot_val.parquet")],
+    model_id: Annotated[str, typer.Option(help="Base student HF model ID or path")] = BASE_1B_ID,
+    init_gate_as: Annotated[
+        str,
+        typer.Option(help="Comma-separated candidate a_init values to sweep"),
+    ] = ",".join(str(x) for x in PROBE_DEFAULT_INIT_GATE_AS),
+    num_grad_draws: Annotated[
+        int, typer.Option(help="Independent effective-batch gradient draws per (a_init, k)")
+    ] = PROBE_NUM_GRAD_DRAWS,
+    seed: Annotated[int, typer.Option(help="Random seed")] = STAGE4_PRIMARY_SEED,
+    max_seq_len: Annotated[int, typer.Option(help="Max sequence length")] = STAGE4_MAX_SEQ_LEN,
+    micro_batch_size: Annotated[
+        int, typer.Option(help="Per-step micro-batch size")
+    ] = STAGE4_MICRO_BATCH_SIZE,
+    grad_accum_steps: Annotated[
+        int, typer.Option(help="Gradient accumulation steps (matches training)")
+    ] = STAGE4_GRAD_ACCUM_STEPS,
+    bf16: Annotated[
+        bool, typer.Option("--bf16/--no-bf16", help="Use bf16 autocast on CUDA")
+    ] = True,
+    gradient_checkpointing: Annotated[
+        bool,
+        typer.Option(
+            "--gradient-checkpointing/--no-gradient-checkpointing",
+            help="Enable per-loop gradient checkpointing",
+        ),
+    ] = True,
+    val_max_items: Annotated[
+        int, typer.Option(help="Optional cap on val items (0 = evaluate all val items)")
+    ] = 0,
+) -> None:
+    """Run read-only step-0 gate-init probe sweeping a_init across k=1..3 losses, kicks & grads."""
+    parsed_as = tuple(float(tok.strip()) for tok in init_gate_as.split(",") if tok.strip())
+    if not parsed_as:
+        raise typer.BadParameter("--init-gate-as must contain at least one numeric value.")
+    report = probe_gate_init(
+        output_path=output_path,
+        train_parquet=train_parquet,
+        val_parquet=val_parquet,
+        model_id_or_path=model_id,
+        init_gate_as=parsed_as,
+        num_grad_draws=num_grad_draws,
+        seed=seed,
+        max_seq_len=max_seq_len,
+        micro_batch_size=micro_batch_size,
+        grad_accum_steps=grad_accum_steps,
+        bf16=bf16,
+        gradient_checkpointing=gradient_checkpointing,
+        val_max_items=val_max_items,
+    )
+    typer.echo(json.dumps(report, indent=2))
+
+
 @app.command("pilot")
 def pilot(
     output_dir: Annotated[
@@ -283,10 +351,11 @@ def pilot(
     model_id: Annotated[str, typer.Option(help="Base student HF model ID or path")] = BASE_1B_ID,
     seed: Annotated[int, typer.Option(help="Random seed")] = STAGE4_PRIMARY_SEED,
     target_steps: Annotated[
-        int, typer.Option(help="Target optimizer steps (150 default; 300 if extending)")
-    ] = PILOT_TARGET_STEPS,
+        int | None,
+        typer.Option(help="Target optimizer steps (default: 300 if init_gate_a!=0 else 150)"),
+    ] = None,
     data_fraction: Annotated[
-        float, typer.Option(help="Stratified subset fraction for pilot")
+        float, typer.Option(help="Stratified subset fraction for pilot (default: 1.0 = full train)")
     ] = PILOT_DATA_FRACTION,
     max_seq_len: Annotated[int, typer.Option(help="Max sequence length")] = STAGE4_MAX_SEQ_LEN,
     micro_batch_size: Annotated[
@@ -295,6 +364,19 @@ def pilot(
     grad_accum_steps: Annotated[
         int, typer.Option(help="Gradient accumulation steps")
     ] = STAGE4_GRAD_ACCUM_STEPS,
+    lr_gate_a: Annotated[float, typer.Option(help="Loop gate `a` peak LR")] = STAGE4_LR_GATE_A,
+    init_gate_a: Annotated[
+        float, typer.Option(help="Trainer-side pre-open value for loop_gate_a (0.0 = default)")
+    ] = STAGE4_INIT_GATE_A,
+    gate_freeze_steps: Annotated[
+        int, typer.Option(help="Optimizer steps to freeze loop_gate_a before unfreezing")
+    ] = STAGE4_GATE_FREEZE_STEPS,
+    gate_ramp_steps: Annotated[
+        int, typer.Option(help="Linear ramp steps for loop_gate_a after unfreeze")
+    ] = STAGE4_GATE_RAMP_STEPS,
+    val_every_steps: Annotated[
+        int, typer.Option(help="Steps between pilot validations (0 = epoch-fraction cadence)")
+    ] = PILOT_VAL_EVERY_STEPS,
     bf16: Annotated[
         bool, typer.Option("--bf16/--no-bf16", help="Use bf16 autocast on CUDA")
     ] = True,
@@ -322,8 +404,15 @@ def pilot(
         bool,
         typer.Option("--resume/--no-resume", help="Resume from output_dir/latest if present"),
     ] = True,
+    measure_final_gate_grad_cos: Annotated[
+        bool,
+        typer.Option(
+            "--measure-final-gate-grad-cos/--no-measure-final-gate-grad-cos",
+            help="Measure 4-draw final k=3 gate_grad_cos diagnostic",
+        ),
+    ] = True,
 ) -> None:
-    """Run Milestone 3.5 ~150-step M5 stabilizer pilot and print the 4-gate report."""
+    """Run Milestone 3.5 M5 stabilizer pilot and print the pass-gate report."""
     report = run_stabilizer_pilot(
         output_dir=output_dir,
         train_parquet=train_parquet,
@@ -336,12 +425,18 @@ def pilot(
         max_seq_len=max_seq_len,
         micro_batch_size=micro_batch_size,
         grad_accum_steps=grad_accum_steps,
+        lr_gate_a=lr_gate_a,
+        init_gate_a=init_gate_a,
+        gate_freeze_steps=gate_freeze_steps,
+        gate_ramp_steps=gate_ramp_steps,
+        val_every_steps=val_every_steps,
         bf16=bf16,
         use_8bit_adam=use_8bit_adam,
         gradient_checkpointing=gradient_checkpointing,
         log_every_steps=log_every_steps,
         save_every_steps=save_every_steps,
         resume=resume,
+        measure_final_gate_grad_cos=measure_final_gate_grad_cos,
     )
     typer.echo(json.dumps(report, indent=2))
 
@@ -395,6 +490,18 @@ def train(
     max_grad_norm: Annotated[
         float, typer.Option(help="Gradient clipping norm")
     ] = STAGE4_MAX_GRAD_NORM,
+    init_gate_a: Annotated[
+        float, typer.Option(help="Trainer-side pre-open value for loop_gate_a (looped only)")
+    ] = STAGE4_INIT_GATE_A,
+    gate_freeze_steps: Annotated[
+        int, typer.Option(help="Steps to freeze loop_gate_a before unfreezing (looped only)")
+    ] = STAGE4_GATE_FREEZE_STEPS,
+    gate_ramp_steps: Annotated[
+        int, typer.Option(help="Linear ramp steps for loop_gate_a after unfreeze")
+    ] = STAGE4_GATE_RAMP_STEPS,
+    val_every_steps: Annotated[
+        int, typer.Option(help="Steps between validations (0 = 0.5-epoch cadence)")
+    ] = STAGE4_VAL_EVERY_STEPS,
     bf16: Annotated[
         bool, typer.Option("--bf16/--no-bf16", help="Use bf16 autocast on CUDA")
     ] = True,
@@ -458,6 +565,10 @@ def train(
         warmup_ratio=warmup_ratio,
         min_lr_ratio=min_lr_ratio,
         max_grad_norm=max_grad_norm,
+        init_gate_a=init_gate_a,
+        gate_freeze_steps=gate_freeze_steps,
+        gate_ramp_steps=gate_ramp_steps,
+        val_every_steps=val_every_steps,
         bf16=bf16,
         use_8bit_adam=use_8bit_adam,
         gradient_checkpointing=gradient_checkpointing,

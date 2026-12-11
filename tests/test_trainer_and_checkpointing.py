@@ -39,19 +39,24 @@ from llm_looping.train.checkpointing import (
 )
 from llm_looping.train.trainer import (
     PILOT_REPORT_FILENAME,
+    PROBE_REPORT_FILENAME,
     TRAIN_SUMMARY_FILENAME,
     TrainingConfig,
     _forward_model,
     build_optimizer,
     build_optimizer_param_groups,
     build_warmup_cosine_scheduler,
+    compute_alpha_delta_rms,
+    compute_alpha_path_metrics,
     compute_chunked_supervised_loss,
     compute_supervised_loss,
     compute_warmup_cosine_scale,
     enable_backbone_checkpointing,
     evaluate_dev_exact_match,
     evaluate_pilot_gates,
+    gate_lr_scale,
     load_stage4_examples,
+    probe_gate_init,
     run_stabilizer_pilot,
     run_training,
 )
@@ -1181,3 +1186,413 @@ def test_chunked_supervised_lm_head_loss_exact_grad_parity_and_never_projects_pr
     all_masked = torch.full((2, 6), -100, dtype=torch.long)
     z_loss, z_val, z_cnt = compute_chunked_supervised_loss(h_dummy, all_masked, base_opt.lm_head)
     assert z_cnt == 0 and z_val == 0.0 and torch.isfinite(z_loss)
+
+
+def test_per_group_gate_freeze_schedule_and_assertions() -> None:
+    """Verify per-group LambdaLR freeze -> ramp -> cosine schedule and group-name assertions."""
+    # When freeze_steps=0, gate_lr_scale reduces identically to compute_warmup_cosine_scale
+    for s in (0, 1, 10, 52, 53, 200, 1058):
+        assert gate_lr_scale(s, freeze_steps=0, ramp_steps=25, total_steps=1059) == pytest.approx(
+            compute_warmup_cosine_scale(s, total_steps=1059), abs=1e-12
+        )
+
+    # With freeze_steps=10, ramp_steps=4, total_steps=100
+    for s in range(10):
+        assert gate_lr_scale(s, freeze_steps=10, ramp_steps=4, total_steps=100) == 0.0
+    assert gate_lr_scale(10, freeze_steps=10, ramp_steps=4, total_steps=100) == pytest.approx(0.25)
+    assert gate_lr_scale(13, freeze_steps=10, ramp_steps=4, total_steps=100) == pytest.approx(1.0)
+    assert gate_lr_scale(99, freeze_steps=10, ramp_steps=4, total_steps=100) == pytest.approx(0.10)
+
+    base, looped = _make_tiny_looped(seed=101)
+    opt_looped = build_optimizer(looped, lr_gate_a=1e-3, use_8bit_adam=False)
+    sched = build_warmup_cosine_scheduler(
+        opt_looped,
+        total_steps=40,
+        gate_freeze_steps=4,
+        gate_ramp_steps=2,
+        expect_gate_group=True,
+    )
+    gate_group = next(g for g in opt_looped.param_groups if g["group_name"] == "gate_a")
+    bb_group = next(g for g in opt_looped.param_groups if g["group_name"] == "backbone_decay")
+
+    # Steps 0..3: gate LR is strictly 0.0 while backbone warms up > 0
+    for _ in range(4):
+        assert gate_group["lr"] == 0.0
+        assert bb_group["lr"] > 0.0
+        opt_looped.step()
+        sched.step()
+    # Step 4 (first ramp step): gate LR = 0.5 * 1e-3; Step 5: 1.0 * 1e-3
+    assert gate_group["lr"] == pytest.approx(5e-4, rel=1e-6)
+    opt_looped.step()
+    sched.step()
+    assert gate_group["lr"] == pytest.approx(1e-3, rel=1e-6)
+
+    # Group assertion catches missing gate_a on M3 when expect_gate_group=True
+    opt_m3 = build_optimizer(base, use_8bit_adam=False)
+    with pytest.raises(ValueError, match="Expected gate_a param group=True"):
+        build_warmup_cosine_scheduler(opt_m3, total_steps=10, expect_gate_group=True)
+
+
+def test_preopen_freeze_unfreeze_resume_guards_and_m3_rejection(tmp_path: Path) -> None:
+    """Verify fresh pre-open, freeze immutability, unfreeze movement, resume guards, and M3."""
+    tok = _WordHashTokenizer()
+    paths = _write_synthetic_stage2_parquets(tmp_path, tok, n_train=16, n_val=4)
+
+    # 1. M3 must reject init_gate_a != 0 or gate_freeze_steps > 0
+    base_m3, _ = _make_tiny_looped(seed=103)
+    with pytest.raises(ValueError, match="only supported for looped models"):
+        run_training(
+            TrainingConfig(
+                model_type="m3",
+                output_dir=tmp_path / "m3_bad",
+                train_parquet=paths["cot_train"],
+                val_parquet=paths["cot_val"],
+                num_epochs=1,
+                max_steps=2,
+                max_seq_len=64,
+                micro_batch_size=2,
+                grad_accum_steps=2,
+                init_gate_a=0.10,
+                bf16=False,
+                use_8bit_adam=False,
+                gradient_checkpointing=False,
+                resume=False,
+            ),
+            model=base_m3,
+            tokenizer=tok,
+            device=torch.device("cpu"),
+        )
+
+    # 2. Fresh M5 run with init_gate_a=0.15, gate_freeze_steps=2, stop at step 2 -> a unchanged!
+    _, model_a = _make_tiny_looped(seed=107)
+    assert model_a.loop_gate_a.abs().max().item() == 0.0  # constructor stays strictly zero!
+    run_dir = tmp_path / "m5_preopen"
+    summary1 = run_training(
+        TrainingConfig(
+            model_type="m5",
+            output_dir=run_dir,
+            train_parquet=paths["cot_train"],
+            val_parquet=paths["cot_val"],
+            seed=42,
+            num_epochs=3,
+            max_steps=2,
+            schedule_total_steps=20,
+            max_seq_len=64,
+            micro_batch_size=2,
+            grad_accum_steps=2,
+            lr_gate_a=1e-2,
+            init_gate_a=0.15,
+            gate_freeze_steps=2,
+            gate_ramp_steps=2,
+            val_every_steps=1,
+            bf16=False,
+            use_8bit_adam=False,
+            gradient_checkpointing=False,
+            log_every_steps=1,
+            save_every_steps=2,
+            save_epoch_checkpoints=False,
+            resume=False,
+        ),
+        model=model_a,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    assert summary1["global_step"] == 2
+    assert summary1["init_gate_a"] == pytest.approx(0.15)
+    assert summary1["gate_freeze_steps"] == 2
+    assert summary1["gate_ramp_steps"] == 2
+    assert summary1["gate_lr_peak"] == pytest.approx(1e-2)
+    # Gate stayed strictly pinned at 0.15 during both frozen steps
+    assert torch.allclose(model_a.loop_gate_a.detach(), torch.full_like(model_a.loop_gate_a, 0.15))
+
+    recs_phase1 = MetricsLogger(run_dir / TRAIN_METRICS_FILENAME).read_all()
+    train_p1 = [r for r in recs_phase1 if r["record_type"] == "train"]
+    assert all(r["alpha_frozen"] is True for r in train_p1)
+    assert all(r["lr_gate_a"] == 0.0 for r in train_p1)
+    assert all(r["alpha_delta_rms"] == pytest.approx(0.0, abs=1e-7) for r in train_p1)
+
+    # 3. Resume guard rejects mismatched init_gate_a or gate_freeze_steps
+    _, model_bad = _make_tiny_looped(seed=107)
+    with pytest.raises(ValueError, match="init_gate_a"):
+        run_training(
+            TrainingConfig(
+                model_type="m5",
+                output_dir=run_dir,
+                train_parquet=paths["cot_train"],
+                val_parquet=paths["cot_val"],
+                seed=42,
+                num_epochs=3,
+                max_steps=5,
+                schedule_total_steps=20,
+                max_seq_len=64,
+                micro_batch_size=2,
+                grad_accum_steps=2,
+                lr_gate_a=1e-2,
+                init_gate_a=0.20,
+                gate_freeze_steps=2,
+                gate_ramp_steps=2,
+                bf16=False,
+                use_8bit_adam=False,
+                gradient_checkpointing=False,
+                resume=True,
+            ),
+            model=model_bad,
+            tokenizer=tok,
+            device=torch.device("cpu"),
+        )
+    with pytest.raises(ValueError, match="gate_freeze_steps"):
+        run_training(
+            TrainingConfig(
+                model_type="m5",
+                output_dir=run_dir,
+                train_parquet=paths["cot_train"],
+                val_parquet=paths["cot_val"],
+                seed=42,
+                num_epochs=3,
+                max_steps=5,
+                schedule_total_steps=20,
+                max_seq_len=64,
+                micro_batch_size=2,
+                grad_accum_steps=2,
+                lr_gate_a=1e-2,
+                init_gate_a=0.15,
+                gate_freeze_steps=4,
+                gate_ramp_steps=2,
+                bf16=False,
+                use_8bit_adam=False,
+                gradient_checkpointing=False,
+                resume=True,
+            ),
+            model=model_bad,
+            tokenizer=tok,
+            device=torch.device("cpu"),
+        )
+
+    # 4. Valid resume to step 6 unfreezes a, moves it off 0.15, and preserves snapshots
+    _, model_b = _make_tiny_looped(seed=107)
+    summary2 = run_training(
+        TrainingConfig(
+            model_type="m5",
+            output_dir=run_dir,
+            train_parquet=paths["cot_train"],
+            val_parquet=paths["cot_val"],
+            seed=42,
+            num_epochs=3,
+            max_steps=6,
+            schedule_total_steps=20,
+            max_seq_len=64,
+            micro_batch_size=2,
+            grad_accum_steps=2,
+            lr_gate_a=1e-2,
+            init_gate_a=0.15,
+            gate_freeze_steps=2,
+            gate_ramp_steps=2,
+            val_every_steps=2,
+            bf16=False,
+            use_8bit_adam=False,
+            gradient_checkpointing=False,
+            log_every_steps=1,
+            save_every_steps=2,
+            save_epoch_checkpoints=False,
+            resume=True,
+        ),
+        model=model_b,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    assert summary2["global_step"] == 6
+    assert summary2["resumed_from"] is not None
+    learned_a = model_b.loop_gate_a.detach().clone()
+    assert not torch.allclose(learned_a, torch.full_like(learned_a, 0.15))
+
+    fv = summary2["final_val_metrics"]
+    for key in (
+        "mean_alpha",
+        "frac_pos_alpha",
+        "alpha_mean_abs_ratio",
+        "alpha_delta_rms",
+        "alpha_path_efficiency",
+        "frac_active_channels",
+    ):
+        assert key in fv and fv[key] is not None
+    assert fv["alpha_delta_rms"] > 0.0
+
+    # 5. Re-running at completed target_steps preserves checkpoint's learned `a` (never resets!)
+    _, model_c = _make_tiny_looped(seed=107)
+    run_training(
+        TrainingConfig(
+            model_type="m5",
+            output_dir=run_dir,
+            train_parquet=paths["cot_train"],
+            val_parquet=paths["cot_val"],
+            seed=42,
+            num_epochs=3,
+            max_steps=6,
+            schedule_total_steps=20,
+            max_seq_len=64,
+            micro_batch_size=2,
+            grad_accum_steps=2,
+            lr_gate_a=1e-2,
+            init_gate_a=0.15,
+            gate_freeze_steps=2,
+            gate_ramp_steps=2,
+            val_every_steps=2,
+            bf16=False,
+            use_8bit_adam=False,
+            gradient_checkpointing=False,
+            resume=True,
+        ),
+        model=model_c,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    assert torch.allclose(model_c.loop_gate_a.detach(), learned_a)
+
+
+def test_val_every_steps_cadence_and_path_efficiency_gates(tmp_path: Path) -> None:
+    """Verify val_every_steps cadence (including final step) and path-efficiency gate math."""
+    tok = _WordHashTokenizer()
+    paths = _write_synthetic_stage2_parquets(tmp_path, tok, n_train=20, n_val=4)
+    _, model = _make_tiny_looped(seed=109)
+
+    out_dir = tmp_path / "cadence_run"
+    run_training(
+        TrainingConfig(
+            model_type="m5",
+            output_dir=out_dir,
+            train_parquet=paths["cot_train"],
+            val_parquet=paths["cot_val"],
+            seed=42,
+            num_epochs=2,
+            max_steps=5,
+            max_seq_len=64,
+            micro_batch_size=2,
+            grad_accum_steps=2,
+            val_every_steps=2,
+            bf16=False,
+            use_8bit_adam=False,
+            gradient_checkpointing=False,
+            log_every_steps=5,
+            save_every_steps=5,
+            save_epoch_checkpoints=False,
+            resume=False,
+        ),
+        model=model,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    val_steps = [
+        r["step"]
+        for r in MetricsLogger(out_dir / TRAIN_METRICS_FILENAME).read_all()
+        if r["record_type"] == "val"
+    ]
+    assert val_steps == [2, 4, 5]
+
+    # Unit-test path efficiency: monotone drift + convergence plateau -> eff == 1.0
+    base_v = torch.full((32,), 0.10)
+    sign_v = torch.where(torch.arange(32) % 2 == 0, 1.0, -1.0)
+    monotone_snaps = [
+        (100, base_v),
+        (125, base_v + 0.02 * sign_v),
+        (150, base_v + 0.05 * sign_v),
+        (175, base_v + 0.05 * sign_v),  # converged plateau: zero late increment
+    ]
+    m_mono = compute_alpha_path_metrics(monotone_snaps, freeze_steps=100, increment_delta_steps=25)
+    assert m_mono["alpha_path_efficiency"] == pytest.approx(1.0, abs=1e-6)
+    assert m_mono["frac_active_channels"] == pytest.approx(1.0)
+    assert m_mono["num_post_unfreeze_intervals"] == 3
+
+    # Oscillatory/reversing path -> low efficiency, fails pre-open gate even if mean|a| is large
+    osc_snaps = [
+        (100, base_v),
+        (125, base_v + 0.03 * sign_v),
+        (150, base_v - 0.03 * sign_v),
+        (175, base_v + 0.03 * sign_v),
+        (200, base_v - 0.02 * sign_v),
+    ]
+    m_osc = compute_alpha_path_metrics(osc_snaps, freeze_steps=100, increment_delta_steps=50)
+    assert m_osc["alpha_path_efficiency"] < 0.25
+    assert m_osc["alpha_increment_cos"] is not None
+
+    gate_fail = evaluate_pilot_gates(
+        final_val_metrics={
+            "mean_abs_alpha": 0.10,
+            "max_abs_alpha": 0.14,
+            "val_loss_k1": 1.50,
+            "val_loss_k3": 1.47,
+        },
+        grad_norms=[1.2, 1.1, 1.0, 1.0],
+        warmup_steps=1,
+        init_gate_a=0.10,
+        gate_freeze_steps=100,
+        alpha_path_metrics=m_osc,
+    )
+    assert gate_fail["gates"]["alpha_path_efficiency_passed"] is False
+    assert gate_fail["all_gates_passed"] is False
+
+    gate_pass = evaluate_pilot_gates(
+        final_val_metrics={
+            "mean_abs_alpha": 0.10,
+            "max_abs_alpha": 0.15,
+            "val_loss_k1": 1.50,
+            "val_loss_k3": 1.47,
+        },
+        grad_norms=[1.2, 1.1, 1.0, 1.0],
+        warmup_steps=1,
+        init_gate_a=0.10,
+        gate_freeze_steps=100,
+        alpha_path_metrics=m_mono,
+    )
+    assert gate_pass["gates"]["alpha_retained_passed"] is True
+    assert gate_pass["gates"]["frac_active_channels_passed"] is True
+    assert gate_pass["gates"]["alpha_path_efficiency_passed"] is True
+    assert gate_pass["gates"]["val_loss_margin_passed"] is True
+    assert gate_pass["gates"]["no_grad_norm_spikes"] is True
+    assert gate_pass["all_gates_passed"] is True
+
+    # Confirm compute_alpha_delta_rms matches exact L2 distance from tanh(init_gate_a)
+    assert compute_alpha_delta_rms(base_v + 0.05 * sign_v, init_gate_a=math.atanh(0.10)) == (
+        pytest.approx(0.05, abs=1e-6)
+    )
+
+
+def test_probe_gate_init_end_to_end_and_cli_help(tmp_path: Path) -> None:
+    """Verify read-only step-0 probe sweeps a_init across k=1..3, writes JSON, and restores a."""
+    tok = _WordHashTokenizer()
+    paths = _write_synthetic_stage2_parquets(tmp_path, tok, n_train=16, n_val=4)
+    _, model = _make_tiny_looped(seed=113)
+    out_json = tmp_path / PROBE_REPORT_FILENAME
+
+    report = probe_gate_init(
+        output_path=out_json,
+        train_parquet=paths["cot_train"],
+        val_parquet=paths["cot_val"],
+        init_gate_as=(0.0, 0.10, 0.25),
+        probe_ks=(2, 3),
+        num_grad_draws=2,
+        seed=42,
+        max_seq_len=64,
+        micro_batch_size=2,
+        grad_accum_steps=2,
+        bf16=False,
+        gradient_checkpointing=False,
+        partition=LoopPartition(2, 4, 2),
+        model=model,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    assert out_json.exists()
+    # Probe must leave model stabilizers untouched (zero-restored)
+    assert model.loop_gate_a.abs().max().item() == 0.0
+    assert len(report["results"]) == 3
+    r0, r1, r2 = report["results"]
+    assert r0["val_gap_k3_vs_k1"] == pytest.approx(0.0, abs=1e-6)
+    assert r0["max_effective_kick"] == pytest.approx(0.0, abs=1e-6)
+    assert r1["per_k"]["k2"]["core_grad_shift_ratio"] > 0.0
+    assert r2["per_k"]["k3"]["core_grad_shift_ratio"] > r1["per_k"]["k3"]["core_grad_shift_ratio"]
+    assert "pass_2" in r1["pass_perturbation"] and "pass_3" in r1["pass_perturbation"]
+    assert "core_diff_cross_batch_cos" in r1["per_k"]["k3"]
+    assert "gate_grad_cos" in r1["per_k"]["k3"]
+
+    runner = CliRunner()
+    assert runner.invoke(cli_app, ["probe-gate-init", "--help"]).exit_code == 0

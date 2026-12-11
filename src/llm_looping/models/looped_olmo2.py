@@ -162,12 +162,20 @@ class LoopedOLMo2(nn.Module):
     def stabilizer_stats(self, hidden_norm: float | None = None) -> dict[str, float]:
         """Return scalar summary telemetry for training logs and pilot gates."""
         with torch.no_grad():
-            alpha_abs = self.alpha.detach().float().abs()
+            alpha = self.alpha.detach().float()
+            alpha_abs = alpha.abs()
+            mean_alpha = float(alpha.mean().item())
+            mean_abs_alpha = float(alpha_abs.mean().item())
             beta_abs = self.prelude_anchor_beta.detach().float().abs()
             step_norm = float(self.refinement_step_emb.detach().float().norm().item())
             stats = {
-                "mean_abs_alpha": float(alpha_abs.mean().item()),
+                "mean_alpha": mean_alpha,
+                "mean_abs_alpha": mean_abs_alpha,
                 "max_abs_alpha": float(alpha_abs.max().item()),
+                "frac_pos_alpha": float((alpha > 0.0).float().mean().item()),
+                "alpha_mean_abs_ratio": (
+                    abs(mean_alpha) / mean_abs_alpha if mean_abs_alpha > 1e-12 else 0.0
+                ),
                 "mean_abs_beta": float(beta_abs.mean().item()),
                 "max_abs_beta": float(beta_abs.max().item()),
                 "step_emb_norm": step_norm,
@@ -175,6 +183,86 @@ class LoopedOLMo2(nn.Module):
             if hidden_norm is not None and hidden_norm > 0.0:
                 stats["step_emb_norm_ratio"] = step_norm / hidden_norm
             return stats
+
+    def measure_loop_delta_ratios(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        num_loops: int = 3,
+    ) -> dict[int, tuple[float, float]]:
+        """Measure per-pass `(delta_ratio, effective_kick)` on passes `i=2..num_loops`."""
+        if num_loops < 2:
+            return {}
+        with torch.no_grad():
+            inputs_embeds = self.base_model.model.embed_tokens(input_ids)
+            if position_ids is None:
+                position_ids = torch.arange(
+                    inputs_embeds.shape[1], device=inputs_embeds.device, dtype=torch.long
+                ).unsqueeze(0)
+            causal_mask = _build_causal_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=None,
+                position_ids=position_ids,
+            )
+            position_embeddings: tuple[torch.Tensor, torch.Tensor] = (
+                self.base_model.model.rotary_emb(inputs_embeds, position_ids=position_ids)
+            )
+            prelude_e = self._run_layer_block(
+                self.prelude,
+                inputs_embeds,
+                causal_mask=causal_mask,
+                position_embeddings=position_embeddings,
+                position_ids=position_ids,
+                cache=None,
+                use_cache=False,
+            )
+            h = self._run_core_pass(
+                prelude_e,
+                causal_mask=causal_mask,
+                position_embeddings=position_embeddings,
+                position_ids=position_ids,
+                cache=None,
+                use_cache=False,
+            )
+            beta = self.prelude_anchor_beta.to(dtype=h.dtype)
+            step_emb = self.refinement_step_emb.to(dtype=h.dtype)
+            alpha = self.alpha.to(dtype=h.dtype)
+            mask_bool = attention_mask.bool() if attention_mask is not None else None
+
+            out: dict[int, tuple[float, float]] = {}
+            for step_idx in range(2, num_loops + 1):
+                x_in = h + beta * prelude_e + step_emb
+                core_out = self._run_core_pass(
+                    x_in,
+                    causal_mask=causal_mask,
+                    position_embeddings=position_embeddings,
+                    position_ids=position_ids,
+                    cache=None,
+                    use_cache=False,
+                )
+                delta = core_out - x_in
+                gated_delta = alpha * delta
+                x_f = x_in.detach().float()
+                d_f = delta.detach().float()
+                gd_f = gated_delta.detach().float()
+                if mask_bool is not None and bool(mask_bool.any()):
+                    x_f = x_f[mask_bool]
+                    d_f = d_f[mask_bool]
+                    gd_f = gd_f[mask_bool]
+                else:
+                    x_f = x_f.reshape(-1, x_f.shape[-1])
+                    d_f = d_f.reshape(-1, d_f.shape[-1])
+                    gd_f = gd_f.reshape(-1, gd_f.shape[-1])
+                x_norm = x_f.norm(dim=-1).clamp(min=1e-12)
+                delta_ratio = float((d_f.norm(dim=-1) / x_norm).mean().item())
+                eff_kick = float((gd_f.norm(dim=-1) / x_norm).mean().item())
+                out[step_idx] = (delta_ratio, eff_kick)
+                h = h + gated_delta
+            return out
 
     def _should_checkpoint(self, *, use_cache: bool) -> bool:
         return (
