@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from llm_looping.config import DEFAULT_SEED, MAX_NEW_TOKENS
+from llm_looping.config import (
+    DEFAULT_SEED,
+    M1_TEACHER_ID,
+    MAX_NEW_TOKENS,
+    STAGE2_BGQA_CELL_CAP,
+    STAGE2_DEPTH3_MAX_RETRIES,
+    STAGE2_TABFACT_CLASS_CAP,
+    STAGE2_TABFACT_MAX_PER_TABLE,
+)
+from llm_looping.data.cot_gen import generate_stage2_cot
+from llm_looping.data.neutral_match import build_neutral_matched_corpus
 from llm_looping.eval.runner import (
     merge_stage1_shards,
     print_stage1_staircase_summary,
@@ -138,6 +149,82 @@ def summarize_baseline(
 ) -> None:
     """Print the Stage 1 headroom staircase, parse-failure rate, and BBH 8-subtask table."""
     print_stage1_staircase_summary(predictions_parquet)
+
+
+@app.command("gen-cot")
+def gen_cot(
+    output_dir: Annotated[
+        Path, typer.Option(..., help="Directory for Stage 2 CoT Parquets, raw chunks, and summary")
+    ],
+    model_id: Annotated[
+        str, typer.Option(help="Teacher Hugging Face model ID (M1)")
+    ] = M1_TEACHER_ID,
+    exclude_test_parquet: Annotated[
+        Path | None,
+        typer.Option(help="Optional stage1_candidate_items.parquet for extra test exclusion"),
+    ] = None,
+    seed: Annotated[int, typer.Option(help="Deterministic stratification seed")] = DEFAULT_SEED,
+    max_new_tokens: Annotated[int, typer.Option(help="Max generated tokens")] = MAX_NEW_TOKENS,
+    bgqa_cell_cap: Annotated[
+        int, typer.Option(help="Max verified BoardgameQA traces per (depth, subset, label)")
+    ] = STAGE2_BGQA_CELL_CAP,
+    tabfact_class_cap: Annotated[
+        int, typer.Option(help="Max verified TabFact traces per class")
+    ] = STAGE2_TABFACT_CLASS_CAP,
+    tabfact_max_per_table: Annotated[
+        int, typer.Option(help="Max verified TabFact traces per table_id")
+    ] = STAGE2_TABFACT_MAX_PER_TABLE,
+    max_depth3_retries: Annotated[
+        int, typer.Option(help="Max stochastic retries on failed depth-3 proof-checked items")
+    ] = STAGE2_DEPTH3_MAX_RETRIES,
+    gpu_memory_utilization: Annotated[
+        float, typer.Option(help="vLLM GPU memory utilization")
+    ] = 0.90,
+) -> None:
+    """Run resumable Stage 2 M1 offline CoT distillation, proof checks, retries, and capping."""
+    summary = generate_stage2_cot(
+        output_dir=output_dir,
+        model_id=model_id,
+        exclude_test_parquet=exclude_test_parquet,
+        seed=seed,
+        max_new_tokens=max_new_tokens,
+        bgqa_cell_cap=bgqa_cell_cap,
+        tabfact_class_cap=tabfact_class_cap,
+        tabfact_max_per_table=tabfact_max_per_table,
+        max_depth3_retries=max_depth3_retries,
+        gpu_memory_utilization=gpu_memory_utilization,
+    )
+    typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command("prep-neutral")
+def prep_neutral(
+    cot_parquet: Annotated[
+        Path, typer.Option(..., help="Path to verified stage2_cot_train.parquet (or val)")
+    ],
+    output_parquet: Annotated[
+        Path, typer.Option(..., help="Output path for stage2_neutral_train.parquet")
+    ],
+    test_candidates_parquet: Annotated[
+        Path | None,
+        typer.Option(help="Path to stage1_candidate_items.parquet for 13-gram decontamination"),
+    ] = None,
+    seed: Annotated[int, typer.Option(help="Deterministic slice-offset seed")] = DEFAULT_SEED,
+    skip_docs: Annotated[
+        int, typer.Option(help="Optional leading FineWeb-Edu docs to skip (e.g. for val split)")
+    ] = 0,
+    split_tag: Annotated[str, typer.Option(help="Split tag for neutral item IDs")] = "train",
+) -> None:
+    """Build M4 FineWeb-Edu (P_j + C_j) length-matched neutral corpus with 13-gram filtering."""
+    summary = build_neutral_matched_corpus(
+        cot_parquet=cot_parquet,
+        output_parquet=output_parquet,
+        test_candidates_parquet=test_candidates_parquet,
+        seed=seed,
+        skip_docs=skip_docs,
+        split_tag=split_tag,
+    )
+    typer.echo(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":
