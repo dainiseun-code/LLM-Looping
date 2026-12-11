@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 import torch
@@ -796,3 +798,34 @@ def test_stage5_locked_filter_merge_probes_and_cli(tmp_path: Path) -> None:
         ],
     )
     assert res_merge_probes.exit_code == 0, res_merge_probes.output
+
+
+def test_deterministic_iut_stratified_paired_bootstrap() -> None:
+    """CONSTRAINTS invariant: deterministic 50/50 stratified paired bootstrap & IUT gates."""
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import analyze_evals
+
+    # Unequal stratum sizes (120 BBH vs 60 ARC-C) to verify exact 50/50 weighting vs unweighted
+    bbh_diff = np.array([1.0] * 12 + [0.0] * 108, dtype=np.float64)  # +10.0 pp
+    arc_diff = np.array([1.0] * 18 + [0.0] * 42, dtype=np.float64)  # +30.0 pp
+    res1 = analyze_evals.stratified_paired_bootstrap(
+        {"bbh": bbh_diff, "arc_challenge": arc_diff},
+        {"bbh": 0.5, "arc_challenge": 0.5},
+        n_resamples=2000,
+        seed=42,
+    )
+    res2 = analyze_evals.stratified_paired_bootstrap(
+        {"bbh": bbh_diff, "arc_challenge": arc_diff},
+        {"bbh": 0.5, "arc_challenge": 0.5},
+        n_resamples=2000,
+        seed=42,
+    )
+    assert res1 == res2
+    # Equal 50/50 benchmark mean = (10 + 30)/2 = 20.0 pp (unweighted would be 30/180 = 16.67 pp)
+    assert res1.point_pp == pytest.approx(20.0, abs=1e-9)
+    assert res1.ci_low_pp > 0.0
+    assert res1.ci_low_pp < res1.point_pp < res1.ci_high_pp
+    assert res1.n_items == 180
+    assert res1.strata_counts == {"arc_challenge": 60, "bbh": 120}
