@@ -74,7 +74,6 @@ PILOT_PREOPEN_TARGET_STEPS = 300  # 150 frozen / 150 unfrozen when init_gate_a !
 PILOT_DATA_FRACTION = 1.0  # 100% data avoids 15%-subset Epoch-3 memorization at peak LR
 PILOT_VAL_EVERY_STEPS = 25  # 12 val points across 300 steps (6 across 150 steps)
 PILOT_MIN_MEAN_ABS_ALPHA = 0.02
-PILOT_MIN_MAX_ABS_ALPHA = 0.05
 PILOT_MIN_VAL_LOSS_GAIN = 0.01
 PILOT_MAX_GRAD_NORM_ABS = 50.0
 PILOT_MAX_GRAD_NORM_SPIKE_MULT = 10.0
