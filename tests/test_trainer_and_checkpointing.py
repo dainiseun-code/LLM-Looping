@@ -3,24 +3,87 @@
 from __future__ import annotations
 
 import json
+import math
 import random
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+import polars as pl
+import pytest
 import torch
 from transformers import AutoModelForCausalLM, Olmo2Config, Olmo2ForCausalLM
 
+from llm_looping.config import (
+    STAGE2_COT_SCHEMA,
+    STAGE2_NEUTRAL_SCHEMA,
+    STAGE2_VAL_PROMPTS_SCHEMA,
+    STAGE4_LR_ANCHOR_STEP,
+    STAGE4_LR_BACKBONE,
+    STAGE4_LR_GATE_A,
+    STAGE4_WEIGHT_DECAY,
+)
 from llm_looping.models.looped_olmo2 import LoopedOLMo2, LoopPartition
 from llm_looping.train.checkpointing import (
     CHECKPOINT_META_FILENAME,
     LATEST_CHECKPOINT_DIRNAME,
     RESUME_STATE_FILENAME,
+    TRAIN_METRICS_FILENAME,
     MetricsLogger,
     TrainingResumeState,
     find_latest_resume_checkpoint,
     load_resume_checkpoint,
     save_checkpoint,
 )
+from llm_looping.train.trainer import (
+    PILOT_REPORT_FILENAME,
+    TRAIN_SUMMARY_FILENAME,
+    TrainingConfig,
+    build_optimizer,
+    build_optimizer_param_groups,
+    build_warmup_cosine_scheduler,
+    compute_supervised_loss,
+    compute_warmup_cosine_scale,
+    enable_backbone_checkpointing,
+    evaluate_dev_exact_match,
+    evaluate_pilot_gates,
+    load_stage4_examples,
+    run_stabilizer_pilot,
+    run_training,
+)
+
+
+class _WordHashTokenizer:
+    """Deterministic tiny whitespace tokenizer for fast CPU tests (no HF download)."""
+
+    pad_token_id: int = 0
+    eos_token_id: int | None = 1
+
+    def __init__(self, vocab_size: int = 128) -> None:
+        self.vocab_size = vocab_size
+        self._id_to_word: dict[int, str] = {0: "<pad>", 1: "<eos>"}
+        self._word_to_id: dict[str, int] = {"<pad>": 0, "<eos>": 1}
+        self._next_id = 2
+
+    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        ids: list[int] = []
+        for tok in text.split():
+            if tok not in self._word_to_id:
+                tid = self._next_id
+                self._next_id = 2 + ((self._next_id - 1) % (self.vocab_size - 2))
+                self._word_to_id[tok] = tid
+                self._id_to_word[tid] = tok
+            ids.append(self._word_to_id[tok])
+        return ids
+
+    def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = False) -> str:
+        words: list[str] = []
+        for tid in token_ids:
+            if skip_special_tokens and tid in (self.pad_token_id, self.eos_token_id):
+                continue
+            words.append(self._id_to_word.get(int(tid), f"tok{tid}"))
+        return " ".join(words)
 
 
 def _tiny_olmo2_config(
@@ -49,17 +112,167 @@ def _make_tiny_looped(
     *,
     num_hidden_layers: int = 8,
     partition: LoopPartition | None = None,
+    loop_gradient_checkpointing: bool = False,
 ) -> tuple[Olmo2ForCausalLM, LoopedOLMo2]:
     torch.manual_seed(seed)
     cfg = _tiny_olmo2_config(num_hidden_layers=num_hidden_layers)
     base = AutoModelForCausalLM.from_config(cfg)
     assert isinstance(base, Olmo2ForCausalLM)
     base.float()
+    base.config.use_cache = False
     part = partition if partition is not None else LoopPartition(2, 4, 2)
-    looped = LoopedOLMo2(base, partition=part, loop_gradient_checkpointing=False).to(
-        dtype=torch.float32
-    )
+    looped = LoopedOLMo2(
+        base,
+        partition=part,
+        loop_gradient_checkpointing=loop_gradient_checkpointing,
+    ).to(dtype=torch.float32)
     return base, looped
+
+
+def _write_synthetic_stage2_parquets(
+    root: Path,
+    tokenizer: _WordHashTokenizer,
+    *,
+    n_train: int = 12,
+    n_val: int = 4,
+) -> dict[str, Path]:
+    """Write minimal valid Stage 2 CoT, Neutral, and Val-Prompt Parquets with exact token parity."""
+    assert tokenizer.eos_token_id is not None
+    eos_id = tokenizer.eos_token_id
+    cot_train_rows: list[dict[str, object]] = []
+    neutral_train_rows: list[dict[str, object]] = []
+
+    for i in range(n_train):
+        bench = "boardgameqa" if i % 2 == 0 else "tabfact"
+        label = "proved" if bench == "boardgameqa" else "entailed"
+        prompt = f"Problem {i} rule check alpha beta gamma Reasoning:"
+        completion = f"Step {i} chain deduction Final Answer: {label}"
+        p_ids = tokenizer.encode(prompt, add_special_tokens=False)
+        c_ids = tokenizer.encode(completion, add_special_tokens=False) + [eos_id]
+        cot_train_rows.append(
+            {
+                "item_id": f"{bench}_tr_{i}",
+                "split": "train",
+                "benchmark": bench,
+                "subtask": "BoardgameQA-Main-depth2" if bench == "boardgameqa" else "tabfact:train",
+                "answer_type": "boardgameqa" if bench == "boardgameqa" else "tabfact",
+                "question_body": f"Question {i}",
+                "prompt_text": prompt,
+                "completion_text": completion,
+                "y_true": label,
+                "pred_extracted": label,
+                "is_correct": 1,
+                "proof_passed": 1,
+                "attempt_index": 0,
+                "prompt_tokens": len(p_ids),
+                "completion_tokens": len(c_ids),
+                "total_tokens": len(p_ids) + len(c_ids),
+                "rule_depth": 2 if bench == "boardgameqa" else None,
+                "bgqa_subset": "BoardgameQA-Main-depth2" if bench == "boardgameqa" else None,
+                "table_id": None if bench == "boardgameqa" else f"t_{i}",
+                "table_rows": None if bench == "boardgameqa" else 4,
+                "table_num_overlap": None if bench == "boardgameqa" else 1.0,
+            }
+        )
+        neutral_ids = [((i * 7 + t) % 100) + 5 for t in range(len(p_ids) + len(c_ids))]
+        neutral_train_rows.append(
+            {
+                "item_id": f"neutral_train_{i}",
+                "matched_cot_item_id": f"{bench}_tr_{i}",
+                "source_doc_id": f"doc_tr_{i}",
+                "input_ids": neutral_ids,
+                "prompt_tokens": len(p_ids),
+                "completion_tokens": len(c_ids),
+                "total_tokens": len(neutral_ids),
+                "text": f"neutral text {i}",
+            }
+        )
+
+    cot_val_rows: list[dict[str, object]] = []
+    neutral_val_rows: list[dict[str, object]] = []
+    val_prompt_rows: list[dict[str, object]] = []
+    for i in range(n_val):
+        bench = "boardgameqa" if i % 2 == 0 else "tabfact"
+        label = "proved" if bench == "boardgameqa" else "entailed"
+        prompt = f"Val {i} rule check Reasoning:"
+        fewshot = f"Example 1 Final Answer: {label}\n{prompt}"
+        completion = f"Val step {i} Final Answer: {label}"
+        p_ids = tokenizer.encode(prompt, add_special_tokens=False)
+        c_ids = tokenizer.encode(completion, add_special_tokens=False) + [eos_id]
+        cot_val_rows.append(
+            {
+                "item_id": f"{bench}_va_{i}",
+                "split": "val",
+                "benchmark": bench,
+                "subtask": "BoardgameQA-Main-depth2" if bench == "boardgameqa" else "tabfact:val",
+                "answer_type": "boardgameqa" if bench == "boardgameqa" else "tabfact",
+                "question_body": f"Val Question {i}",
+                "prompt_text": prompt,
+                "completion_text": completion,
+                "y_true": label,
+                "pred_extracted": label,
+                "is_correct": 1,
+                "proof_passed": 1,
+                "attempt_index": 0,
+                "prompt_tokens": len(p_ids),
+                "completion_tokens": len(c_ids),
+                "total_tokens": len(p_ids) + len(c_ids),
+                "rule_depth": 2 if bench == "boardgameqa" else None,
+                "bgqa_subset": "BoardgameQA-Main-depth2" if bench == "boardgameqa" else None,
+                "table_id": None if bench == "boardgameqa" else f"vt_{i}",
+                "table_rows": None if bench == "boardgameqa" else 4,
+                "table_num_overlap": None if bench == "boardgameqa" else 1.0,
+            }
+        )
+        neutral_ids = [((i * 11 + t) % 100) + 5 for t in range(len(p_ids) + len(c_ids))]
+        neutral_val_rows.append(
+            {
+                "item_id": f"neutral_val_{i}",
+                "matched_cot_item_id": f"{bench}_va_{i}",
+                "source_doc_id": f"doc_va_{i}",
+                "input_ids": neutral_ids,
+                "prompt_tokens": len(p_ids),
+                "completion_tokens": len(c_ids),
+                "total_tokens": len(neutral_ids),
+                "text": f"neutral val text {i}",
+            }
+        )
+        val_prompt_rows.append(
+            {
+                "item_id": f"{bench}_va_{i}",
+                "split": "val",
+                "benchmark": bench,
+                "subtask": "BoardgameQA-Main-depth2" if bench == "boardgameqa" else "tabfact:val",
+                "answer_type": "boardgameqa" if bench == "boardgameqa" else "tabfact",
+                "question_body": f"Val Question {i}",
+                "y_true": label,
+                "prompt_0shot_plain": prompt,
+                "prompt_fewshot_plain": fewshot,
+                "rule_depth": 2 if bench == "boardgameqa" else None,
+                "bgqa_subset": "BoardgameQA-Main-depth2" if bench == "boardgameqa" else None,
+                "table_id": None if bench == "boardgameqa" else f"vt_{i}",
+                "table_rows": None if bench == "boardgameqa" else 4,
+                "gold_proof": "Fact 1." if bench == "boardgameqa" else None,
+            }
+        )
+
+    paths = {
+        "cot_train": root / "stage2_cot_train.parquet",
+        "cot_val": root / "stage2_cot_val.parquet",
+        "neutral_train": root / "stage2_neutral_train.parquet",
+        "neutral_val": root / "stage2_neutral_val.parquet",
+        "val_prompts": root / "stage2_val_prompts.parquet",
+    }
+    pl.DataFrame(cot_train_rows, schema=STAGE2_COT_SCHEMA).write_parquet(paths["cot_train"])
+    pl.DataFrame(cot_val_rows, schema=STAGE2_COT_SCHEMA).write_parquet(paths["cot_val"])
+    pl.DataFrame(neutral_train_rows, schema=STAGE2_NEUTRAL_SCHEMA).write_parquet(
+        paths["neutral_train"]
+    )
+    pl.DataFrame(neutral_val_rows, schema=STAGE2_NEUTRAL_SCHEMA).write_parquet(paths["neutral_val"])
+    pl.DataFrame(val_prompt_rows, schema=STAGE2_VAL_PROMPTS_SCHEMA).write_parquet(
+        paths["val_prompts"]
+    )
+    return paths
 
 
 def test_metrics_logger_roundtrip(tmp_path: Path) -> None:
@@ -88,7 +301,6 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
     opt_a = torch.optim.AdamW(model_a.parameters(), lr=1e-3)
     sched_a = torch.optim.lr_scheduler.LambdaLR(opt_a, lr_lambda=lambda s: 1.0 / (s + 1))
 
-    # Run 1 optimizer step so optimizer momentum buffers are populated
     inp = torch.randint(2, 128, (2, 8), dtype=torch.long)
     out = model_a(input_ids=inp, labels=inp, num_loops=2)
     assert out.loss is not None
@@ -135,14 +347,12 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
     meta = json.loads((ckpt_dir / CHECKPOINT_META_FILENAME).read_text(encoding="utf-8"))
     assert meta["val_metrics"]["val_loss_k1"] == 2.3
 
-    # Expected next random draws from A right after save
     expected_k = [k_rng_a.choice((1, 2, 3)) for _ in range(6)]
     expected_shuf = shuf_rng_a.random()
     expected_py = random.random()
     expected_np = float(np.random.rand())
     expected_torch = float(torch.rand(1).item())
 
-    # Reload into a freshly initialized model_b with different initial weights
     _, model_b = _make_tiny_looped(seed=999)
     opt_b = torch.optim.AdamW(model_b.parameters(), lr=1e-3)
     sched_b = torch.optim.lr_scheduler.LambdaLR(opt_b, lr_lambda=lambda s: 1.0 / (s + 1))
@@ -170,7 +380,6 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
         logits_b = model_b(input_ids=inp, num_loops=3).logits
     assert (logits_a - logits_b).abs().max().item() < 1e-6
 
-    # Verify M3 standard Olmo2ForCausalLM epoch checkpoint save (without resume_state)
     base_m3, _ = _make_tiny_looped(seed=55)
     m3_dir = tmp_path / "m3" / "epoch_1"
     save_checkpoint(
@@ -194,3 +403,395 @@ def test_checkpoint_save_and_resume_state_roundtrip_looped_and_base(tmp_path: Pa
         assert (
             base_m3(input_ids=inp).logits - reloaded_m3(input_ids=inp).logits
         ).abs().max() < 1e-6
+
+
+def test_three_group_optimizer_lrs_weight_decay_and_schedule() -> None:
+    """CONSTRAINTS invariant: 3-group peak LRs, 0.0 decay on norms/biases/stabilizers, 5% warmup."""
+    base, looped = _make_tiny_looped(seed=7)
+    groups = build_optimizer_param_groups(looped)
+    by_name = {g["group_name"]: g for g in groups}
+
+    assert set(by_name) == {"gate_a", "anchor_and_step", "backbone_decay", "backbone_no_decay"}
+    assert by_name["gate_a"]["lr"] == pytest.approx(STAGE4_LR_GATE_A)
+    assert by_name["gate_a"]["weight_decay"] == 0.0
+    assert by_name["anchor_and_step"]["lr"] == pytest.approx(STAGE4_LR_ANCHOR_STEP)
+    assert by_name["anchor_and_step"]["weight_decay"] == 0.0
+    assert by_name["backbone_decay"]["lr"] == pytest.approx(STAGE4_LR_BACKBONE)
+    assert by_name["backbone_decay"]["weight_decay"] == pytest.approx(STAGE4_WEIGHT_DECAY)
+    assert by_name["backbone_no_decay"]["lr"] == pytest.approx(STAGE4_LR_BACKBONE)
+    assert by_name["backbone_no_decay"]["weight_decay"] == 0.0
+
+    # Verify exact parameter assignment with zero overlap and full coverage
+    gate_ids = {id(p) for p in by_name["gate_a"]["params"]}
+    anchor_ids = {id(p) for p in by_name["anchor_and_step"]["params"]}
+    decay_ids = {id(p) for p in by_name["backbone_decay"]["params"]}
+    no_decay_ids = {id(p) for p in by_name["backbone_no_decay"]["params"]}
+
+    assert gate_ids == {id(looped.loop_gate_a)}
+    assert anchor_ids == {id(looped.prelude_anchor_beta), id(looped.refinement_step_emb)}
+    all_assigned = gate_ids | anchor_ids | decay_ids | no_decay_ids
+    expected_trainable = {id(p) for p in looped.parameters() if p.requires_grad}
+    assert all_assigned == expected_trainable
+    assert len(gate_ids) + len(anchor_ids) + len(decay_ids) + len(no_decay_ids) == len(all_assigned)
+
+    # Every norm parameter and every 1D/bias parameter must have weight_decay == 0.0
+    for name, param in looped.named_parameters():
+        if "norm" in name.lower() or name.endswith(".bias") or param.ndim < 2:
+            assert id(param) not in decay_ids, f"{name} erroneously received weight decay"
+
+    # M3 standard backbone must only produce backbone_decay and backbone_no_decay
+    m3_groups = {g["group_name"]: g for g in build_optimizer_param_groups(base)}
+    assert set(m3_groups) == {"backbone_decay", "backbone_no_decay"}
+
+    # Warmup (5%) + cosine decay to 10% across all groups proportionally
+    total_steps = 100
+    assert compute_warmup_cosine_scale(0, total_steps=total_steps) == pytest.approx(0.2)
+    assert compute_warmup_cosine_scale(4, total_steps=total_steps) == pytest.approx(1.0)
+    assert compute_warmup_cosine_scale(99, total_steps=total_steps) == pytest.approx(0.1)
+
+    opt = build_optimizer(looped, use_8bit_adam=False)
+    sched = build_warmup_cosine_scheduler(opt, total_steps=total_steps)
+    # Step 0 starts at 0.2 * peak; after 4 steps reaches peak; at step 99 reaches 0.1 * peak
+    assert opt.param_groups[0]["lr"] == pytest.approx(0.2 * STAGE4_LR_GATE_A)
+    for _ in range(4):
+        opt.step()
+        sched.step()
+    assert opt.param_groups[0]["lr"] == pytest.approx(STAGE4_LR_GATE_A)
+    assert opt.param_groups[1]["lr"] == pytest.approx(STAGE4_LR_ANCHOR_STEP)
+    assert opt.param_groups[2]["lr"] == pytest.approx(STAGE4_LR_BACKBONE)
+    for _ in range(95):
+        opt.step()
+        sched.step()
+    assert opt.param_groups[0]["lr"] == pytest.approx(0.1 * STAGE4_LR_GATE_A)
+    assert opt.param_groups[1]["lr"] == pytest.approx(0.1 * STAGE4_LR_ANCHOR_STEP)
+    assert opt.param_groups[2]["lr"] == pytest.approx(0.1 * STAGE4_LR_BACKBONE)
+
+
+def test_completion_only_masking_token_parity_and_zero_supervised_guard(tmp_path: Path) -> None:
+    """CONSTRAINTS invariant: -100 masking on M3/M5 & M4 matches supervised tokens & avoids NaN."""
+    tok = _WordHashTokenizer()
+    paths = _write_synthetic_stage2_parquets(tmp_path, tok, n_train=8, n_val=2)
+
+    cot_exs, cot_stats = load_stage4_examples(
+        paths["cot_train"], model_type="m5", max_seq_len=64, tokenizer=tok
+    )
+    neu_exs, neu_stats = load_stage4_examples(
+        paths["neutral_train"], model_type="m4", max_seq_len=64
+    )
+    assert cot_stats.kept_examples == neu_stats.kept_examples == 8
+    assert cot_stats.supervised_tokens == neu_stats.supervised_tokens
+    for c_ex, n_ex in zip(cot_exs, neu_exs, strict=True):
+        assert len(c_ex.input_ids) == len(n_ex.input_ids)
+        assert c_ex.prompt_tokens == n_ex.prompt_tokens
+        assert c_ex.supervised_tokens == n_ex.supervised_tokens
+        assert all(lbl == -100 for lbl in c_ex.labels[: c_ex.prompt_tokens])
+        assert all(lbl != -100 for lbl in c_ex.labels[c_ex.prompt_tokens :])
+        assert all(lbl == -100 for lbl in n_ex.labels[: n_ex.prompt_tokens])
+        assert all(lbl != -100 for lbl in n_ex.labels[n_ex.prompt_tokens :])
+
+    # Truncating below prompt_tokens drops zero-supervised rows cleanly identically for CoT & M4
+    _, cot_trunc = load_stage4_examples(
+        paths["cot_train"], model_type="m5", max_seq_len=4, tokenizer=tok
+    )
+    _, neu_trunc = load_stage4_examples(paths["neutral_train"], model_type="m4", max_seq_len=4)
+    assert cot_trunc.dropped_zero_supervised_rows == 8
+    assert neu_trunc.dropped_zero_supervised_rows == 8
+
+    # Direct loss helper must never return NaN even when all labels are -100
+    logits = torch.randn(2, 6, 32, requires_grad=True)
+    all_masked = torch.full((2, 6), -100, dtype=torch.long)
+    loss, loss_sum, valid = compute_supervised_loss(logits, all_masked)
+    assert valid == 0
+    assert loss_sum == 0.0
+    assert torch.isfinite(loss)
+    assert float(loss.item()) == 0.0
+
+
+def test_training_uniform_k_sampling_metrics_jsonl_and_exact_resume_parity(tmp_path: Path) -> None:
+    """CONSTRAINTS invariant: uniform k in {1,2,3}, stabilizer logging, exact save/resume parity."""
+    tok = _WordHashTokenizer()
+    paths = _write_synthetic_stage2_parquets(tmp_path, tok, n_train=16, n_val=4)
+
+    # 1. Continuous 2-epoch M5 run (16 examples / micro_batch=2 / grad_accum=2 => 4 steps/epoch)
+    _, model_cont = _make_tiny_looped(seed=42, loop_gradient_checkpointing=True)
+    cont_dir = tmp_path / "m5_continuous"
+    cfg_cont = TrainingConfig(
+        model_type="m5",
+        output_dir=cont_dir,
+        train_parquet=paths["cot_train"],
+        val_parquet=paths["cot_val"],
+        seed=42,
+        num_epochs=2,
+        max_seq_len=64,
+        micro_batch_size=2,
+        grad_accum_steps=2,
+        bf16=False,
+        use_8bit_adam=False,
+        gradient_checkpointing=True,
+        log_every_steps=1,
+        save_every_steps=2,
+        save_epoch_checkpoints=True,
+        resume=False,
+        partition=LoopPartition(2, 4, 2),
+    )
+    summary_cont = run_training(
+        cfg_cont, model=model_cont, tokenizer=tok, device=torch.device("cpu")
+    )
+
+    assert summary_cont["global_step"] == 8
+    assert (cont_dir / TRAIN_SUMMARY_FILENAME).exists()
+    assert (cont_dir / "epoch_1" / CHECKPOINT_META_FILENAME).exists()
+    assert (cont_dir / "epoch_2" / CHECKPOINT_META_FILENAME).exists()
+
+    # Check uniform k sampling visited k in {1, 2, 3}
+    k_counts = summary_cont["cumulative_k_counts"]
+    assert set(k_counts.keys()) == {"1", "2", "3"}
+    assert sum(k_counts.values()) == 16  # 8 optimizer steps x 2 micro-batches
+    assert all(count >= 1 for count in k_counts.values())
+
+    # Check train_metrics.jsonl stabilizer logging & 0.5-epoch val logs
+    records = MetricsLogger(cont_dir / TRAIN_METRICS_FILENAME).read_all()
+    train_recs = [r for r in records if r["record_type"] == "train"]
+    val_recs = [r for r in records if r["record_type"] == "val"]
+    assert len(train_recs) == 8
+    assert len(val_recs) == 4  # 0.5, 1.0, 1.5, 2.0 epochs
+    for rec in train_recs:
+        assert "mean_abs_alpha" in rec
+        assert "max_abs_alpha" in rec
+        assert "mean_abs_beta" in rec
+        assert "step_emb_norm_ratio" in rec
+        assert math.isfinite(rec["step_emb_norm_ratio"])
+        assert rec["lr_gate_a"] > rec["lr_anchor_and_step"] > rec["lr_backbone"] > 0.0
+    for rec in val_recs:
+        assert math.isfinite(rec["val_loss_k1"])
+        assert math.isfinite(rec["val_loss_k2"])
+        assert math.isfinite(rec["val_loss_k3"])
+        assert math.isfinite(rec["step_emb_norm_ratio"])
+
+    # Stabilizers must actually wake up after 8 steps
+    assert summary_cont["final_val_metrics"]["mean_abs_alpha"] > 0.0
+
+    # 2. Interrupted mid-epoch run (stop at step 3, reload into fresh model, resume to step 8)
+    split_dir = tmp_path / "m5_resumed"
+    _, model_part1 = _make_tiny_looped(seed=42, loop_gradient_checkpointing=True)
+    cfg_part1 = TrainingConfig(
+        model_type="m5",
+        output_dir=split_dir,
+        train_parquet=paths["cot_train"],
+        val_parquet=paths["cot_val"],
+        seed=42,
+        num_epochs=2,
+        max_seq_len=64,
+        micro_batch_size=2,
+        grad_accum_steps=2,
+        bf16=False,
+        use_8bit_adam=False,
+        gradient_checkpointing=True,
+        log_every_steps=1,
+        save_every_steps=10,
+        save_epoch_checkpoints=True,
+        resume=False,
+        max_steps=3,
+        partition=LoopPartition(2, 4, 2),
+    )
+    summary_p1 = run_training(
+        cfg_part1, model=model_part1, tokenizer=tok, device=torch.device("cpu")
+    )
+    assert summary_p1["global_step"] == 3
+
+    _, model_part2 = _make_tiny_looped(seed=999, loop_gradient_checkpointing=True)
+    cfg_part2 = TrainingConfig(
+        model_type="m5",
+        output_dir=split_dir,
+        train_parquet=paths["cot_train"],
+        val_parquet=paths["cot_val"],
+        seed=42,
+        num_epochs=2,
+        max_seq_len=64,
+        micro_batch_size=2,
+        grad_accum_steps=2,
+        bf16=False,
+        use_8bit_adam=False,
+        gradient_checkpointing=True,
+        log_every_steps=1,
+        save_every_steps=10,
+        save_epoch_checkpoints=True,
+        resume=True,
+        max_steps=None,
+        partition=LoopPartition(2, 4, 2),
+    )
+    summary_p2 = run_training(
+        cfg_part2, model=model_part2, tokenizer=tok, device=torch.device("cpu")
+    )
+    assert summary_p2["global_step"] == 8
+    assert summary_p2["resumed_from"] is not None
+    assert summary_p2["cumulative_k_counts"] == summary_cont["cumulative_k_counts"]
+    assert summary_p2["supervised_tokens_seen"] == summary_cont["supervised_tokens_seen"]
+
+    # Exact weight & stabilizer parity (< 1e-6) between continuous and mid-epoch-resumed runs
+    for (name_a, param_a), (name_b, param_b) in zip(
+        model_cont.named_parameters(), model_part2.named_parameters(), strict=True
+    ):
+        assert name_a == name_b
+        diff = (param_a.detach() - param_b.detach()).abs().max().item()
+        assert diff < 1e-6, f"Resume parity mismatch on {name_a}: max_abs_diff={diff}"
+
+
+def test_m3_standard_and_m4_neutral_training_plus_dev_em(tmp_path: Path) -> None:
+    """Verify M3 (standard 16L, k=1, 0shot dev-EM) and M4 (looped neutral, 3shot dev-EM)."""
+    tok = _WordHashTokenizer()
+    paths = _write_synthetic_stage2_parquets(tmp_path, tok, n_train=8, n_val=2)
+
+    base_m3, _ = _make_tiny_looped(seed=21)
+    enable_backbone_checkpointing(base_m3)
+    m3_dir = tmp_path / "m3_run"
+    summary_m3 = run_training(
+        TrainingConfig(
+            model_type="m3",
+            output_dir=m3_dir,
+            train_parquet=paths["cot_train"],
+            val_parquet=paths["cot_val"],
+            val_prompts_parquet=paths["val_prompts"],
+            seed=42,
+            num_epochs=1,
+            max_seq_len=64,
+            micro_batch_size=2,
+            grad_accum_steps=2,
+            bf16=False,
+            use_8bit_adam=False,
+            gradient_checkpointing=True,
+            log_every_steps=1,
+            run_dev_em=True,
+            dev_em_max_items=2,
+            dev_em_max_new_tokens=6,
+        ),
+        model=base_m3,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    assert summary_m3["cumulative_k_counts"] == {"1": 4}
+    assert summary_m3["final_val_metrics"]["val_loss_k2"] is None
+    assert summary_m3["final_val_metrics"]["dev_em_prompt_mode"] == "0shot"
+
+    _, model_m4 = _make_tiny_looped(seed=22)
+    m4_dir = tmp_path / "m4_run"
+    summary_m4 = run_training(
+        TrainingConfig(
+            model_type="m4",
+            output_dir=m4_dir,
+            train_parquet=paths["neutral_train"],
+            val_parquet=paths["neutral_val"],
+            seed=42,
+            num_epochs=1,
+            max_seq_len=64,
+            micro_batch_size=2,
+            grad_accum_steps=2,
+            bf16=False,
+            use_8bit_adam=False,
+            gradient_checkpointing=False,
+            log_every_steps=1,
+            partition=LoopPartition(2, 4, 2),
+        ),
+        model=model_m4,
+        tokenizer=None,
+        device=torch.device("cpu"),
+    )
+    assert summary_m4["supervised_tokens_seen"] == summary_m3["supervised_tokens_seen"]
+    assert math.isfinite(summary_m4["final_val_metrics"]["val_loss_k3"])
+
+    # Direct dev-EM check for M4 enforces 3shot prompting
+    dev_m4 = evaluate_dev_exact_match(
+        model_m4,
+        val_prompts_parquet=paths["val_prompts"],
+        tokenizer=tok,
+        model_type="m4",
+        device=torch.device("cpu"),
+        bf16=False,
+        max_items=2,
+        max_new_tokens=6,
+        loop_k=3,
+    )
+    assert dev_m4["dev_em_prompt_mode"] == "3shot"
+    assert dev_m4["dev_em_loop_k"] == 3
+    assert dev_m4["dev_em_n"] == 2
+
+
+def test_milestone35_pilot_runner_and_gate_logic(tmp_path: Path) -> None:
+    """Verify Milestone 3.5 pilot full-horizon LR schedule, report export, and gate verdicts."""
+    tok = _WordHashTokenizer()
+    paths = _write_synthetic_stage2_parquets(tmp_path, tok, n_train=20, n_val=4)
+    _, model = _make_tiny_looped(seed=33)
+
+    pilot_dir = tmp_path / "pilot_m5"
+    report = run_stabilizer_pilot(
+        output_dir=pilot_dir,
+        train_parquet=paths["cot_train"],
+        val_parquet=paths["cot_val"],
+        seed=42,
+        target_steps=4,
+        data_fraction=0.5,
+        max_seq_len=64,
+        micro_batch_size=2,
+        grad_accum_steps=2,
+        bf16=False,
+        use_8bit_adam=False,
+        gradient_checkpointing=False,
+        log_every_steps=1,
+        save_every_steps=2,
+        resume=False,
+        partition=LoopPartition(2, 4, 2),
+        model=model,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    assert (pilot_dir / PILOT_REPORT_FILENAME).exists()
+    assert report["global_step"] == 4
+    # Full 3-epoch horizon on 20 examples (20/2=10 mbs -> 5 steps/epoch * 3 = 15 steps)
+    assert report["full_schedule_steps"] == 15
+    assert set(report["gates"]) == {
+        "mean_abs_alpha_passed",
+        "max_abs_alpha_passed",
+        "val_loss_margin_passed",
+        "no_grad_norm_spikes",
+    }
+
+    # Unit-test gate verdict truth table directly
+    passed = evaluate_pilot_gates(
+        final_val_metrics={
+            "mean_abs_alpha": 0.04,
+            "max_abs_alpha": 0.12,
+            "val_loss_k1": 1.50,
+            "val_loss_k3": 1.48,
+        },
+        grad_norms=[1.2, 1.1, 0.9, 1.0, 0.95],
+        warmup_steps=1,
+    )
+    assert passed["all_gates_passed"] is True
+    assert passed["extend_to_300_recommended"] is False
+
+    lagging_loss = evaluate_pilot_gates(
+        final_val_metrics={
+            "mean_abs_alpha": 0.04,
+            "max_abs_alpha": 0.12,
+            "val_loss_k1": 1.50,
+            "val_loss_k3": 1.495,
+        },
+        grad_norms=[1.2, 1.1, 0.9, 1.0, 0.95],
+        warmup_steps=1,
+    )
+    assert lagging_loss["all_gates_passed"] is False
+    assert lagging_loss["extend_to_300_recommended"] is True
+
+    spike = evaluate_pilot_gates(
+        final_val_metrics={
+            "mean_abs_alpha": 0.04,
+            "max_abs_alpha": 0.12,
+            "val_loss_k1": 1.50,
+            "val_loss_k3": 1.45,
+        },
+        grad_norms=[1.2, 1.0, 1.1, 25.0, 1.0],
+        warmup_steps=1,
+    )
+    assert spike["gates"]["no_grad_norm_spikes"] is False
+    assert spike["all_gates_passed"] is False
+    assert spike["extend_to_300_recommended"] is False
