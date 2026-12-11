@@ -3,13 +3,16 @@
 > **Purpose:** Persistent, step-by-step action log so work can resume seamlessly across sessions or usage-limit interruptions. Updated at every step boundary.
 
 ## Current State
-- **Active Milestone:** Post-L4 Stage 1 fixes merged (`fix/m1-prompt-and-parser` → `main`), artifacts regenerated at `max_new_tokens=1024`, and Drive synced — **ready for Colab Option B run** (`1B` `BoardgameQA` refresh → full `7B` → full `M1 13B` on A100); **Milestone 3 (`LoopedOLMo2` + `PerLoopKVCache` + `probes.py`) Complete & Verified Locally**
+- **Active Milestone:** **Milestone 1 (Stage 1 Baseline Sweep & Benchmark Lock) COMPLETE & LOCKED** + **Milestone 3 (`LoopedOLMo2` + `PerLoopKVCache` + `probes.py`) Complete & Verified Locally**
 - **Next Exact Action (Resume Here in Any New Chat):**
-  1. Run `notebooks/01_baseline_eval_colab.ipynb` (Option B) on **Colab A100** (or L4 for `1B BGQA` + `7B`, then A100 for `M1 13B`):
-     - Archives pre-fix `768`-token shards once to `results/stage1_shards_pre_fix_768/`.
-     - Refreshes `boardgameqa` (`500` items) on `M2 1B` (`fewshot` + `0shot`), runs fresh full `7B-Instruct` (`6,561` items at `1024` tokens), runs full `M1 13B-Instruct` (`6,561` items at `1024` tokens), merges all 4 shards, and prints the 8-subtask `BBH` headroom staircase.
-  2. Inspect the completed 4-shard `stage1_baseline_predictions.parquet` (`M2 << 7B << M1`), verify `BoardgameQA` / `TabFact` parse-failure rates and Depth-3 truncation dropped cleanly, and lock the final 4 `BBH` subtasks.
-  3. Proceed to **Milestone 2** on `feat/m2-stage2-data` (`cot_gen.py`, `neutral_match.py`, `scripts/audit_splits.py` wired to `splitlint`, `02_cot_distill_colab.ipynb`) or **Milestone 4** on `feat/m4-trainer` (`trainer.py`, `checkpointing.py`, `03_train_models_colab.ipynb`).
+  1. **Milestone 2 on `feat/m2-stage2-data`:**
+     - Implement Stage 2 `M1 (OLMo-2-0325-32B-Instruct)` offline CoT generator (`src/llm_looping/data/cot_gen.py`: `BoardgameQA` 15-subset `15k` train with 3 fixed `valid` exemplars stripped to 0-shot + deterministic `gold_proof` `Rule`-ID check + within-item wrong-label & swapped-rule false-pass validation + depth-3 retries + `160`/cell & `"unknown"` parity caps; `TabFact` greedy 1-pass `≤ 3/table_id` + `3,000`/class + capped `≤ BoardgameQA` yield).
+     - Implement `M4` `FineWeb-Edu` (`sample-10BT`) `(P_j + C_j)` exact length matcher (`src/llm_looping/data/neutral_match.py`) + 13-gram decontamination check.
+     - Implement `scripts/audit_splits.py` (wired to local `splitlint` + `TabFact` table-number overlap + proof false-pass report) and Modal `H100` Stage 2 runner (`scripts/modal_stage2_cot.py`) + `tests/test_cot_gen.py` & `tests/test_neutral_match.py`.
+  2. **Or Milestone 4 on `feat/m4-trainer`:** `trainer.py`, `checkpointing.py`, `03_train_models_colab.ipynb`, `tests/test_trainer_and_checkpointing.py` (builds directly on completed Milestone 3).
+- **Measured Cloud Burn Rates:**
+  - **Colab L4 (24 GB):** `~3.0 CU/hr` (`6` CUs for 2h full `7B` + `1B BGQA` refresh). All remaining L4 work (pilot + Stage 4 Seeds 42 & 137 + Stage 5 PyTorch 1B sweeps) projects to `~55–65` CUs out of `200` monthly credits.
+  - **Modal `H100` (80 GB, \$30/mo free Starter credits):** Full `6,561`-item `13B` Stage 1 took `~\$1.55`; full `32B` Stage 1 + `BoardgameQA` probes used `~\$4–\$5` total (leaving `~\$23+` free Modal credits for Stage 2 `32B` CoT generation).
 - **Environment Facts:**
   - Repo root: `/Users/dainiseun/Downloads/coding/LLM-Looping`
   - VCS: `jj` (always pass `--no-pager`)
@@ -26,6 +29,19 @@
 - [x] **Step 4:** Run real dataset + OLMo-2 tokenizer prompt-length audit (`scripts/measure_milestone1_prompts.py`), build `notebooks/01_baseline_eval_colab.ipynb`, and upload artifacts + source tarball + notebook to Google Drive
 - [x] **Step 5:** Pass final `ruff`, `mypy`, `pytest` gates and commit cleanly in `jj`
 - [x] **Step 6 (Pre-Colab Audit & Hardening + `CONSTRAINTS.md`):** Rewrite worked 3-shot CoTs (`TabFact`/`ARC`/`MMLU`), pin `maveriq/bigbenchhard@a493490a`, add BBH format cues & `table_id`/`valid_choices`/exemplar provenance, harden strict parser (`0shot_chat` non-truncation, uppercase per-item MCQ, `=` numeric rule, `-0`→`0`, parse-failure reporting), isolate Colab CLI subprocess runs & per-run Parquet sharding, add slim `CONSTRAINTS.md` + `scripts/floor_guard.py`, rebuild `git archive` tarball, and re-upload Drive artifacts
+- [x] **Step 7 (Stage 1 Lock — `1B / 7B / 13B / 32B` Baseline Complete):** Fixed `ANSWER` echo, `BoardgameQA` conciseness & exemplar tails, nested LaTeX & `TabFact` statement-prefix parsing, bumped `max_new_tokens=1024`, ran `1B`/`7B` on Colab L4 and `13B`/`32B` on Modal `H100`, promoted `M1` to `allenai/OLMo-2-0325-32B-Instruct` (retaining `7B`/`13B` as `32L`/`40L` zero-shot references), locked 5 clean `BBH` subtasks (`1,250` items), rescored & merged all 6 shards (`33,305` rows), and synced Drive
+
+## Locked Stage 1 Baseline Staircase (`max_new_tokens=1024`, Offline-Rescored)
+- **Locked Teacher (`M1`):** `allenai/OLMo-2-0325-32B-Instruct` (64L, GQA 8 KV heads; `3-shot` valid exemplars on `BoardgameQA`, `0-shot` chat on other 5 benchmarks).
+- **Locked Depth-Matched Zero-Shot References:** `allenai/OLMo-2-1124-7B-Instruct` (32L = $k=3$) and `allenai/OLMo-2-1124-13B-Instruct` (40L = $k=4$).
+- **Locked 5 `BBH` Subtasks (`1,250` items):** `logical_deduction_five_objects`, `logical_deduction_seven_objects`, `navigate`, `web_of_lies`, `boolean_expressions` (dropped `dyck_languages`, `tracking_shuffled_objects_five_objects`, `tracking_shuffled_objects_seven_objects`).
+- **Benchmark Accuracy (`M2 1B 3-shot` → `7B` → `13B` → `32B`):**
+  - `boardgameqa` (`500`): `35.40%` → `41.40%` → `45.80%` → **`59.40%`** (`32B` 3-shot, `0.00%` fail; `41.60%` 0-shot)
+  - `tabfact` (`1,000`): `44.50%` → `62.40%` → `74.00%` → **`82.40%`** (`0.10%` fail)
+  - `bbh` locked 5 (`1,250`): `40.80%` → `60.64%` → `69.68%` → **`78.88%`** (`ld5: 21.6→42.4→58.0→72.0`, `ld7: 17.6→37.6→48.0→58.4`, `nav: 54.8→67.6→76.4→86.8`, `wol: 48.8→74.4→82.0→88.8`, `bool: 61.2→81.2→84.0→88.4`)
+  - `arc_challenge` (`1,172`): `40.61%` → `77.56%` → `85.32%` → **`92.58%`** (`0.09%` fail)
+  - `gsm8k` (`1,319`): `26.99%` → `86.20%` → `89.39%` → **`92.42%`** (`0.08%` fail)
+  - `mmlu` (`570`): `20.35%` → `60.35%` → `65.09%` → **`75.09%`** (`1.05%` fail)
 
 ## Milestone 3 Checklist (Local `fp32` Verification Complete)
 - [x] **Slice 1:** Implement `PerLoopKVCache` (`src/llm_looping/models/kv_cache.py`) & `LoopedOLMo2` (`src/llm_looping/models/looped_olmo2.py`: `4/8/4` partition, Pass 1 identity, `tanh(a)` gate, `β ⊙ e` anchor, single shared `step_emb`, per-loop gradient checkpointing, checkpoint save/load) + `tests/test_looped_olmo2.py` & `tests/test_kv_cache.py`
@@ -36,7 +52,7 @@
 - **Dataset Provenance Verified:** `maveriq/bigbenchhard@a493490a030bfe06c7baa2db022263afbfa04cfb` (`data_dir=<subtask>`, `split="train"`, no silent fallback; verified 100% row-for-row identical to upstream `suzgunmirac/BIG-Bench-Hard`); `wenhu/tab_fact@refs/convert/parquet`; exact validation/dev exemplar IDs and TabFact `table_id`s logged in `stage1_prompt_length_audit.json`.
 - **BoardgameQA 15-Subset Invariant Verified (`Plan Review.md` §9.2):** All `15` subsets (`1,000` train / `500` valid / `1,000` test each = `37,500` rows checked exhaustively) carry structured `facts`, `rules`, gold `proof`, and valid `label` (`Binary-*` 2-label, others 3-label; `0` cross-split overlaps). Stratified `500`-item test split matches the `15`-subset training mix (`68` depth-1, `364` depth-2, `68` depth-3).
 - **Prompt Length Audit (`max_new_tokens=1024`, `max_context=4096`, `0` overflows across all 6 benchmarks):**
-  - `boardgameqa`: `n=500`, locked `3shot`, `max_0shot=1058`, `max_3shot=1753` (`overflow=0`)
+  - `boardgameqa`: `n=500`, locked `3shot`, `max_0shot=1073`, `max_3shot=1813` (`overflow=0`)
   - `tabfact`: `n=1000` (`test-complex`, 500/500, `≤2/table_id`, `659` unique tables, `table_id` preserved), locked `3shot` (3 distinct validation tables with worked CoTs), `max_0shot=1877`, `max_3shot=2531` (`overflow=0`)
   - `bbh`: `n=2000` (8 candidate subtasks × 250, format cues + `web_of_lies` deduped), locked `3shot`, `max_0shot=239`, `max_3shot=989` (`overflow=0`)
   - `arc_challenge`: `n=1172` (labels normalized `1..5 -> A..E`, per-item `valid_choices`), locked `3shot` (worked science CoTs), `max_0shot=201`, `max_3shot=515` (`overflow=0`)
@@ -60,3 +76,4 @@
 - **2026-12-10 14:15 MST — Milestone 3 Complete (Local CPU `fp32`):** Implemented `PerLoopKVCache` (`kv_cache.py`), `LoopedOLMo2` (`looped_olmo2.py`), and `run_loop_probes` (`probes.py` + `LOOP_PROBES_SCHEMA`) in two verified slices. Passed all 5 `CONSTRAINTS.md` gates (`65 passed` in `4.67s`): step-0 identity `< 1e-6` across `k=1..4`, 2-step stabilizer gradient wake-up, unbounded signed `tanh(a)`, per-loop gradient checkpointing parity, `k=5,6` extrapolation, per-`(layer, loop_step)` KV-cache parity `< 1e-5` (including left-padded batches + `batch_select_indices` eviction), and single-pass early-exit probe parity `< 1e-6`.
 - **2026-12-10 14:23 MST — Live L4 Mid-Run Check (`7B-Instruct` @ `3,573/6,561`):** Verified `arc_challenge` (`75.34%`, `2.65%` fail) and all 8 `bbh` subtasks (`41.90%`, `4.00%` fail), and caught `71.82%` parse fail on `boardgameqa` (`401/500`) plus `_FINAL_ANSWER_RE` newline swallow on `ARC`. Recorded the one-pass post-L4 fix checklist in `Current State` before running `M1 (13B)` on A100.
 - **2026-12-10 16:30 MST — Completed L4 Audit & Post-L4 Stage 1 Fixes (Option B, `max_new_tokens=1024`):** Inspected all `19,683` finished L4 rows (`7B` + `M2 3-shot` + `M2 0-shot`); additionally caught `80/85` `ANSWER`-echo fails on `7B TabFact`, `47.1%` Depth-3 / `11.0%` Depth-2 verbosity cutoffs on `7B BoardgameQA`, and `61/500` `"and the answer is 'no'/'yes'"` early stops on `M2 1B 3-shot BoardgameQA`. Applied user-approved narrow `768 → 1024` edit to `docs/decisions.md`, implemented all prompt/exemplar/parser/CLI/notebook Option B fixes on `fix/m1-prompt-and-parser` (`79 passed`, `ruff`/`mypy` clean), merged to `main`, regenerated `stage1_candidate_items.parquet` (`6,561` items, all `3shot`, `0` overflows at `1024`), rebuilt `git archive` tarball, and synced all 4 Stage 1 files on Google Drive.
+- **2026-12-10 20:10 MST — Milestone 1 Complete & Locked (`M1 = OLMo-2-0325-32B-Instruct`, 5 Locked `BBH` Subtasks):** Added Modal 1.7 `H100`/`A100-80GB` offline vLLM runner (`scripts/modal_stage1_13b.py`), ran complete `13B` and `32B` Stage 1 sweeps (`6,561` items each + `32B` 3-shot `BoardgameQA` = `59.40%` / `0.00%` fail, `TabFact` = `82.40%` / `0.10%` fail), finalized nested-LaTeX & `TabFact` statement-prefix strict parsing (`88 passed`), updated `docs/decisions.md` & `config.py` (user-approved: `M1 = 32B`, `7B`/`13B` references, 5 non-collapsed `BBH` subtasks `1,250` items), rescored & merged all 6 shards (`33,305` rows), rebuilt `git archive` tarball, and synced all Stage 1 results & artifacts to Google Drive.
