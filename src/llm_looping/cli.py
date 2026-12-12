@@ -11,9 +11,13 @@ import typer
 
 from llm_looping.config import (
     BASE_1B_ID,
+    CONTROL_BENCHMARKS,
     DEFAULT_SEED,
+    FAR_OOD_BENCHMARKS,
+    IN_DOMAIN_BENCHMARKS,
     M1_TEACHER_ID,
     MAX_NEW_TOKENS,
+    NEAR_OOD_BENCHMARKS,
     PILOT_DATA_FRACTION,
     PILOT_VAL_EVERY_STEPS,
     PROBE_DEFAULT_INIT_GATE_AS,
@@ -626,9 +630,13 @@ def eval_looped(
         bool,
         typer.Option(
             "--stop-on-final-answer/--no-stop-on-final-answer",
-            help="Evict sequence early on newline after a non-empty `Final Answer: ...` line",
+            help=(
+                "Evict sequence early on newline after the first non-empty `Final Answer: ...` "
+                "line. Off by default: Stage 1 vLLM references never stopped early, and the "
+                "answer extractor reads the LAST Final Answer line."
+            ),
         ),
-    ] = True,
+    ] = False,
     locked_only: Annotated[
         bool,
         typer.Option(
@@ -742,6 +750,16 @@ def check_parity(
         vllm_model_id=vllm_model_id,
         max_acc_diff_pp=max_acc_diff_pp,
         min_exact_agreement=min_exact_agreement,
+        # Every locked benchmark present in the vLLM reference must also be in the PyTorch run
+        required_benchmarks=sorted(
+            set(vllm_df.filter(pl.col("model_id") == vllm_model_id)["benchmark"].to_list())
+            & {
+                *IN_DOMAIN_BENCHMARKS,
+                *NEAR_OOD_BENCHMARKS,
+                *FAR_OOD_BENCHMARKS,
+                *CONTROL_BENCHMARKS,
+            }
+        ),
     )
     payload = report.to_dict()
     if output_json is not None:
@@ -772,6 +790,12 @@ def merge_evals(
             help="Filter merged rows to the 6 locked benchmarks (5 locked BBH subtasks)",
         ),
     ] = True,
+    candidates_parquet: Annotated[
+        Path | None,
+        typer.Option(
+            help="Frozen stage1_candidate_items.parquet; every run must cover its locked items"
+        ),
+    ] = None,
 ) -> None:
     """Merge Stage 5 1B evaluation shards (+ optional Stage 1 references) into one Parquet."""
     merge_stage5_eval_shards(
@@ -779,6 +803,7 @@ def merge_evals(
         merged_output=output_parquet,
         stage1_predictions_parquet=stage1_predictions,
         locked_only=locked_only,
+        candidates_parquet=candidates_parquet,
     )
     print_stage5_eval_summary(output_parquet)
 
