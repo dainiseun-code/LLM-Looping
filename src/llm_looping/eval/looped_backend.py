@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import gc
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -138,12 +138,13 @@ class LoopedPyTorchBackend:
         dtype: torch.dtype | None = None,
         device: str | torch.device | None = None,
         max_context_tokens: int = MAX_CONTEXT_TOKENS,
-        stop_on_final_answer_newline: bool = True,
+        stop_on_final_answer_newline: bool = False,
         stop_sequences: Sequence[str] | None = None,
         partition: LoopPartition | None = None,
         tokenizer_id_or_path: str | Path | None = None,
         model: LoopedOLMo2 | None = None,
         tokenizer: DecodeTokenizer | None = None,
+        require_loop_stabilizers: bool = False,
     ) -> None:
         if loop_k < 1:
             raise ValueError(f"loop_k must be >= 1, got {loop_k}")
@@ -167,6 +168,7 @@ class LoopedPyTorchBackend:
         self.batch_size = batch_size if batch_size is not None else default_batch_size_for_k(loop_k)
         self.max_context_tokens = max_context_tokens
         self.stop_on_final_answer_newline = stop_on_final_answer_newline
+        self.require_loop_stabilizers = require_loop_stabilizers
         self.stop_sequences: tuple[str, ...] = (
             tuple(STOP_SEQUENCES) if stop_sequences is None else tuple(stop_sequences)
         )
@@ -228,6 +230,7 @@ class LoopedPyTorchBackend:
             partition=self.partition,
             loop_gradient_checkpointing=False,
             torch_dtype=self._dtype,
+            require_loop_stabilizers=self.require_loop_stabilizers,
         )
         model.to(device=self._device)
         model.eval()
@@ -480,6 +483,8 @@ class ParityCheckReport:
     per_prompt_mode: dict[str, dict[str, Any]]
     per_benchmark: dict[str, dict[str, Any]]
     passed: bool
+    missing_benchmarks: tuple[str, ...] = ()
+    per_benchmark_agreement_passed: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -494,6 +499,8 @@ class ParityCheckReport:
             "min_exact_agreement": self.min_exact_agreement,
             "per_prompt_mode": self.per_prompt_mode,
             "per_benchmark": self.per_benchmark,
+            "missing_benchmarks": list(self.missing_benchmarks),
+            "per_benchmark_agreement_passed": self.per_benchmark_agreement_passed,
             "passed": self.passed,
         }
 
@@ -539,12 +546,16 @@ def verify_vllm_parity(
     vllm_model_id: str = BASE_1B_ID,
     max_acc_diff_pp: float = STAGE5_PARITY_MAX_ACC_DIFF_PP,
     min_exact_agreement: float = STAGE5_PARITY_MIN_EXACT_AGREEMENT,
+    required_benchmarks: Collection[str] | None = None,
 ) -> ParityCheckReport:
     """Verify Milestone 5 `M2 (k=1)` PyTorch parity against Stage 1 `vLLM` predictions.
 
     Requires BOTH overall and every evaluated `prompt_mode` slice to satisfy:
     - `abs(pytorch_acc - vllm_acc) <= max_acc_diff_pp` (default `1.0` percentage point), and
     - `exact_answer_agreement >= min_exact_agreement` (default `0.97`).
+
+    Every benchmark slice must also reach `min_exact_agreement`, and when `required_benchmarks`
+    is given, each must be present in the PyTorch rows (so a one-benchmark run cannot pass).
     """
     pt = pytorch_df.filter(pl.col("loop_k") == 1)
     if pytorch_model_id is not None:
@@ -616,8 +627,18 @@ def verify_vllm_parity(
             min_exact_agreement=min_exact_agreement,
         )
 
-    passed = bool(overall["passed"]) and all(
-        bool(stats["passed"]) for stats in per_prompt_mode.values()
+    missing = tuple(
+        sorted(set(required_benchmarks or ()) - {str(b) for b in joined["benchmark"].unique()})
+    )
+    bench_agreement_ok = all(
+        float(stats["exact_answer_agreement"]) >= min_exact_agreement
+        for stats in per_benchmark.values()
+    )
+    passed = (
+        bool(overall["passed"])
+        and all(bool(stats["passed"]) for stats in per_prompt_mode.values())
+        and bench_agreement_ok
+        and not missing
     )
     return ParityCheckReport(
         n_items=int(overall["n_items"]),
@@ -632,4 +653,6 @@ def verify_vllm_parity(
         per_prompt_mode=per_prompt_mode,
         per_benchmark=per_benchmark,
         passed=passed,
+        missing_benchmarks=missing,
+        per_benchmark_agreement_passed=bench_agreement_ok,
     )
