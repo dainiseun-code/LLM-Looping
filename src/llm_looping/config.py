@@ -50,7 +50,7 @@ STAGE4_NUM_EPOCHS = 3
 STAGE4_MICRO_BATCH_SIZE = 2
 STAGE4_GRAD_ACCUM_STEPS = 16  # effective_batch_size = 32
 STAGE4_LR_BACKBONE = 2e-5
-STAGE4_LR_GATE_A = 2e-3
+STAGE4_LR_GATE_A = 1e-3  # locked in decisions.md §6 (Cell 3a probe: coherent closing gradient)
 STAGE4_LR_ANCHOR_STEP = 5e-4
 STAGE4_WEIGHT_DECAY = 0.01
 STAGE4_ADAM_BETAS: tuple[float, float] = (0.9, 0.95)
@@ -64,12 +64,16 @@ STAGE4_SECOND_SEED = 137
 STAGE4_LOG_EVERY_STEPS = 10
 STAGE4_VAL_EVERY_EPOCHS = 0.5
 STAGE4_VAL_EVERY_STEPS = 0  # 0 = disabled (full runs use 0.5-epoch val cadence)
-STAGE4_INIT_GATE_A = 0.0  # safe default; trainer pre-opens only when explicitly configured
-STAGE4_GATE_FREEZE_STEPS = 0  # safe default; 0 = unfrozen from step 0
+# Locked M4/M5 recipe (decisions.md §5) is a_init=0.05 with 150 frozen steps; callers pass these
+# explicitly for looped arms. Defaults stay 0 because M3 rejects any nonzero gate init/freeze.
+STAGE4_INIT_GATE_A = 0.0
+STAGE4_GATE_FREEZE_STEPS = 0  # 0 = unfrozen from step 0
 STAGE4_GATE_RAMP_STEPS = 25  # linear ramp steps after gate unfreeze
 
+PROBE_FALLBACK_LR_GATE_A = 2e-3  # probe suggestion when the closing gradient is not coherent
+
 # Milestone 3.5 M5 stabilizer pilot gate thresholds (docs/implementation-plan.md §3D)
-PILOT_TARGET_STEPS = 150
+PILOT_TARGET_STEPS = 150  # legacy a_init=0 pilot length
 PILOT_PREOPEN_TARGET_STEPS = 300  # 150 frozen / 150 unfrozen when init_gate_a != 0.0
 PILOT_DATA_FRACTION = 1.0  # 100% data avoids 15%-subset Epoch-3 memorization at peak LR
 PILOT_VAL_EVERY_STEPS = 25  # 12 val points across 300 steps (6 across 150 steps)
