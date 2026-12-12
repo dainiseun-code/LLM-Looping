@@ -19,6 +19,7 @@ from llm_looping.config import (
     M1_TEACHER_ID,
     REF_7B_ID,
     REF_13B_ID,
+    STAGE6_SESOI_PP,
 )
 
 
@@ -193,6 +194,55 @@ def test_stage6_iut_pass_per_seed_failure_and_m4_trigger() -> None:
     assert rep_trig["primary_near_ood"]["gate1_m5_k3_minus_m3"]["passed"] is True
     assert rep_trig["primary_near_ood"]["gate2_loop_scaling_contrast"]["passed"] is False
     assert rep_trig["primary_near_ood"]["iut_synergy_verdict"]["final_iut_passed"] is False
+
+
+def test_sesoi_classification_outcomes_boundaries_and_invalid_inputs() -> None:
+    """decisions.md §1: classify each IUT contrast CI against the pre-registered 3 pp SESOI."""
+    classify = analyze_evals.classify_against_sesoi
+    assert pytest.approx(3.0) == STAGE6_SESOI_PP
+    cases = [
+        ((0.4, 5.0), "positive", False),
+        ((0.1, 2.0), "positive", True),  # positive takes precedence over a small upper bound
+        ((-4.0, -0.2), "negative", True),
+        ((-1.6, 1.9), "bounded_null", True),
+        ((-2.0, 4.5), "inconclusive", False),
+        ((0.0, 2.9), "bounded_null", True),  # lower bound exactly 0 is not "> 0"
+        ((-1.0, 0.0), "bounded_null", True),  # upper bound exactly 0 is not "< 0"
+        ((-1.0, 3.0), "inconclusive", False),  # upper bound exactly at SESOI does not rule it out
+    ]
+    for (lo, hi), outcome, excludes in cases:
+        got = classify(lo, hi, STAGE6_SESOI_PP)
+        assert got["outcome"] == outcome, (lo, hi)
+        assert got["excludes_gain_ge_sesoi"] is excludes, (lo, hi)
+        assert got["sesoi_pp"] == pytest.approx(3.0)
+    for bad in [(float("nan"), 1.0, 3.0), (-1.0, float("inf"), 3.0), (2.0, 1.0, 3.0)]:
+        with pytest.raises(ValueError):
+            classify(*bad)
+    for bad_sesoi in (0.0, -3.0, float("nan")):
+        with pytest.raises(ValueError):
+            classify(-1.0, 1.0, bad_sesoi)
+
+
+def test_sesoi_attached_to_near_ood_iut_contrasts_only() -> None:
+    """Near-OOD IUT contrasts carry a SESOI classification consistent with their own CI."""
+    df = _build_synthetic_eval_df(m5_s137_k3_boost=14, m4_s42_k3_boost=0)
+    rep = analyze_evals.analyze_eval_predictions(df, n_resamples=1000, bootstrap_seed=42)
+    near = rep["primary_near_ood"]
+    verdict = near["iut_synergy_verdict"]
+    for gate, verdict_key in (
+        ("gate1_m5_k3_minus_m3", "gate1_sesoi_outcome"),
+        ("gate2_loop_scaling_contrast", "gate2_sesoi_outcome"),
+    ):
+        g = near[gate]
+        expected = analyze_evals.classify_against_sesoi(g["ci_low_pp"], g["ci_high_pp"], 3.0)
+        assert g["sesoi"] == expected
+        assert verdict[verdict_key] == expected["outcome"]
+    # Synthetic gate-1 data is a clear pass, so its CI must classify as positive
+    assert near["gate1_m5_k3_minus_m3"]["sesoi"]["outcome"] == "positive"
+    # SESOI is pre-registered for Near-OOD only
+    far = rep["secondary_far_ood_gsm8k"]
+    assert "sesoi" not in far["gate1_m5_k3_minus_m3"]
+    assert "gate1_sesoi_outcome" not in far.get("iut_synergy_verdict", {})
 
 
 def test_exact_mcnemar_and_end_to_end_cli_evalscope_and_svg_plots(tmp_path: Path) -> None:
