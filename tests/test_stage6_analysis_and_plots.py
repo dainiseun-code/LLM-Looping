@@ -196,6 +196,66 @@ def test_stage6_iut_pass_per_seed_failure_and_m4_trigger() -> None:
     assert rep_trig["primary_near_ood"]["iut_synergy_verdict"]["final_iut_passed"] is False
 
 
+def test_iut_requires_m4_seed137_when_trigger_fires() -> None:
+    """Review fix 2: a fired M4 Seed-137 trigger blocks the final verdict until that seed exists."""
+    df_trig = _build_synthetic_eval_df(m5_s137_k3_boost=14, m4_s42_k3_boost=4)
+    near = analyze_evals.analyze_eval_predictions(df_trig, n_resamples=1000, bootstrap_seed=42)[
+        "primary_near_ood"
+    ]
+    verdict = near["iut_synergy_verdict"]
+    assert near["m4_seed137_conditional_trigger"]["triggered"] is True
+    assert near["gate1_m5_k3_minus_m3"]["passed"] is True
+    assert near["gate2_loop_scaling_contrast"]["passed"] is True
+    assert verdict["m4_seed137_required"] is True
+    assert verdict["m4_seed137_present"] is False
+    assert verdict["multi_seed_complete"] is False
+    assert verdict["final_iut_passed"] is False
+
+    df_trig_s137 = _build_synthetic_eval_df(
+        m5_s137_k3_boost=14, m4_s42_k3_boost=4, include_m4_seed137=True
+    )
+    near_s137 = analyze_evals.analyze_eval_predictions(
+        df_trig_s137, n_resamples=1000, bootstrap_seed=42
+    )["primary_near_ood"]
+    verdict_s137 = near_s137["iut_synergy_verdict"]
+    assert verdict_s137["m4_seed137_present"] is True
+    assert verdict_s137["multi_seed_complete"] is True
+    assert verdict_s137["final_iut_passed"] is True
+
+
+def test_iut_fails_when_a_near_ood_benchmark_is_missing() -> None:
+    """Review fix 3: dropping ARC must not silently re-weight Near-OOD to BBH-only and pass."""
+    df = _build_synthetic_eval_df(m5_s137_k3_boost=14, m4_s42_k3_boost=0).filter(
+        pl.col("benchmark") != "arc_challenge"
+    )
+    near = analyze_evals.analyze_eval_predictions(df, n_resamples=1000, bootstrap_seed=42)[
+        "primary_near_ood"
+    ]
+    assert near["missing_benchmarks"] == ["arc_challenge"]
+    assert near["gate1_m5_k3_minus_m3"]["passed"] is True
+    assert near["iut_synergy_verdict"]["all_benchmarks_present"] is False
+    assert near["iut_synergy_verdict"]["final_iut_passed"] is False
+
+
+def test_partial_seed_is_excluded_instead_of_crashing() -> None:
+    """Review fix 10: a seed missing one benchmark is left out; the report still builds."""
+    df = _build_synthetic_eval_df(m5_s137_k3_boost=14, m4_s42_k3_boost=0)
+    partial = df.filter(
+        ~(
+            (pl.col("model_id") == "m5")
+            & (pl.col("seed") == 137)
+            & (pl.col("loop_k") == 3)
+            & (pl.col("benchmark") == "arc_challenge")
+        )
+    )
+    rep = analyze_evals.analyze_eval_predictions(partial, n_resamples=500, bootstrap_seed=42)
+    near = rep["primary_near_ood"]
+    assert 137 not in near["gate1_m5_k3_minus_m3"]["seeds_used"]
+    assert 42 in near["gate1_m5_k3_minus_m3"]["seeds_used"]
+    assert near["iut_synergy_verdict"]["multi_seed_complete"] is False
+    assert near["iut_synergy_verdict"]["final_iut_passed"] is False
+
+
 def test_sesoi_classification_outcomes_boundaries_and_invalid_inputs() -> None:
     """decisions.md §1: classify each IUT contrast CI against the pre-registered 3 pp SESOI."""
     classify = analyze_evals.classify_against_sesoi
@@ -344,3 +404,37 @@ def test_exact_mcnemar_and_end_to_end_cli_evalscope_and_svg_plots(tmp_path: Path
     gallery = (fig_dir / "figures_index.html").read_text(encoding="utf-8")
     assert "Accuracy vs. Loop Depth k" in gallery
     assert "Main Figure: Pooled Near-OOD Accuracy vs. Forward FLOPs" in gallery
+
+
+def test_plot_curves_average_only_seeds_present_at_every_k() -> None:
+    """Review fix 6: an extra seed at some k must not shift that curve's points at those k."""
+
+    def _row(model_id: str, seed: int, k: int, acc: float) -> dict[str, object]:
+        return {
+            "model_id": model_id,
+            "seed": seed,
+            "prompt_mode": "0shot",
+            "loop_k": k,
+            "effective_layers": 8 + 8 * k,
+            "gflops_per_token": 1.0 * k,
+            "tflops_per_problem": 1.0 * k,
+            "in_domain_acc": acc,
+            "near_ood_acc": acc,
+            "far_ood_acc": acc,
+            "control_acc": acc,
+        }
+
+    leaderboard = [
+        _row("m5", 42, 1, 0.50),
+        _row("m5", 137, 1, 0.90),
+        _row("m5", 42, 2, 0.60),
+        _row("m3", 42, 1, 0.40),
+        _row("m3", 137, 1, 0.44),
+    ]
+    agg = {(r["model_id"], r["loop_k"]): r for r in plot_results._aggregate_seeds(leaderboard)}
+    assert agg[("m5", 1)]["n_seeds"] == 1
+    assert agg[("m5", 1)]["near_ood_acc"] == pytest.approx(0.50)
+    assert agg[("m5", 2)]["near_ood_acc"] == pytest.approx(0.60)
+    # A single-k anchor keeps every seed it has.
+    assert agg[("m3", 1)]["n_seeds"] == 2
+    assert agg[("m3", 1)]["near_ood_acc"] == pytest.approx(0.42)
