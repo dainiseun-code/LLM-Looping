@@ -68,10 +68,25 @@ def _svg_open(width: int, height: int, title: str) -> list[str]:
 
 
 def _aggregate_seeds(leaderboard: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Average leaderboard rows across seeds for clean multi-seed plotting."""
+    """Average leaderboard rows across seeds for clean multi-seed plotting.
+
+    Each (model_id, prompt_mode) curve is averaged over only the seeds present at every k on
+    that curve, so a seed that exists at some k and not others cannot create a step in the line.
+    """
+    by_curve: dict[tuple[str, str], dict[int, set[int]]] = {}
+    for row in leaderboard:
+        ks = by_curve.setdefault((str(row["model_id"]), str(row["prompt_mode"])), {})
+        ks.setdefault(int(row["loop_k"]), set()).add(int(row["seed"]))
+    common_seeds: dict[tuple[str, str], set[int]] = {
+        curve: set.intersection(*k_seeds.values()) for curve, k_seeds in by_curve.items()
+    }
+
     grouped: dict[tuple[str, str, int], list[Mapping[str, Any]]] = {}
     for row in leaderboard:
-        key = (str(row["model_id"]), str(row["prompt_mode"]), int(row["loop_k"]))
+        curve = (str(row["model_id"]), str(row["prompt_mode"]))
+        if int(row["seed"]) not in common_seeds[curve]:
+            continue
+        key = (*curve, int(row["loop_k"]))
         grouped.setdefault(key, []).append(row)
 
     out: list[dict[str, Any]] = []
