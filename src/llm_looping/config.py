@@ -111,6 +111,7 @@ STAGE6_BOOTSTRAP_RESAMPLES = 10_000
 STAGE6_BOOTSTRAP_SEED = 42
 STAGE6_CI_ALPHA = 0.05
 STAGE6_M4_SEED137_TRIGGER_PP = 1.0  # trigger M4 Seed 137 if |M4(3)-M4(1)| >= 1.0 pp or CI != 0
+STAGE6_SESOI_PP = 3.0  # pre-registered smallest effect of interest, Near-OOD IUT (decisions §1)
 LOCKED_STAGE5_BENCHMARKS: tuple[str, ...] = (
     "boardgameqa",
     "tabfact",
