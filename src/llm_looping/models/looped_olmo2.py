@@ -617,8 +617,19 @@ class LoopedOLMo2(nn.Module):
         partition: LoopPartition | None = None,
         loop_gradient_checkpointing: bool = False,
         torch_dtype: torch.dtype | None = None,
+        require_loop_stabilizers: bool = False,
     ) -> LoopedOLMo2:
-        """Load a `LoopedOLMo2` checkpoint (or retrofit a raw HF OLMo-2 checkpoint)."""
+        """Load a `LoopedOLMo2` checkpoint (or retrofit a raw HF OLMo-2 checkpoint).
+
+        With `require_loop_stabilizers=True` (trained M4/M5 checkpoints) a missing stabilizer
+        file raises: otherwise a=0 would make every k behave exactly like k=1.
+        """
+        stab_path = Path(model_dir) / LOOP_STABILIZERS_FILENAME
+        if require_loop_stabilizers and not stab_path.exists():
+            raise FileNotFoundError(
+                f"Looped checkpoint {model_dir} has no {LOOP_STABILIZERS_FILENAME}; loading it "
+                "would silently zero the loop gate (every k identical to k=1)."
+            )
         path = Path(model_dir)
         load_kwargs: dict[str, Any] = {}
         if torch_dtype is not None:
