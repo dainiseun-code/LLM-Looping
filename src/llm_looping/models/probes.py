@@ -241,12 +241,17 @@ def select_stratified_probe_items(
         sorted_keys = sorted(buckets)
         for key in sorted_keys:
             rng.shuffle(buckets[key])
+        # With more strata than items (MMLU: 57 subjects, 25 items), a fixed sorted order would
+        # always pick the alphabetically first strata. Shuffle the stratum order (seeded) then.
+        round_order = list(sorted_keys)
+        if len(round_order) > items_per_benchmark:
+            rng.shuffle(round_order)
 
         chosen: list[str] = []
         cursor = 0
         while len(chosen) < items_per_benchmark:
             progressed = False
-            for key in sorted_keys:
+            for key in round_order:
                 bucket = buckets[key]
                 if cursor < len(bucket) and len(chosen) < items_per_benchmark:
                     chosen.append(bucket[cursor])
@@ -318,6 +323,8 @@ def run_checkpoint_probes(
             partition=partition,
             loop_gradient_checkpointing=False,
             torch_dtype=dtype,
+            # Trained looped arms (m4/m5) must carry learned loop stabilizers
+            require_loop_stabilizers=model_id in {"m4", "m5"},
         )
         active_model.to(device=device)
         active_model.eval()
