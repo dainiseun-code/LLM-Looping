@@ -50,6 +50,7 @@ from llm_looping.config import (
     STAGE6_BOOTSTRAP_SEED,
     STAGE6_CI_ALPHA,
     STAGE6_M4_SEED137_TRIGGER_PP,
+    STAGE6_SESOI_PP,
 )
 from llm_looping.data.cot_gen import atomic_write_json
 from llm_looping.eval.runner import filter_locked_stage5_candidates
@@ -130,6 +131,31 @@ class BootstrapContrast:
             "n_resamples": self.n_resamples,
             "seed": self.seed,
         }
+
+
+def classify_against_sesoi(ci_low_pp: float, ci_high_pp: float, sesoi_pp: float) -> dict[str, Any]:
+    """Classify a contrast's 95% CI against the pre-registered SESOI (decisions.md §1).
+
+    positive: lower bound > 0. negative: upper bound < 0. bounded_null: CI includes 0 and the
+    upper bound is below the SESOI, ruling out gains >= SESOI. inconclusive: CI includes 0 and
+    reaches the SESOI.
+    """
+    if not (math.isfinite(ci_low_pp) and math.isfinite(ci_high_pp)):
+        raise ValueError(f"Non-finite CI bounds: [{ci_low_pp}, {ci_high_pp}]")
+    if ci_low_pp > ci_high_pp:
+        raise ValueError(f"CI lower bound {ci_low_pp} exceeds upper bound {ci_high_pp}")
+    if not (math.isfinite(sesoi_pp) and sesoi_pp > 0.0):
+        raise ValueError(f"sesoi_pp must be a positive finite number, got {sesoi_pp}")
+    excludes_gain = ci_high_pp < sesoi_pp
+    if ci_low_pp > 0.0:
+        outcome = "positive"
+    elif ci_high_pp < 0.0:
+        outcome = "negative"
+    elif excludes_gain:
+        outcome = "bounded_null"
+    else:
+        outcome = "inconclusive"
+    return {"sesoi_pp": sesoi_pp, "excludes_gain_ge_sesoi": excludes_gain, "outcome": outcome}
 
 
 def stratified_paired_bootstrap(
@@ -374,8 +400,13 @@ def _evaluate_endpoint_contrasts(
     n_resamples: int,
     bootstrap_seed: int,
     alpha: float,
+    sesoi_pp: float | None = None,
 ) -> dict[str, Any]:
-    """Compute IUT gates, draft penalty, 0-shot 2x2 interaction, and McNemar flips for a tier."""
+    """Compute IUT gates, draft penalty, 0-shot 2x2 interaction, and McNemar flips for a tier.
+
+    When `sesoi_pp` is given (pre-registered for Near-OOD only), each IUT contrast also carries a
+    `sesoi` classification of its CI.
+    """
     present_benches = [b for b in benchmarks if df.filter(pl.col("benchmark") == b).height > 0]
     if not present_benches:
         return {"available": False, "benchmarks": list(benchmarks)}
@@ -465,6 +496,10 @@ def _evaluate_endpoint_contrasts(
             "passed": ci_lower_positive and per_seed_positive,
             "mcnemar_by_seed": mcnemar_by_seed,
         }
+        if sesoi_pp is not None:
+            result["gate1_m5_k3_minus_m3"]["sesoi"] = classify_against_sesoi(
+                boot.ci_low_pp, boot.ci_high_pp, sesoi_pp
+            )
 
     # Gate 2: [M5(3) - M5(1)] - [M4(3) - M4(1)] (0-shot M5 vs primary 3-shot M4)
     shared_m5 = sorted(set(seeds_m5_k3) & set(seeds_m5_k1))
@@ -539,6 +574,10 @@ def _evaluate_endpoint_contrasts(
             "m4_k3_minus_m4_k1_3shot": boot_m4_gain.to_dict(),
             "m5_loop_mcnemar_by_seed": m5_loop_mcnemar,
         }
+        if sesoi_pp is not None:
+            result["gate2_loop_scaling_contrast"]["sesoi"] = classify_against_sesoi(
+                boot.ci_low_pp, boot.ci_high_pp, sesoi_pp
+            )
 
     # Conditional M4 Seed-137 trigger (on Seed 42 3-shot M4)
     if STAGE4_PRIMARY_SEED in seeds_m4_3s_k3 and STAGE4_PRIMARY_SEED in seeds_m4_3s_k1:
@@ -654,6 +693,9 @@ def _evaluate_endpoint_contrasts(
             "preliminary_passed": prelim_passed,
             "final_iut_passed": prelim_passed and multi_seed_complete,
         }
+        if sesoi_pp is not None:
+            result["iut_synergy_verdict"]["gate1_sesoi_outcome"] = g1["sesoi"]["outcome"]
+            result["iut_synergy_verdict"]["gate2_sesoi_outcome"] = g2["sesoi"]["outcome"]
 
     return result
 
@@ -828,6 +870,7 @@ def analyze_eval_predictions(
         n_resamples=n_resamples,
         bootstrap_seed=bootstrap_seed,
         alpha=alpha,
+        sesoi_pp=STAGE6_SESOI_PP,
     )
     far_ood = _evaluate_endpoint_contrasts(
         df,
