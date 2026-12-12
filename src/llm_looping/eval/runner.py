@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Collection
@@ -313,6 +314,70 @@ def rescore_stage1_predictions(
     return rescored
 
 
+STAGE5_PROVENANCE_SUFFIX = ".provenance.json"
+# Trained looped arms: their checkpoints must carry learned loop stabilizers
+LOOPED_ARM_IDS = frozenset({"m4", "m5"})
+
+
+def stage5_provenance_path(output_parquet: Path) -> Path:
+    """Return the sidecar JSON recording which checkpoint produced a Stage 5 shard."""
+    return output_parquet.with_name(output_parquet.name + STAGE5_PROVENANCE_SUFFIX)
+
+
+def _normalize_checkpoint_ref(checkpoint_path: str | Path) -> str:
+    text = str(checkpoint_path)
+    # Local directories are normalized; HF model IDs (e.g. `allenai/OLMo-2-0425-1B`) stay as-is
+    return os.path.normpath(text) if os.path.isabs(text) or text.startswith(".") else text
+
+
+def _atomic_write_json_text(payload: object, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _check_and_write_stage5_provenance(
+    output_parquet: Path,
+    *,
+    checkpoint_path: str | Path,
+    model_id: str,
+    prompt_mode: str,
+    seed: int,
+    loop_k: int,
+    overwrite: bool,
+) -> None:
+    """Refuse to resume a shard produced by a different checkpoint; then record provenance.
+
+    Shard names and resume keys carry model/mode/seed/k only, so without this check a run on a
+    different checkpoint (another epoch, or a retrained model) would silently reuse old rows.
+    """
+    sidecar = stage5_provenance_path(output_parquet)
+    payload = {
+        "checkpoint_path": _normalize_checkpoint_ref(checkpoint_path),
+        "model_id": model_id,
+        "prompt_mode": prompt_mode,
+        "seed": int(seed),
+        "loop_k": int(loop_k),
+    }
+    if output_parquet.exists() and not overwrite:
+        if not sidecar.exists():
+            raise RuntimeError(
+                f"{output_parquet} exists without a provenance record ({sidecar.name}), so the "
+                "checkpoint that produced it is unknown. Re-run with overwrite=True "
+                "(--overwrite) or write to a new shards directory."
+            )
+        recorded = json.loads(sidecar.read_text(encoding="utf-8"))
+        if recorded != payload:
+            raise RuntimeError(
+                f"{output_parquet} was produced by {recorded}, not {payload}. Refusing to "
+                "reuse its rows. Use a separate shards directory per checkpoint/epoch, or "
+                "overwrite=True (--overwrite) to replace it."
+            )
+        return
+    _atomic_write_json_text(payload, sidecar)
+
+
 def run_stage5_looped_eval(
     *,
     candidates_parquet: Path,
@@ -324,7 +389,7 @@ def run_stage5_looped_eval(
     loop_k: int = 1,
     max_new_tokens: int = MAX_NEW_TOKENS,
     batch_size: int | None = None,
-    stop_on_final_answer_newline: bool = True,
+    stop_on_final_answer_newline: bool = False,
     bf16: bool = True,
     tokenizer_id_or_path: str | Path | None = None,
     benchmarks: Collection[str] | None = None,
@@ -338,6 +403,15 @@ def run_stage5_looped_eval(
             f"Stage 5 1B models use plain-text prompt modes ('0shot' or 'fewshot'); "
             f"got {prompt_mode!r}."
         )
+    _check_and_write_stage5_provenance(
+        output_parquet,
+        checkpoint_path=checkpoint_path,
+        model_id=model_id,
+        prompt_mode=prompt_mode,
+        seed=seed,
+        loop_k=loop_k,
+        overwrite=overwrite,
+    )
     owns_backend = backend is None
     active_backend: GenerationBackend
     if backend is not None:
@@ -353,6 +427,7 @@ def run_stage5_looped_eval(
             dtype=dtype,
             stop_on_final_answer_newline=stop_on_final_answer_newline,
             tokenizer_id_or_path=tokenizer_id_or_path,
+            require_loop_stabilizers=model_id in LOOPED_ARM_IDS,
         )
     try:
         return run_stage1_baseline_eval(
@@ -395,8 +470,15 @@ def merge_stage5_eval_shards(
     *,
     stage1_predictions_parquet: Path | None = None,
     locked_only: bool = True,
+    candidates_parquet: Path | None = None,
 ) -> pl.DataFrame:
-    """Merge Stage 5 1B shard Parquets (+ optional Stage 1 M1/13B/7B refs) into one file."""
+    """Merge Stage 5 1B shard Parquets (+ optional Stage 1 M1/13B/7B refs) into one file.
+
+    Every Stage 5 run (model_id, seed, prompt_mode, loop_k) must cover exactly the expected item
+    set: the (locked) candidate items when `candidates_parquet` is given, otherwise the union of
+    items across all runs. Incomplete runs raise instead of reaching the IUT. Shard provenance
+    sidecars are collected into `<merged_output>.provenance.json`.
+    """
     shard_paths = sorted(p for p in shards_dir.glob("*.parquet") if p.is_file())
     if not shard_paths:
         raise FileNotFoundError(f"No shard Parquet files found in {shards_dir}")
@@ -407,6 +489,20 @@ def merge_stage5_eval_shards(
         if locked_only:
             df = filter_locked_stage5_candidates(df)
         frames.append(df)
+
+    _check_stage5_run_completeness(
+        pl.concat(frames, how="vertical"),
+        candidates_parquet=candidates_parquet,
+        locked_only=locked_only,
+    )
+    provenance = {
+        p.name: (
+            json.loads(stage5_provenance_path(p).read_text(encoding="utf-8"))
+            if stage5_provenance_path(p).exists()
+            else None
+        )
+        for p in shard_paths
+    }
 
     if stage1_predictions_parquet is not None:
         stage1_df = _load_existing_predictions(stage1_predictions_parquet)
@@ -424,7 +520,38 @@ def merge_stage5_eval_shards(
         )
     merged = merged.sort(["model_id", "seed", "prompt_mode", "loop_k", "benchmark", "item_id"])
     _atomic_write_parquet(merged, merged_output)
+    _atomic_write_json_text(provenance, stage5_provenance_path(merged_output))
     return merged
+
+
+def _check_stage5_run_completeness(
+    stage5_df: pl.DataFrame,
+    *,
+    candidates_parquet: Path | None,
+    locked_only: bool,
+) -> None:
+    run_cols = ["model_id", "seed", "prompt_mode", "loop_k"]
+    if candidates_parquet is not None:
+        cand = pl.read_parquet(candidates_parquet)
+        if locked_only:
+            cand = filter_locked_stage5_candidates(cand)
+        expected = set(cand["item_id"].to_list())
+    else:
+        expected = set(stage5_df["item_id"].to_list())
+    problems: list[str] = []
+    for key, grp in stage5_df.group_by(run_cols, maintain_order=True):
+        got = set(grp["item_id"].to_list())
+        if got != expected:
+            run = dict(zip(run_cols, key, strict=True))
+            problems.append(
+                f"{run}: {len(got)} of {len(expected)} expected items "
+                f"({len(expected - got)} missing, {len(got - expected)} unexpected)"
+            )
+    if problems:
+        raise RuntimeError(
+            "Incomplete Stage 5 runs (finish or re-run them before merging):\n  "
+            + "\n  ".join(problems)
+        )
 
 
 def print_stage5_eval_summary(predictions_parquet: Path) -> None:
