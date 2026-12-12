@@ -290,12 +290,19 @@ def _available_seeds(
     loop_k: int,
     benchmarks: Sequence[str],
 ) -> list[int]:
+    """Seeds with rows for EVERY benchmark in `benchmarks` (partial seeds are excluded).
+
+    A seed with only some benchmarks (an interrupted run) is left out instead of crashing the
+    aligned-vector step for every tier.
+    """
     sub = _slice_df(df, model_id=model_id, prompt_mode=prompt_mode, loop_k=loop_k).filter(
         pl.col("benchmark").is_in(list(benchmarks))
     )
     if sub.height == 0:
         return []
-    return sorted(int(s) for s in sub["seed"].unique().to_list())
+    need = len(set(benchmarks))
+    per_seed = sub.group_by("seed").agg(pl.col("benchmark").n_unique().alias("n_bench"))
+    return sorted(int(s) for s in per_seed.filter(pl.col("n_bench") == need)["seed"].to_list())
 
 
 def _aligned_benchmark_vectors(
@@ -437,9 +444,12 @@ def _evaluate_endpoint_contrasts(
         df, model_id=m2_id, prompt_mode="3shot", loop_k=1, benchmarks=present_benches
     )
 
+    missing_benches = [b for b in benchmarks if b not in present_benches]
     result: dict[str, Any] = {
         "available": True,
         "benchmarks": present_benches,
+        # A missing benchmark silently re-weights the pooled endpoint, so it blocks the verdict
+        "missing_benchmarks": missing_benches,
         "weights": weights,
         "seeds_found": {
             "m2_3shot": seeds_m2_3s,
@@ -682,16 +692,25 @@ def _evaluate_endpoint_contrasts(
     g2 = result.get("gate2_loop_scaling_contrast")
     if g1 is not None and g2 is not None:
         required_seeds = {STAGE4_PRIMARY_SEED, STAGE4_SECOND_SEED}
-        multi_seed_complete = required_seeds.issubset(
-            set(g1["seeds_used"])
-        ) and required_seeds.issubset(set(g2["m5_seeds_used"]))
+        trigger = result.get("m4_seed137_conditional_trigger")
+        m4_seed137_required = bool(trigger is not None and trigger["triggered"])
+        m4_seed137_present = STAGE4_SECOND_SEED in set(g2["m4_seeds_used"])
+        multi_seed_complete = (
+            required_seeds.issubset(set(g1["seeds_used"]))
+            and required_seeds.issubset(set(g2["m5_seeds_used"]))
+            and (m4_seed137_present or not m4_seed137_required)
+        )
+        all_benchmarks_present = not missing_benches
         prelim_passed = bool(g1["passed"]) and bool(g2["passed"])
         result["iut_synergy_verdict"] = {
             "gate1_passed": bool(g1["passed"]),
             "gate2_passed": bool(g2["passed"]),
+            "m4_seed137_required": m4_seed137_required,
+            "m4_seed137_present": m4_seed137_present,
             "multi_seed_complete": multi_seed_complete,
+            "all_benchmarks_present": all_benchmarks_present,
             "preliminary_passed": prelim_passed,
-            "final_iut_passed": prelim_passed and multi_seed_complete,
+            "final_iut_passed": prelim_passed and multi_seed_complete and all_benchmarks_present,
         }
         if sesoi_pp is not None:
             result["iut_synergy_verdict"]["gate1_sesoi_outcome"] = g1["sesoi"]["outcome"]
