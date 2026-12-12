@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -33,7 +35,9 @@ from llm_looping.eval.runner import (
     merge_stage5_eval_shards,
     run_stage1_baseline_eval,
     run_stage5_looped_eval,
+    stage5_provenance_path,
 )
+from llm_looping.eval.vllm_backend import GenerationOutput
 from llm_looping.models.looped_olmo2 import LoopedOLMo2, LoopPartition
 from llm_looping.models.probes import (
     merge_loop_probe_shards,
@@ -829,3 +833,278 @@ def test_deterministic_iut_stratified_paired_bootstrap() -> None:
     assert res1.ci_low_pp < res1.point_pp < res1.ci_high_pp
     assert res1.n_items == 180
     assert res1.strata_counts == {"arc_challenge": 60, "bbh": 120}
+
+
+def test_stage5_default_stop_policy_matches_stage1_vllm_extraction() -> None:
+    """Review fix 1: default Stage 5 decoding must score like the Stage 1 vLLM references.
+
+    vLLM never stopped at `Final Answer:` and the extractor reads the LAST Final Answer line, so
+    the default early-stop policy must be off for the backend, the runner, and the CLI.
+    """
+    import inspect
+
+    from llm_looping.cli import eval_looped
+    from llm_looping.data.parsing import extract_final_answer
+    from llm_looping.data.prompts import STOP_SEQUENCES
+
+    assert (
+        inspect.signature(LoopedPyTorchBackend.__init__)
+        .parameters["stop_on_final_answer_newline"]
+        .default
+        is False
+    )
+    assert (
+        inspect.signature(run_stage5_looped_eval).parameters["stop_on_final_answer_newline"].default
+        is False
+    )
+    assert inspect.signature(eval_looped).parameters["stop_on_final_answer"].default is False
+
+    texts = [
+        "To find the final answer: A looks tempting.\nIt is not.\nFinal Answer: (C)\n",
+        "Final Answer: (B)\nWait, re-checking gives C.\nFinal Answer: (C)\n",
+    ]
+    for text in texts:
+        reference = extract_final_answer(text, "mcq_letter")  # Stage 1 vLLM scoring path
+        assert reference == "C"
+        _, default_text = check_stop_condition(
+            text, stop_sequences=STOP_SEQUENCES, stop_on_final_answer_newline=False
+        )
+        assert extract_final_answer(default_text, "mcq_letter") == reference
+        # The opt-in early stop keeps the first Final Answer line, which differs here
+        _, early_text = check_stop_condition(
+            text, stop_sequences=STOP_SEQUENCES, stop_on_final_answer_newline=True
+        )
+        assert extract_final_answer(early_text, "mcq_letter") != reference
+
+
+def test_verify_vllm_parity_requires_benchmark_coverage_and_per_benchmark_agreement() -> None:
+    """Review fix 9: one benchmark cannot pass alone, and no benchmark may drift below 97%."""
+    n = 200
+    truths = ["A"] * n
+    ref = _make_parity_frame(
+        model_id="allenai/OLMo-2-0425-1B", prompt_mode="3shot", preds=truths, truths=truths
+    )
+    pt_ok = _make_parity_frame(model_id="m2", prompt_mode="3shot", preds=truths, truths=truths)
+
+    full = verify_vllm_parity(
+        pt_ok, ref, pytorch_model_id="m2", required_benchmarks=("bbh", "arc_challenge")
+    )
+    assert full.passed is True
+    assert full.missing_benchmarks == ()
+
+    # Only BBH rows were evaluated: every PyTorch row matches, but ARC is missing -> FAIL
+    bbh_only = pt_ok.filter(pl.col("benchmark") == "bbh")
+    partial = verify_vllm_parity(
+        bbh_only, ref, pytorch_model_id="m2", required_benchmarks=("bbh", "arc_challenge")
+    )
+    assert partial.missing_benchmarks == ("arc_challenge",)
+    assert partial.passed is False
+
+    # BBH disagrees on 4/100 items (96%) while overall agreement is 98% and both
+    # predictions stay wrong-vs-wrong (accuracy unchanged) -> per-benchmark gate FAILS
+    preds = list(truths)
+    ref_preds = list(truths)
+    for i in (0, 2, 4, 6):  # even indices are BBH rows
+        preds[i] = "B"
+        ref_preds[i] = "C"
+    ref_drift = _make_parity_frame(
+        model_id="allenai/OLMo-2-0425-1B", prompt_mode="3shot", preds=ref_preds, truths=truths
+    )
+    pt_drift = _make_parity_frame(model_id="m2", prompt_mode="3shot", preds=preds, truths=truths)
+    drift = verify_vllm_parity(pt_drift, ref_drift, pytorch_model_id="m2")
+    assert drift.exact_answer_agreement == pytest.approx(0.98)
+    assert drift.abs_acc_diff_pp == pytest.approx(0.0)
+    assert drift.per_benchmark["bbh"]["exact_answer_agreement"] == pytest.approx(0.96)
+    assert drift.per_benchmark_agreement_passed is False
+    assert drift.passed is False
+
+
+class _CountingFakeBackend:
+    """Deterministic GenerationBackend stub that records how many prompts it generated."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def generate(
+        self,
+        prompts: Sequence[str],
+        *,
+        max_new_tokens: int = 64,
+        temperature: float = 0.0,
+        use_stop_sequences: bool = True,
+    ) -> list[GenerationOutput]:
+        self.calls += len(prompts)
+        return [GenerationOutput(text="Final Answer: proved", prompt_tokens=3, gen_tokens=4)] * len(
+            prompts
+        )
+
+    def close(self) -> None:
+        return None
+
+
+def test_stage5_shard_provenance_blocks_cross_checkpoint_reuse(tmp_path: Path) -> None:
+    """Review fix 5: a shard is never silently reused for a different checkpoint/epoch."""
+    cand = _write_mixed_candidates(tmp_path / "cand.parquet")
+    shard = tmp_path / "shards" / "m5__0shot__seed42__k3.parquet"
+    common: dict[str, Any] = {
+        "candidates_parquet": cand,
+        "output_parquet": shard,
+        "model_id": "m5",
+        "prompt_mode": "0shot",
+        "seed": 42,
+        "loop_k": 3,
+    }
+    first = _CountingFakeBackend()
+    df1 = run_stage5_looped_eval(
+        checkpoint_path="/ckpt/m5/seed_42/epoch_3", backend=first, **common
+    )
+    assert first.calls == df1.height > 0
+    sidecar = stage5_provenance_path(shard)
+    assert sidecar.exists()
+
+    # Same checkpoint -> resume; nothing regenerated
+    again = _CountingFakeBackend()
+    run_stage5_looped_eval(checkpoint_path="/ckpt/m5/seed_42/epoch_3", backend=again, **common)
+    assert again.calls == 0
+
+    # Different epoch into the same shard -> refuse instead of returning epoch_3 rows
+    other = _CountingFakeBackend()
+    with pytest.raises(RuntimeError, match="Refusing to reuse"):
+        run_stage5_looped_eval(checkpoint_path="/ckpt/m5/seed_42/epoch_1", backend=other, **common)
+    assert other.calls == 0
+
+    # Explicit overwrite regenerates everything and records the new checkpoint
+    over = _CountingFakeBackend()
+    run_stage5_looped_eval(
+        checkpoint_path="/ckpt/m5/seed_42/epoch_1", backend=over, overwrite=True, **common
+    )
+    assert over.calls == df1.height
+    assert "epoch_1" in sidecar.read_text(encoding="utf-8")
+
+    # A shard with no provenance record (unknown checkpoint) is not resumed either
+    sidecar.unlink()
+    with pytest.raises(RuntimeError, match="without a provenance record"):
+        run_stage5_looped_eval(
+            checkpoint_path="/ckpt/m5/seed_42/epoch_1", backend=_CountingFakeBackend(), **common
+        )
+
+
+def test_merge_stage5_requires_complete_runs_and_records_provenance(tmp_path: Path) -> None:
+    """Review fix 4: an interrupted run (missing items) cannot reach the IUT via merge."""
+    cand = _write_mixed_candidates(tmp_path / "cand.parquet")
+    shards = tmp_path / "shards"
+    for model_id, k in (("m5", 1), ("m5", 3)):
+        run_stage5_looped_eval(
+            candidates_parquet=cand,
+            output_parquet=shards / f"{model_id}__0shot__seed42__k{k}.parquet",
+            checkpoint_path=f"/ckpt/{model_id}/seed_42/epoch_3",
+            model_id=model_id,
+            prompt_mode="0shot",
+            seed=42,
+            loop_k=k,
+            backend=_CountingFakeBackend(),
+        )
+    merged_path = tmp_path / "eval_predictions.parquet"
+    merged = merge_stage5_eval_shards(shards, merged_path, candidates_parquet=cand)
+    n_locked = filter_locked_stage5_candidates(pl.read_parquet(cand)).height
+    assert merged.height == 2 * n_locked
+    prov = json.loads(stage5_provenance_path(merged_path).read_text(encoding="utf-8"))
+    assert prov["m5__0shot__seed42__k3.parquet"]["checkpoint_path"] == "/ckpt/m5/seed_42/epoch_3"
+
+    # Drop one benchmark from the k=3 run, as an interrupted Colab session would leave it
+    k3 = shards / "m5__0shot__seed42__k3.parquet"
+    k3_df = pl.read_parquet(k3)
+    dropped_bench = str(k3_df["benchmark"][0])
+    k3_df.filter(pl.col("benchmark") != dropped_bench).write_parquet(k3)
+    with pytest.raises(RuntimeError, match="Incomplete Stage 5 runs"):
+        merge_stage5_eval_shards(shards, merged_path, candidates_parquet=cand)
+    # Without candidates the union of items is the reference, which still catches it
+    with pytest.raises(RuntimeError, match="Incomplete Stage 5 runs"):
+        merge_stage5_eval_shards(shards, merged_path)
+
+
+def test_probe_selection_spreads_mmlu_across_subjects(tmp_path: Path) -> None:
+    """Review fix 7: with 57 subjects and 25 items, probes must not take the first 25 A-Z."""
+    subjects = [f"subject_{i:02d}" for i in range(57)]
+    rows = []
+    for subj in subjects:
+        for j in range(2):
+            rows.append(
+                {
+                    "item_id": f"mmlu_{subj}_{j}",
+                    "tier": "control",
+                    "benchmark": "mmlu",
+                    "subtask": subj,
+                    "answer_type": "mcq_letter",
+                    "valid_choices": "A,B,C,D",
+                    "question_body": f"{subj} {j}",
+                    "y_true": "A",
+                    "prompt_0shot_plain": "10 20",
+                    "prompt_0shot_chat": "10 20",
+                    "prompt_fewshot_plain": "10 20 30",
+                    "fewshot_mode": "3shot",
+                    "tokens_0shot_plain": 2,
+                    "tokens_0shot_chat": 2,
+                    "tokens_fewshot_plain": 3,
+                    "rule_depth": None,
+                    "bgqa_subset": None,
+                    "table_id": None,
+                    "table_rows": None,
+                    "mmlu_subject": subj,
+                }
+            )
+    cand = tmp_path / "mmlu_cand.parquet"
+    pl.DataFrame(rows, schema=CANDIDATE_ITEMS_SCHEMA).write_parquet(cand)
+
+    picked = select_stratified_probe_items(cand, items_per_benchmark=25, seed=42)
+    picked_subjects = picked["subtask"].to_list()
+    assert len(picked_subjects) == 25
+    assert len(set(picked_subjects)) == 25  # one item per subject, no subject twice
+    assert set(picked_subjects) != set(subjects[:25])  # not the alphabetical prefix
+    assert any(subjects.index(s) >= 25 for s in picked_subjects)
+    # Deterministic for a fixed seed
+    again = select_stratified_probe_items(cand, items_per_benchmark=25, seed=42)
+    assert again["item_id"].to_list() == picked["item_id"].to_list()
+
+
+def test_trained_looped_checkpoint_requires_stabilizer_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review fix 8: an M4/M5 checkpoint without loop stabilizers must not load as if k=1."""
+    import llm_looping.eval.runner as runner_mod
+    from llm_looping.models.looped_olmo2 import LOOP_STABILIZERS_FILENAME
+
+    _, looped = _make_tiny_olmo2(seed=7, nonzero_stabilizers=True)
+    ckpt = tmp_path / "m5_epoch_3"
+    looped.save_pretrained(ckpt)
+    assert (ckpt / LOOP_STABILIZERS_FILENAME).exists()
+    LoopedOLMo2.from_pretrained(
+        ckpt, partition=looped.partition, require_loop_stabilizers=True
+    )  # present -> loads
+
+    (ckpt / LOOP_STABILIZERS_FILENAME).unlink()
+    with pytest.raises(FileNotFoundError, match=LOOP_STABILIZERS_FILENAME):
+        LoopedOLMo2.from_pretrained(ckpt, partition=looped.partition, require_loop_stabilizers=True)
+    # M2/M3 style loads (no stabilizers expected) still work without the file
+    plain = LoopedOLMo2.from_pretrained(ckpt, partition=looped.partition)
+    assert float(plain.loop_gate_a.detach().abs().max()) == 0.0
+
+    # The Stage 5 runner requests the check for m4/m5 only
+    seen: dict[str, bool] = {}
+
+    class _RecordingBackend(_CountingFakeBackend):
+        def __init__(self, *_args: object, **kwargs: object) -> None:
+            super().__init__()
+            seen[str(len(seen))] = bool(kwargs["require_loop_stabilizers"])
+
+    monkeypatch.setattr(runner_mod, "LoopedPyTorchBackend", _RecordingBackend)
+    cand = _write_mixed_candidates(tmp_path / "cand.parquet")
+    for i, model_id in enumerate(("m2", "m3", "m4", "m5")):
+        run_stage5_looped_eval(
+            candidates_parquet=cand,
+            output_parquet=tmp_path / "shards" / f"{model_id}.parquet",
+            checkpoint_path=f"/ckpt/{model_id}",
+            model_id=model_id,
+            prompt_mode="0shot",
+        )
+        assert seen[str(i)] is (model_id in {"m4", "m5"})
