@@ -40,6 +40,7 @@ from llm_looping.config import (
     PILOT_TARGET_STEPS,
     PILOT_VAL_EVERY_STEPS,
     PROBE_DEFAULT_INIT_GATE_AS,
+    PROBE_FALLBACK_LR_GATE_A,
     PROBE_MAX_EFFECTIVE_KICK,
     PROBE_MIN_CORE_GRAD_SHIFT,
     PROBE_NUM_GRAD_DRAWS,
@@ -2510,7 +2511,7 @@ def probe_gate_init(
     qualifying = [r for r in results_by_a if r["qualifies"]]
     qualifying.sort(key=lambda r: float(r["init_gate_a"]))
     best = qualifying[0] if qualifying else None
-    suggested_lr_gate_a = STAGE4_LR_GATE_A
+    suggested_lr_gate_a = PROBE_FALLBACK_LR_GATE_A
     if best is not None:
         best_k3 = best["per_k"].get("k3") or best["per_k"].get(f"k{max_probe_k}", {})
         g_cos = best_k3.get("gate_grad_cos") or 0.0
