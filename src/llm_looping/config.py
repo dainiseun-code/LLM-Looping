@@ -103,6 +103,8 @@ STAGE5_EVAL_KS_SEED42: tuple[int, ...] = (1, 2, 3, 4)
 STAGE5_EVAL_KS_SEED137: tuple[int, ...] = (1, 3)
 STAGE5_M4_0SHOT_KS: tuple[int, ...] = (1, 3)
 STAGE5_BATCH_SIZE_BY_K: dict[int, int] = {1: 32, 2: 32, 3: 24, 4: 16}
+STAGE5_MAX_KV_CACHE_GIB = 11.0
+STAGE5_GENERATION_SEMANTICS_VERSION = 1
 STAGE5_PROBE_ITEMS_PER_BENCHMARK = 25  # 25 x 6 locked benchmarks = 150 prompts (~100-200 spec)
 STAGE5_PROBE_DEFAULT_MAX_K = 4
 

@@ -9,7 +9,11 @@ with length-sorted batching, dynamic batch-size capping by `k`, stop-string + ea
 from __future__ import annotations
 
 import gc
+import math
 import re
+import sys
+import time
+from contextlib import ExitStack
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +28,7 @@ from llm_looping.config import (
     MAX_CONTEXT_TOKENS,
     MAX_NEW_TOKENS,
     STAGE5_BATCH_SIZE_BY_K,
+    STAGE5_MAX_KV_CACHE_GIB,
     STAGE5_PARITY_MAX_ACC_DIFF_PP,
     STAGE5_PARITY_MIN_EXACT_AGREEMENT,
     TEMPERATURE,
@@ -126,6 +131,14 @@ def _resolve_pad_token_id(
     return 0
 
 
+def kv_batch_bytes(lengths: Sequence[int], context: int, max_new: int, per_token: int) -> int:
+    """Eviction removes rows, not the surviving shorter rows' left padding."""
+    if max(lengths) > context:
+        raise ValueError(f"Prompt length {max(lengths)} exceeds max_context_tokens={context}.")
+    physical = max(lengths) + min(max(0, max_new), context - min(lengths))
+    return len(lengths) * physical * per_token
+
+
 class LoopedPyTorchBackend:
     """Unified PyTorch greedy generation backend for M2, M3, M4, and M5 across `k = 1..4+`."""
 
@@ -135,6 +148,7 @@ class LoopedPyTorchBackend:
         *,
         loop_k: int = 1,
         batch_size: int | None = None,
+        max_kv_cache_gb: float | None = STAGE5_MAX_KV_CACHE_GIB,
         dtype: torch.dtype | None = None,
         device: str | torch.device | None = None,
         max_context_tokens: int = MAX_CONTEXT_TOKENS,
@@ -150,6 +164,12 @@ class LoopedPyTorchBackend:
             raise ValueError(f"loop_k must be >= 1, got {loop_k}")
         if batch_size is not None and batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if max_kv_cache_gb is not None and (
+            not math.isfinite(max_kv_cache_gb) or max_kv_cache_gb <= 0
+        ):
+            raise ValueError("max_kv_cache_gb must be finite and positive")
+        self.kv_limit = None if max_kv_cache_gb is None else int(max_kv_cache_gb * 2**30)
+        self._retry_caps: dict[tuple[int, int], int] = {}
         if max_context_tokens < 2:
             raise ValueError(f"max_context_tokens must be >= 2, got {max_context_tokens}")
         if (model is None) != (tokenizer is None):
@@ -302,8 +322,10 @@ class LoopedPyTorchBackend:
 
         kv_cache = PerLoopKVCache()
 
-        with torch.inference_mode():
+        with torch.inference_mode(), ExitStack() as cleanup:
+            cleanup.callback(kv_cache.reset)
             prefill_out = model(
+                logits_to_keep=1,
                 input_ids=prefill_ids,
                 attention_mask=attn_mask,
                 position_ids=pos_ids,
@@ -312,6 +334,7 @@ class LoopedPyTorchBackend:
                 use_cache=True,
             )
             next_tokens = prefill_out.logits[:, -1, :].argmax(dim=-1)
+            del prefill_out
 
             for step in range(max_steps):
                 next_token_list = next_tokens.tolist()
@@ -379,6 +402,7 @@ class LoopedPyTorchBackend:
                     use_cache=True,
                 )
                 next_tokens = step_out.logits[:, -1, :].argmax(dim=-1)
+                del step_out
 
         outputs: list[GenerationOutput] = []
         for idx in range(bsz):
@@ -400,6 +424,28 @@ class LoopedPyTorchBackend:
                 )
             )
         return outputs
+
+    def _pack(self, model: LoopedOLMo2, lengths: list[int], max_new: int) -> int:
+        cfg, part = model.config, model.partition
+        slots = part.prelude_layers + self.loop_k * part.core_layers + part.coda_layers
+        dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+        per_token = (
+            2 * cfg.num_key_value_heads * dim * next(model.parameters()).element_size() * slots
+        )
+        cap = self.batch_size
+        for n, length in enumerate(lengths, 1):
+            needed = kv_batch_bytes(lengths[:n], self.max_context_tokens, max_new, per_token)
+            cap = min(cap, self._retry_caps.get((self.loop_k, length // 512), cap))
+            if n > cap:
+                return n - 1
+            if self.kv_limit is not None and needed > self.kv_limit:
+                if n == 1:
+                    print(
+                        f"[eval] singleton prompt={length} KV={needed} exceeds budget={self.kv_limit}",
+                        file=sys.stderr,
+                    )
+                return max(1, n - 1)
+        return len(lengths)
 
     def generate(
         self,
@@ -435,21 +481,62 @@ class LoopedPyTorchBackend:
         order = sorted(range(len(encoded_prompts)), key=lambda i: (len(encoded_prompts[i]), i))
         results: list[GenerationOutput | None] = [None] * len(encoded_prompts)
 
+        start = 0
+        cuda = self._device.type == "cuda"
         try:
-            for start in range(0, len(order), self.batch_size):
-                chunk_indices = order[start : start + self.batch_size]
+            while start < len(order):
+                window = order[start : start + self.batch_size]
+                size = self._pack(model, [len(encoded_prompts[i]) for i in window], max_new_tokens)
+                chunk_indices = window[:size]
                 chunk_ids = [encoded_prompts[i] for i in chunk_indices]
-                chunk_outs = self._generate_batch(
-                    model,
-                    tokenizer,
-                    chunk_ids,
-                    max_new_tokens=max_new_tokens,
-                    use_stop_sequences=use_stop_sequences,
-                    eos_token_ids=eos_token_ids,
-                    pad_token_id=pad_token_id,
+                longest = len(chunk_ids[-1])
+                if cuda:
+                    torch.cuda.reset_peak_memory_stats(self._device)
+                began = time.monotonic()
+                try:
+                    chunk_outs = self._generate_batch(
+                        model,
+                        tokenizer,
+                        chunk_ids,
+                        max_new_tokens=max_new_tokens,
+                        use_stop_sequences=use_stop_sequences,
+                        eos_token_ids=eos_token_ids,
+                        pad_token_id=pad_token_id,
+                    )
+                except torch.cuda.OutOfMemoryError:
+                    chunk_outs = None
+                elapsed = max(time.monotonic() - began, 1e-9)
+                info = (
+                    f"[eval] {self.model_id_or_path} k={self.loop_k} wave={start}:{start + size}/{len(order)} "
+                    f"bsz={size} prompt={longest} max_new={max_new_tokens} elapsed={elapsed:.2f}s"
+                )
+                if cuda:
+                    info += (
+                        f" peak_allocated={torch.cuda.max_memory_allocated(self._device) / 2**30:.2f}GiB"
+                        f" peak_reserved={torch.cuda.max_memory_reserved(self._device) / 2**30:.2f}GiB"
+                    )
+                if chunk_outs is None:
+                    # The traceback must release the failed frame before allocator cleanup.
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    if size == 1:
+                        raise torch.cuda.OutOfMemoryError(
+                            f"{info} singleton CUDA OOM; KV budget={self.kv_limit} bytes"
+                        )
+                    cap = size // 2
+                    print(f"{info} CUDA OOM; retry cap={cap}", file=sys.stderr)
+                    for ids in chunk_ids:
+                        key = (self.loop_k, len(ids) // 512)
+                        self._retry_caps[key] = min(cap, self._retry_caps.get(key, cap))
+                    continue
+                generated = sum(o.gen_tokens for o in chunk_outs)
+                print(
+                    f"{info} max_gen={max(o.gen_tokens for o in chunk_outs)} tokens/s={generated / elapsed:.1f}",
+                    file=sys.stderr,
                 )
                 for orig_idx, out in zip(chunk_indices, chunk_outs, strict=True):
                     results[orig_idx] = out
+                start += size
         finally:
             if was_training:
                 model.train()

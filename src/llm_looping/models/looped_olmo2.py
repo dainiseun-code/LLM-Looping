@@ -376,6 +376,7 @@ class LoopedOLMo2(nn.Module):
         self,
         core_hidden: torch.Tensor,
         *,
+        token_indices: torch.Tensor | None = None,
         causal_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         position_ids: torch.Tensor,
@@ -391,6 +392,10 @@ class LoopedOLMo2(nn.Module):
             cache=cache,
             use_cache=use_cache,
         )
+        if token_indices is not None:
+            if token_indices.shape != (normed.size(0),):
+                raise ValueError("Expected one token index per row")
+            normed = normed[torch.arange(normed.size(0), device=normed.device), token_indices]
         logits: torch.Tensor = self.base_model.lm_head(normed)
         return logits
 
@@ -398,6 +403,7 @@ class LoopedOLMo2(nn.Module):
         self,
         loop_hiddens: tuple[torch.Tensor, ...],
         *,
+        token_indices: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
@@ -422,6 +428,7 @@ class LoopedOLMo2(nn.Module):
         return tuple(
             self.decode_from_core_state(
                 h_i,
+                token_indices=token_indices,
                 causal_mask=causal_mask,
                 position_embeddings=position_embeddings,
                 position_ids=position_ids,
@@ -559,8 +566,11 @@ class LoopedOLMo2(nn.Module):
         kv_cache: PerLoopKVCache | None = None,
         use_cache: bool = False,
         return_loop_hiddens: bool = False,
+        logits_to_keep: int = 0,
     ) -> LoopedOLMo2Output:
         """Run `Prelude -> Core (x num_loops) -> Coda -> lm_head` with optional per-loop cache."""
+        if logits_to_keep < 0 or (labels is not None and logits_to_keep):
+            raise ValueError("logits_to_keep must be nonnegative and zero with labels")
         normed, active_cache, prelude_e, loop_hiddens = self.forward_hidden(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -571,7 +581,7 @@ class LoopedOLMo2(nn.Module):
             use_cache=use_cache,
             return_loop_hiddens=return_loop_hiddens,
         )
-        logits: torch.Tensor = self.base_model.lm_head(normed)
+        logits: torch.Tensor = self.base_model.lm_head(normed[:, -logits_to_keep:, :])
 
         loss: torch.Tensor | None = None
         if labels is not None:

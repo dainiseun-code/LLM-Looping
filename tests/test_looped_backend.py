@@ -28,6 +28,7 @@ from llm_looping.eval.looped_backend import (
     LoopedPyTorchBackend,
     check_stop_condition,
     default_batch_size_for_k,
+    kv_batch_bytes,
     verify_vllm_parity,
 )
 from llm_looping.eval.runner import (
@@ -120,6 +121,83 @@ def _make_tiny_olmo2(
             looped.refinement_step_emb.copy_(torch.randn_like(looped.refinement_step_emb) * 0.2)
     looped.eval()
     return base, looped
+
+
+def test_projection_and_probe_positions() -> None:
+    from llm_looping.models.kv_cache import PerLoopKVCache
+    from llm_looping.models.probes import ProbePrompt, run_loop_probes
+
+    base, model = _make_tiny_olmo2(nonzero_stabilizers=True)
+    ids = torch.tensor([[3, 4, 5], [2, 3, 4]])
+    for k in (1, 3):
+        full = model(ids, num_loops=k, return_loop_hiddens=True)
+        for cached in (True, False):
+            sliced = model(
+                ids,
+                num_loops=k,
+                use_cache=cached,
+                kv_cache=PerLoopKVCache() if cached else None,
+                logits_to_keep=1,
+            )
+            torch.testing.assert_close(sliced.logits, full.logits[:, -1:], atol=1e-6, rtol=0)
+        assert full.loop_hiddens is not None
+        all_steps = model.compute_early_exit_logits(full.loop_hiddens)
+        subset = model.compute_early_exit_logits(
+            full.loop_hiddens, token_indices=torch.tensor([2, 1])
+        )
+        for expected, actual in zip(all_steps, subset, strict=True):
+            torch.testing.assert_close(actual, expected[[0, 1], [2, 1]], atol=1e-6, rtol=0)
+    with pytest.raises(ValueError):
+        model(ids, labels=ids, logits_to_keep=1)
+    with pytest.raises(ValueError):
+        model(ids, logits_to_keep=-1)
+    shapes: list[torch.Size] = []
+    hook = base.lm_head.register_forward_pre_hook(lambda _, args: shapes.append(args[0].shape))
+    prompts = [ProbePrompt("long", "bbh", [2, 3, 4]), ProbePrompt("short", "bbh", [3])]
+    df = run_loop_probes(
+        model=model, prompts=prompts, model_id="m5", seed=42, max_k=3, batch_size=2, pad_token_id=0
+    )
+    assert df["item_id"].to_list() == ["long"] * 3 + ["short"] * 3
+    assert shapes == [(2, 32)] * 3
+    shapes.clear()
+    LoopedPyTorchBackend(model=model, tokenizer=_FakeTokenTokenizer()).generate(
+        ["2 3", "3"], max_new_tokens=2
+    )
+    assert shapes and all(shape[1] == 1 for shape in shapes)
+    hook.remove()
+
+
+def test_kv_limits_and_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert kv_batch_bytes([100, 3900], 4096, 1024, 2) == 2 * (3900 + 1024) * 2
+    for k, cap in enumerate((25, 16, 12, 10), 1):
+        per = 2 * 16 * 128 * 2 * (8 + 8 * k)
+        assert kv_batch_bytes([2531] * cap, 4096, 1024, per) <= 11 * 2**30
+        assert kv_batch_bytes([2531] * (cap + 1), 4096, 1024, per) > 11 * 2**30
+    _, model = _make_tiny_olmo2()
+    backend = LoopedPyTorchBackend(model=model, tokenizer=_FakeTokenTokenizer())
+    prompts = ["3 5", "4", "6", "2 4 5"]
+    expected = backend.generate(prompts, max_new_tokens=2)
+    original = backend._generate_batch
+    attempts: list[int] = []
+
+    def fail(*args: Any, **kwargs: Any) -> list[GenerationOutput]:
+        attempts.append(len(args[2]))
+        if attempts[-1] > 1:
+            raise torch.cuda.OutOfMemoryError()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "_generate_batch", fail)
+    assert backend.generate(prompts, max_new_tokens=2) == expected
+    assert attempts == [4, 2, 1, 1, 1, 1]
+    backend.set_loop_k(2)
+    assert backend._pack(model, [1, 2], 2) == 2
+
+    def fatal(*args: Any, **kwargs: Any) -> list[GenerationOutput]:
+        raise torch.cuda.OutOfMemoryError()
+
+    monkeypatch.setattr(backend, "_generate_batch", fatal)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="singleton"):
+        backend.generate(["4"])
 
 
 def test_default_batch_size_and_stop_conditions() -> None:

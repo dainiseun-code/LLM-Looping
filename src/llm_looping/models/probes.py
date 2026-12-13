@@ -111,17 +111,19 @@ def run_loop_probes(
     stab_base = model.stabilizer_stats()
     step_emb_norm = stab_base["step_emb_norm"]
 
-    rows: list[dict[str, object]] = []
+    ordered = sorted(range(len(prompts)), key=lambda i: len(prompts[i].input_ids))
+    by_prompt: list[list[dict[str, object]]] = [[] for _ in prompts]
     try:
-        with torch.no_grad():
+        with torch.inference_mode():
             for start in range(0, len(prompts), batch_size):
-                batch = prompts[start : start + batch_size]
+                indices = ordered[start : start + batch_size]
+                batch = [prompts[i] for i in indices]
                 input_ids, attn_mask, pos_ids, last_idxs = _collate_probe_batch(
                     batch,
                     pad_token_id=pad_token_id,
                     device=device,
                 )
-                out = model(
+                normed, _, prelude, hiddens = model.forward_hidden(
                     input_ids=input_ids,
                     attention_mask=attn_mask,
                     position_ids=pos_ids,
@@ -129,36 +131,39 @@ def run_loop_probes(
                     use_cache=False,
                     return_loop_hiddens=True,
                 )
-                assert out.prelude_hidden is not None
-                assert out.loop_hiddens is not None
+                del normed
+                assert prelude is not None and hiddens is not None
+                last = torch.tensor(last_idxs, device=device)
+                select = (torch.arange(len(batch), device=device), last)
 
                 early_exit_logits = model.compute_early_exit_logits(
-                    out.loop_hiddens,
+                    hiddens,
+                    token_indices=last,
                     attention_mask=attn_mask,
                     position_ids=pos_ids,
                 )
 
-                prelude_cpu = out.prelude_hidden.detach().float().cpu()
-                hiddens_cpu = [h.detach().float().cpu() for h in out.loop_hiddens]
-                logits_cpu = [lg.detach().float().cpu() for lg in early_exit_logits]
+                prelude_cpu = prelude[select].cpu().float()
+                hiddens_cpu = [h[select].cpu().float() for h in hiddens]
+                logits_cpu = [lg.cpu().float() for lg in early_exit_logits]
+                del prelude, hiddens, early_exit_logits
 
                 for b_idx, item in enumerate(batch):
-                    tok_idx = last_idxs[b_idx]
-                    e_vec = prelude_cpu[b_idx, tok_idx]
-                    final_log_probs = F.log_softmax(logits_cpu[-1][b_idx, tok_idx], dim=-1)
+                    e_vec = prelude_cpu[b_idx]
+                    final_log_probs = F.log_softmax(logits_cpu[-1][b_idx], dim=-1)
                     final_probs = final_log_probs.exp()
 
                     prev_vec = e_vec
                     for step_idx, (h_tensor, lg_tensor) in enumerate(
                         zip(hiddens_cpu, logits_cpu, strict=True), start=1
                     ):
-                        h_vec = h_tensor[b_idx, tok_idx]
+                        h_vec = h_tensor[b_idx]
                         norm_h = float(h_vec.norm().item())
                         delta_norm = float((h_vec - prev_vec).norm().item())
                         cos_prev = _cosine_sim_1d(h_vec, prev_vec)
                         cos_prelude = _cosine_sim_1d(h_vec, e_vec)
 
-                        step_log_probs = F.log_softmax(lg_tensor[b_idx, tok_idx], dim=-1)
+                        step_log_probs = F.log_softmax(lg_tensor[b_idx], dim=-1)
                         step_probs = step_log_probs.exp()
                         top1_prob, top1_id = step_probs.max(dim=-1)
                         entropy = float(-(step_probs * step_log_probs).sum().item())
@@ -170,7 +175,7 @@ def run_loop_probes(
                         )
                         ratio = step_emb_norm / norm_h if norm_h > 0.0 else 0.0
 
-                        rows.append(
+                        by_prompt[indices[b_idx]].append(
                             {
                                 "item_id": item.item_id,
                                 "benchmark": item.benchmark,
@@ -197,7 +202,7 @@ def run_loop_probes(
         if was_training:
             model.train()
 
-    df = pl.DataFrame(rows, schema=LOOP_PROBES_SCHEMA)
+    df = pl.DataFrame([row for group in by_prompt for row in group], schema=LOOP_PROBES_SCHEMA)
     if output_parquet is not None:
         _atomic_write_parquet(df, output_parquet)
     return df

@@ -2,7 +2,11 @@
 
 > **Purpose:** Persistent, step-by-step action log so work can resume seamlessly across sessions or usage-limit interruptions. Updated at every step boundary.
 
-## Current State
+## Stage 5 recovery — 2026-12-13
+
+- Cell 3 OOM: the 13.12 GiB full prompt projection exceeded 10.10 GiB available. Added last-position generation/probe projections, padded KV budgeting, peak logging and batch backoff. Tiny CPU tests passed; L4 peaks and matched parity remain unmeasured.
+
+## Earlier state
 - **Active Milestone:** **Milestone 4 — Stage 4 Cloud Training Runs (Colab L4).** Milestone 3.5 pilot PASSED under the stability-only gates (`a_init=0.05`, `lr_gate_a=1e-3`; `checkpoints/pilot_m5_preopen/`) and the `M4` 50-step smoke passed. Milestone 5 code and its ten review fixes are written ahead; its Colab runs wait on Stage 4 checkpoints. `feat/m5-eval`, `feat/m4-pilot-stability-gates` and `fix/m5-review-findings` are merged into `main` (fast-forward to `61d4a00e`; user signed off on the 9 `floor_guard` findings).
 - **Next Exact Action (Resume Here in Any New Chat):**
   1. **Run Cell 4 Seed 42 one arm per session:** `M3` first (`SEED42_MODELS = ["m3"]`). Before `M4`/`M5`, apply the 2-line val-cadence edit to the Colab copy of Cell 4 (`LOOPED_VAL_EVERY_STEPS = 100`; pass `str(LOOPED_VAL_EVERY_STEPS if is_looped else 0)` to `--val-every-steps`). Use notebook copy `1aq131lyfKKiGncMKgdejmqxtWYdj28kv`.
