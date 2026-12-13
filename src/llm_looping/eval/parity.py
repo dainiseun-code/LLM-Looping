@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any, cast
 
 import polars as pl
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from llm_looping.config import (
     BASE_1B_ID,
@@ -25,6 +26,7 @@ from llm_looping.data.prompts import STOP_SEQUENCES
 from llm_looping.eval.looped_backend import (
     DecodeTokenizer,
     LoopedPyTorchBackend,
+    _resolve_eos_token_ids,
     check_stop_condition,
 )
 from llm_looping.eval.runner import (
@@ -34,7 +36,11 @@ from llm_looping.eval.runner import (
 )
 from llm_looping.models.kv_cache import PerLoopKVCache
 from llm_looping.models.looped_olmo2 import LoopedOLMo2
-from llm_looping.models.probes import select_stratified_probe_items
+from llm_looping.models.probes import (
+    ProbePrompt,
+    run_loop_probes,
+    select_stratified_probe_items,
+)
 
 
 def diagnostic_items(candidates: Path) -> pl.DataFrame:
@@ -165,7 +171,7 @@ def validate_full_run(
     return parity_inputs(candidates, reference, paths)
 
 
-def _clip(tokens: list[int], tokenizer: Any, eos: set[int]) -> tuple[list[int], str]:
+def _clip(tokens: list[int], tokenizer: Any, eos: frozenset[int]) -> tuple[list[int], str]:
     """Apply the same first stop/EOS boundary to native HF and vLLM token streams."""
     for n, tok in enumerate(tokens):
         if tok in eos:
@@ -214,6 +220,8 @@ def compare_hf_batch(
     prompts: list[str],
     reference: dict[str, list[int]],
     limit: int,
+    *,
+    reference_texts: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Compare native, cached and padded paths without retaining full vocabulary traces."""
     device = next(model.parameters()).device
@@ -235,15 +243,19 @@ def compare_hf_batch(
         :, -1
     ]
     padded = model(ids, attention_mask=mask, position_ids=pos, logits_to_keep=1).logits[:, -1]
-    generated = native.generate(
-        input_ids=ids,
-        attention_mask=mask,
-        do_sample=False,
-        max_new_tokens=limit,
-        pad_token_id=pad,
-        use_cache=True,
-    )[:, width:].tolist()
-    eos = {tokenizer.eos_token_id, model.config.eos_token_id}
+    gen_kwargs: dict[str, Any] = {
+        "input_ids": ids,
+        "attention_mask": mask,
+        "do_sample": False,
+        "max_new_tokens": limit,
+        "pad_token_id": pad,
+        "use_cache": True,
+    }
+    if isinstance(tokenizer, PreTrainedTokenizerBase):
+        gen_kwargs["stop_strings"] = list(STOP_SEQUENCES)
+        gen_kwargs["tokenizer"] = tokenizer
+    generated = native.generate(**gen_kwargs)[:, width:].tolist()
+    eos = _resolve_eos_token_ids(tokenizer, model)
     details = []
     for i, (prompt, out) in enumerate(zip(prompts, outputs, strict=True)):
         single = ids[i : i + 1, -len(encoded[i]) :]
@@ -254,18 +266,28 @@ def compare_hf_batch(
         cache.reset()
         full = model(torch.cat([single, token], dim=1), logits_to_keep=1).logits
         hf, hf_text = _clip(generated[i], tokenizer, eos)
-        vllm, _ = _clip(reference[prompt], tokenizer, eos)
+        vllm, vllm_text = _clip(reference[prompt], tokenizer, eos)
+        expected_vllm_text = reference_texts[prompt] if reference_texts is not None else vllm_text
         actual = list(out.token_ids)
+        # vLLM with include_stop_str_in_output=False may omit the stop token(s) that
+        # LoopedPyTorchBackend retains in `actual`; do not report a false divergence if
+        # clipped text matches and `vllm` is an exact prefix of `actual`.
+        vllm_text_match = out.text == expected_vllm_text
+        if vllm_text_match and len(vllm) <= len(actual) and actual[: len(vllm)] == vllm:
+            vllm_div = None
+        else:
+            vllm_div = _divergence(model, single, actual, vllm)
         details.append(
             {
                 "first_logit_max_abs": float((first[i] - padded[i]).abs().max()),
                 "padding_max_abs": float((unpadded - padded[i]).abs().max()),
                 "cache_max_abs": float((step - full).abs().max()),
                 "hf_text_match": out.text == hf_text,
+                "vllm_text_match": vllm_text_match,
                 "looped_text": out.text,
                 "hf_text": hf_text,
                 "hf_divergence": _divergence(model, single, actual, hf),
-                "vllm_divergence": _divergence(model, single, actual, vllm),
+                "vllm_divergence": vllm_div,
                 "generated": len(actual),
             }
         )
@@ -280,30 +302,89 @@ def hf_diagnostic(candidates: Path, reference: Path) -> dict[str, Any]:
     tokenizer = AutoTokenizer.from_pretrained(BASE_1B_ID, revision=revision)
     model = LoopedOLMo2.from_pretrained(BASE_1B_ID, revision=revision, torch_dtype=torch.bfloat16)
     model.cuda().eval()
+    device = next(model.parameters()).device
     # Exercise the actual cache planner on the longest TabFact wave, outside production shards.
+    tabfact = pl.read_parquet(candidates).filter(pl.col("benchmark") == "tabfact")
     long_prompts = (
-        pl.read_parquet(candidates)
-        .filter(pl.col("benchmark") == "tabfact")
-        .sort("tokens_fewshot_plain", descending=True)["prompt_fewshot_plain"]
+        tabfact.sort("tokens_fewshot_plain", descending=True)["prompt_fewshot_plain"]
         .head(32)
+        .to_list()
     )
     backend = LoopedPyTorchBackend(model=model, tokenizer=cast(DecodeTokenizer, tokenizer))
+    stress_k: dict[str, dict[str, Any]] = {}
     for k in (1, 2, 3, 4):
         backend.set_loop_k(k)
-        backend.generate(long_prompts.to_list(), max_new_tokens=MAX_NEW_TOKENS)
+        torch.cuda.reset_peak_memory_stats(device)
+        t0 = time.monotonic()
+        outs = backend.generate(long_prompts, max_new_tokens=MAX_NEW_TOKENS)
+        stress_k[f"k{k}"] = {
+            "n_prompts": len(outs),
+            "max_prompt_tokens": max(o.prompt_tokens for o in outs),
+            "max_gen_tokens": max(o.gen_tokens for o in outs),
+            "elapsed_s": round(time.monotonic() - t0, 2),
+            "peak_allocated_gib": round(torch.cuda.max_memory_allocated(device) / 2**30, 3),
+            "peak_reserved_gib": round(torch.cuda.max_memory_reserved(device) / 2**30, 3),
+        }
+    # Also exercise Cell 7's right-padded activation probe path on the longest TabFact 0-shot items.
+    probe_rows = (
+        tabfact.sort("tokens_0shot_plain", descending=True)
+        .select(["item_id", "benchmark", "prompt_0shot_plain"])
+        .head(16)
+    )
+    probe_prompts = [
+        ProbePrompt(
+            item_id=str(row["item_id"]),
+            benchmark=str(row["benchmark"]),
+            input_ids=list(
+                tokenizer.encode(str(row["prompt_0shot_plain"]), add_special_tokens=False)
+            ),
+        )
+        for row in probe_rows.iter_rows(named=True)
+    ]
+    pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
+    torch.cuda.reset_peak_memory_stats(device)
+    t0 = time.monotonic()
+    probe_df = run_loop_probes(
+        model,
+        probe_prompts,
+        model_id="m2_stress",
+        seed=DEFAULT_SEED,
+        max_k=4,
+        batch_size=8,
+        pad_token_id=pad_id,
+        output_parquet=None,
+    )
+    probe_stress = {
+        "n_prompts": len(probe_prompts),
+        "max_prompt_tokens": max(len(p.input_ids) for p in probe_prompts),
+        "max_k": 4,
+        "rows": probe_df.height,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "peak_allocated_gib": round(torch.cuda.max_memory_allocated(device) / 2**30, 3),
+        "peak_reserved_gib": round(torch.cuda.max_memory_reserved(device) / 2**30, 3),
+    }
     cases = (
         manifest(items)
         .join(items.select("item_id", "answer_type", "valid_choices"), on="item_id")
         .join(
-            predictions.select("item_id", "prompt_mode", "pred_extracted"),
+            predictions.select("item_id", "prompt_mode", "pred_raw", "pred_extracted"),
             on=["item_id", "prompt_mode"],
         )
         .sort(pl.col("prompt").str.len_chars())
     )
+    ref_texts = {
+        str(r["prompt"]): str(r["pred_raw"])
+        for r in cases.select(["prompt", "pred_raw"]).iter_rows(named=True)
+    }
     rows = []
     for group in cases.iter_slices(8):
         batch = compare_hf_batch(
-            model, tokenizer, group["prompt"].to_list(), tokens, MAX_NEW_TOKENS
+            model,
+            tokenizer,
+            group["prompt"].to_list(),
+            tokens,
+            MAX_NEW_TOKENS,
+            reference_texts=ref_texts,
         )
         for item, report in zip(group.iter_rows(named=True), batch, strict=True):
             for engine in ("looped", "hf"):
@@ -327,8 +408,11 @@ def hf_diagnostic(candidates: Path, reference: Path) -> dict[str, Any]:
         "source_commit": os.getenv("LLM_LOOPING_SOURCE_COMMIT"),
         "candidate_dataset_sha256": file_sha256(candidates),
         "sample_sha256": file_sha256(reference),
+        "stress_k": stress_k,
+        "probe_stress": probe_stress,
         "cases": rows,
         "hf_text_matches": sum(r["hf_text_match"] for r in rows),
+        "vllm_text_matches": sum(r["vllm_text_match"] for r in rows),
         "hf_answer_matches": sum(r["looped_answer"] == r["hf_answer"] for r in rows),
         "vllm_answer_matches": sum(r["looped_answer"] == r["vllm_answer"] for r in rows),
         "hf_token_matches": sum(r["hf_divergence"] is None for r in rows),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.metadata
 import json
@@ -191,7 +192,11 @@ def run_stage1_baseline_eval(
             )
         cand_df = cand_df.filter(pl.col("benchmark").is_in(sorted(requested)))
 
-    existing = _load_existing_predictions(output_parquet)
+    existing = (
+        pl.DataFrame(schema=EVAL_PREDICTIONS_SCHEMA)
+        if (overwrite and wave_size is not None)
+        else _load_existing_predictions(output_parquet)
+    )
 
     prompt_col = {
         "0shot_chat": "prompt_0shot_chat",
@@ -438,28 +443,92 @@ def _atomic_write_json_text(payload: object, path: Path) -> None:
     os.replace(tmp, path)
 
 
+CHECKPOINT_MANIFEST_FILENAME = "checkpoint_sha256_manifest.json"
+_MANIFEST_REHASH_MAX_BYTES = 16 * 1024 * 1024
+_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
 def file_sha256(path: Path) -> str:
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def resolve_artifact(ref: str | Path) -> tuple[str, str | dict[str, str]]:
-    """Pin Hub downloads to immutable commits; hash local inference files in streaming reads."""
+def resolve_artifact(
+    ref: str | Path,
+    *,
+    revision: str | None = None,
+    canonical_path: str | Path | None = None,
+) -> tuple[str, str | dict[str, str]]:
+    """Pin Hub downloads to immutable commits; verify/cache local checkpoint SHA-256 manifests."""
     path = Path(ref)
     if path.is_dir():
-        files = {
-            p.name: file_sha256(p)
+        asset_paths = [
+            p
             for p in sorted(path.iterdir())
             if p.is_file()
+            and p.name != CHECKPOINT_MANIFEST_FILENAME
             and p.suffix in {".json", ".bin", ".safetensors", ".pt", ".model", ".txt", ".jinja"}
-        }
-        return str(path.resolve()), files
+        ]
+        manifest_path = path / CHECKPOINT_MANIFEST_FILENAME
+        cached_entries: dict[str, dict[str, Any]] = {}
+        if manifest_path.exists():
+            try:
+                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(raw, dict)
+                    and raw.get("version") == 1
+                    and isinstance(raw.get("files"), dict)
+                ):
+                    cached_entries = raw["files"]
+            except (OSError, json.JSONDecodeError):
+                cached_entries = {}
+
+        new_entries: dict[str, dict[str, Any]] = {}
+        digests: dict[str, str] = {}
+        dirty = not manifest_path.exists() or set(cached_entries) != {p.name for p in asset_paths}
+        for p in asset_paths:
+            stat = p.stat()
+            cached = cached_entries.get(p.name)
+            reuse_cached = (
+                isinstance(cached, dict)
+                and stat.st_size > _MANIFEST_REHASH_MAX_BYTES
+                and cached.get("size") == stat.st_size
+                and cached.get("mtime_ns") == stat.st_mtime_ns
+                and isinstance(cached.get("sha256"), str)
+            )
+            digest = (
+                str(cached["sha256"]) if reuse_cached and cached is not None else file_sha256(p)
+            )
+            if (
+                not isinstance(cached, dict)
+                or cached.get("sha256") != digest
+                or cached.get("size") != stat.st_size
+                or cached.get("mtime_ns") != stat.st_mtime_ns
+            ):
+                dirty = True
+            digests[p.name] = digest
+            new_entries[p.name] = {
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "sha256": digest,
+            }
+        if dirty:
+            with contextlib.suppress(OSError):
+                _atomic_write_json_text({"version": 1, "files": new_entries}, manifest_path)
+        resolved_source = (
+            _normalize_checkpoint_ref(canonical_path)
+            if canonical_path is not None
+            else str(path.resolve())
+        )
+        return resolved_source, digests
     if path.is_absolute() or str(ref).startswith("."):
         # Missing local paths fail at model load; never send them to the Hub.
         return str(path), {}
+    if revision is not None and _HEX_SHA_RE.match(revision.strip()):
+        return str(ref), revision.strip()
     from huggingface_hub import model_info
 
-    sha = model_info(str(ref)).sha
+    sha = model_info(str(ref), revision=revision).sha
     if not sha:
         raise RuntimeError(f"Cannot resolve immutable revision for {ref}")
     return str(ref), sha
@@ -476,6 +545,7 @@ def _check_and_write_stage5_provenance(
     overwrite: bool,
     compatibility: dict[str, Any],
     environment: dict[str, Any],
+    record_session: bool = True,
 ) -> dict[str, Any]:
     """Refuse to resume a shard produced by a different checkpoint; then record provenance.
 
@@ -508,6 +578,8 @@ def _check_and_write_stage5_provenance(
                 "overwrite=True (--overwrite) to replace it."
             )
         sessions = recorded["sessions"]
+        if not record_session:
+            return recorded
         if sessions and sessions[-1]["environment"] != environment:
             print("[eval] resuming with a changed runtime environment", file=sys.stderr)
     if overwrite and output_parquet.exists():
@@ -546,6 +618,8 @@ def run_stage5_looped_eval(
     stop_on_final_answer_newline: bool = False,
     bf16: bool = True,
     tokenizer_id_or_path: str | Path | None = None,
+    revision: str | None = None,
+    canonical_checkpoint_path: str | Path | None = None,
     benchmarks: Collection[str] | None = None,
     locked_only: bool = True,
     overwrite: bool = False,
@@ -565,23 +639,35 @@ def run_stage5_looped_eval(
         raise ValueError("Use a separate output shard for a subset overwrite")
     dtype = torch.bfloat16 if (bf16 and torch.cuda.is_available()) else torch.float32
     if backend is None:
-        source, model_id_hash = resolve_artifact(checkpoint_path)
-        tok = tokenizer_id_or_path or source
+        source, model_id_hash = resolve_artifact(
+            checkpoint_path,
+            revision=revision,
+            canonical_path=canonical_checkpoint_path,
+        )
+        load_ref = str(checkpoint_path) if Path(checkpoint_path).is_dir() else source
+        tok = tokenizer_id_or_path or load_ref
         if (
             tokenizer_id_or_path is None
-            and Path(source).is_dir()
+            and Path(load_ref).is_dir()
             and not any(
-                (Path(source) / name).exists()
+                (Path(load_ref) / name).exists()
                 for name in ("tokenizer.json", "tokenizer_config.json")
             )
         ):
             tok = BASE_1B_ID
         tok_source, tok_hash = (
-            (source, model_id_hash) if str(tok) == source else resolve_artifact(tok)
+            (source, model_id_hash)
+            if str(tok) == load_ref
+            else resolve_artifact(tok, revision=revision if str(tok) == BASE_1B_ID else None)
         )
+        tok_load_ref = str(tok) if Path(tok).is_dir() else tok_source
     else:
-        source = _normalize_checkpoint_ref(checkpoint_path)
+        source = _normalize_checkpoint_ref(
+            canonical_checkpoint_path if canonical_checkpoint_path is not None else checkpoint_path
+        )
+        load_ref = source
         tok_source = str(tokenizer_id_or_path or source)
+        tok_load_ref = tok_source
         model_id_hash = tok_hash = f"injected:{type(backend).__qualname__}"
     owns_backend = backend is None
     active_backend: GenerationBackend
@@ -589,18 +675,88 @@ def run_stage5_looped_eval(
         active_backend = backend
     else:
         active_backend = LoopedPyTorchBackend(
-            source,
+            load_ref,
             loop_k=loop_k,
             batch_size=batch_size,
             max_kv_cache_gb=max_kv_cache_gb,
             dtype=dtype,
             stop_on_final_answer_newline=stop_on_final_answer_newline,
-            tokenizer_id_or_path=tok_source,
+            tokenizer_id_or_path=tok_load_ref,
             revision=model_id_hash if isinstance(model_id_hash, str) else None,
             tokenizer_revision=tok_hash if isinstance(tok_hash, str) else None,
             require_loop_stabilizers=model_id in LOOPED_ARM_IDS,
         )
     candidate_hash = file_sha256(candidates_parquet)
+    compat = {
+        "checkpoint_fingerprint": model_id_hash,
+        "tokenizer": tok_source,
+        "tokenizer_fingerprint": tok_hash,
+        "candidate_dataset_sha256": candidate_hash,
+        "max_new_tokens": max_new_tokens,
+        "stop_sequences": list(STOP_SEQUENCES),
+        "stop_on_final_answer_newline": stop_on_final_answer_newline,
+        "locked_only": locked_only,
+        "inference_dtype": str(dtype),
+        "generation_semantics_version": STAGE5_GENERATION_SEMANTICS_VERSION,
+    }
+    env = {
+        "source_commit": os.getenv("LLM_LOOPING_SOURCE_COMMIT"),
+        "torch": str(torch.__version__),
+        "transformers": importlib.metadata.version("transformers"),
+        "cuda": torch.version.cuda,
+        "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
+        "batch_size": getattr(active_backend, "batch_size", batch_size),
+        "wave_size": wave_size,
+        "max_kv_cache_gib": max_kv_cache_gb,
+    }
+    # If the shard already covers every requested item with matching provenance, return
+    # without mutating the sidecar (so parity input hashes stay stable across no-op reruns).
+    if output_parquet.exists() and not overwrite:
+        _check_and_write_stage5_provenance(
+            output_parquet,
+            checkpoint_path=source,
+            model_id=model_id,
+            prompt_mode=prompt_mode,
+            seed=seed,
+            loop_k=loop_k,
+            overwrite=False,
+            compatibility=dict(compat),
+            environment=env,
+            record_session=False,
+        )
+        cand_df = pl.read_parquet(candidates_parquet)
+        if locked_only:
+            cand_df = filter_locked_stage5_candidates(cand_df)
+        all_candidates = cand_df
+        if benchmarks is not None:
+            requested = {b.strip() for b in benchmarks if b.strip()}
+            if not requested:
+                raise ValueError(
+                    "benchmarks filter must contain at least one non-empty benchmark name"
+                )
+            available = set(cand_df["benchmark"].unique().to_list())
+            unknown = sorted(requested - available)
+            if unknown:
+                raise ValueError(
+                    f"Unknown benchmark(s) {unknown}; available benchmarks: {sorted(available)}"
+                )
+            cand_df = cand_df.filter(pl.col("benchmark").is_in(sorted(requested)))
+        existing = _load_existing_predictions(output_parquet)
+        length_col = "tokens_0shot_plain" if prompt_mode == "0shot" else "tokens_fewshot_plain"
+        pending = _pending_waves(
+            all_candidates,
+            existing,
+            model_id=model_id,
+            seed=seed,
+            loop_k=loop_k,
+            mode=prompt_mode,
+            length_col=length_col,
+            wave_size=wave_size,
+        )
+        selected = set(cand_df["benchmark"])
+        if not [w for w in pending if w[0] in selected]:
+            return existing
+
     provenance = _check_and_write_stage5_provenance(
         output_parquet,
         checkpoint_path=source,
@@ -609,28 +765,9 @@ def run_stage5_looped_eval(
         seed=seed,
         loop_k=loop_k,
         overwrite=overwrite,
-        compatibility={
-            "checkpoint_fingerprint": model_id_hash,
-            "tokenizer": tok_source,
-            "tokenizer_fingerprint": tok_hash,
-            "candidate_dataset_sha256": candidate_hash,
-            "max_new_tokens": max_new_tokens,
-            "stop_sequences": list(STOP_SEQUENCES),
-            "stop_on_final_answer_newline": stop_on_final_answer_newline,
-            "locked_only": locked_only,
-            "inference_dtype": str(dtype),
-            "generation_semantics_version": STAGE5_GENERATION_SEMANTICS_VERSION,
-        },
-        environment={
-            "source_commit": os.getenv("LLM_LOOPING_SOURCE_COMMIT"),
-            "torch": str(torch.__version__),
-            "transformers": importlib.metadata.version("transformers"),
-            "cuda": torch.version.cuda,
-            "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
-            "batch_size": getattr(active_backend, "batch_size", batch_size),
-            "wave_size": wave_size,
-            "max_kv_cache_gib": max_kv_cache_gb,
-        },
+        compatibility=dict(compat),
+        environment=env,
+        record_session=True,
     )
     try:
         return run_stage1_baseline_eval(

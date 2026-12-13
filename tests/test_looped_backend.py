@@ -1263,3 +1263,199 @@ def test_trained_looped_checkpoint_requires_stabilizer_file(
             prompt_mode="0shot",
         )
         assert seen[str(i)] is (model_id in {"m4", "m5"})
+
+
+def test_singleton_over_budget_warning_and_non_oom_propagation(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify singleton budget warning fires and unrelated exceptions bypass OOM backoff."""
+    _, model = _make_tiny_olmo2()
+    # Tiny KV limit (~1 byte) forces singleton warning while still admitting size=1.
+    backend = LoopedPyTorchBackend(
+        model=model, tokenizer=_FakeTokenTokenizer(), max_kv_cache_gb=1 / 2**30
+    )
+    assert backend._pack(model, [4, 5], 2) == 1
+    assert "singleton prompt=4" in capsys.readouterr().err
+
+    calls = 0
+
+    def explode(*_args: Any, **_kwargs: Any) -> list[GenerationOutput]:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("non-oom failure")
+
+    monkeypatch.setattr(backend, "_generate_batch", explode)
+    with pytest.raises(RuntimeError, match="non-oom failure"):
+        backend.generate(["3 4", "5 6"], max_new_tokens=2)
+    assert calls == 1
+
+
+def test_overwrite_recovery_noop_resume_and_local_checkpoint_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify interrupted overwrite clears stale rows, no-op resume keeps sidecar stable,
+    and local checkpoints create/verify a cached SHA-256 manifest with canonical paths."""
+    from llm_looping.eval.runner import CHECKPOINT_MANIFEST_FILENAME, resolve_artifact
+
+    cand = _write_mixed_candidates(tmp_path / "cand.parquet")
+    shard = tmp_path / "shards" / "m2__0shot__seed42__k1.parquet"
+    sidecar = stage5_provenance_path(shard)
+
+    first = _CountingFakeBackend()
+    df1 = run_stage5_looped_eval(
+        candidates_parquet=cand,
+        output_parquet=shard,
+        checkpoint_path="/ckpt/m2",
+        model_id="m2",
+        prompt_mode="0shot",
+        max_new_tokens=10,
+        wave_size=2,
+        backend=first,
+    )
+    assert df1.height == 4
+    sidecar_before = sidecar.read_text(encoding="utf-8")
+
+    # No-op resume on a completed shard must NOT rewrite/mutate .provenance.json
+    monkeypatch.setenv("LLM_LOOPING_SOURCE_COMMIT", "different-commit")
+    noop = _CountingFakeBackend()
+    df_noop = run_stage5_looped_eval(
+        candidates_parquet=cand,
+        output_parquet=shard,
+        checkpoint_path="/ckpt/m2",
+        model_id="m2",
+        prompt_mode="0shot",
+        max_new_tokens=10,
+        wave_size=2,
+        backend=noop,
+    )
+    assert noop.calls == 0
+    assert df_noop.height == 4
+    assert sidecar.read_text(encoding="utf-8") == sidecar_before
+
+    # Interrupted overwrite clears stale rows BEFORE publishing new provenance
+    class _ToggleFailBackend(_CountingFakeBackend):
+        should_fail = True
+
+        def generate(self, prompts: Sequence[str], **kwargs: Any) -> list[GenerationOutput]:
+            if self.should_fail:
+                raise InterruptedError("stop mid-overwrite")
+            return super().generate(prompts, **kwargs)
+
+    toggle = _ToggleFailBackend()
+    with pytest.raises(InterruptedError, match="stop mid-overwrite"):
+        run_stage5_looped_eval(
+            candidates_parquet=cand,
+            output_parquet=shard,
+            checkpoint_path="/ckpt/m2",
+            model_id="m2",
+            prompt_mode="0shot",
+            max_new_tokens=11,
+            wave_size=2,
+            overwrite=True,
+            backend=toggle,
+        )
+    assert pl.read_parquet(shard).height == 0
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["compatibility"]["max_new_tokens"] == 11
+
+    # Resume after interrupted overwrite with changed env warns to stderr and finishes cleanly
+    monkeypatch.setenv("LLM_LOOPING_SOURCE_COMMIT", "resumed-commit")
+    toggle.should_fail = False
+    df2 = run_stage5_looped_eval(
+        candidates_parquet=cand,
+        output_parquet=shard,
+        checkpoint_path="/ckpt/m2",
+        model_id="m2",
+        prompt_mode="0shot",
+        max_new_tokens=11,
+        wave_size=2,
+        overwrite=False,
+        backend=toggle,
+    )
+    assert df2.height == 4 and toggle.calls == 4
+    assert "changed runtime environment" in capsys.readouterr().err
+
+    # Local checkpoint manifest creation, reuse, tamper detection, and canonical staging path
+    ckpt_dir = tmp_path / "ssd_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text('{"hidden_size": 32}\n', encoding="utf-8")
+    (ckpt_dir / "model.safetensors").write_bytes(b"weights-v1")
+    src1, digest1 = resolve_artifact(ckpt_dir, canonical_path="/drive/checkpoints/m5/epoch_3")
+    assert src1 == "/drive/checkpoints/m5/epoch_3"
+    assert isinstance(digest1, dict) and set(digest1) == {"config.json", "model.safetensors"}
+    assert (ckpt_dir / CHECKPOINT_MANIFEST_FILENAME).exists()
+    src2, digest2 = resolve_artifact(ckpt_dir, canonical_path="/drive/checkpoints/m5/epoch_3")
+    assert src2 == src1 and digest2 == digest1
+    (ckpt_dir / "config.json").write_text('{"hidden_size": 64}\n', encoding="utf-8")
+    _, digest3 = resolve_artifact(ckpt_dir)
+    assert isinstance(digest3, dict) and digest3["config.json"] != digest1["config.json"]
+
+    # Immutable 40-char HF revision pin returns directly without hitting the Hub
+    sha = "a" * 40
+    assert resolve_artifact("allenai/OLMo-2-0425-1B", revision=sha) == (
+        "allenai/OLMo-2-0425-1B",
+        sha,
+    )
+
+
+def test_check_parity_cli_invalidates_stale_pass_and_vllm_stop_prefix(tmp_path: Path) -> None:
+    """Verify check-parity invalidates a stale passing report on error and handles vLLM
+    stripped stop tokens without reporting a false token divergence."""
+    from llm_looping.eval.parity import compare_hf_batch
+
+    cand = _write_mixed_candidates(tmp_path / "cand.parquet")
+    vllm_pq = tmp_path / "vllm.parquet"
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    _make_parity_frame(
+        model_id="allenai/OLMo-2-0425-1B", prompt_mode="0shot", preds=["A"], truths=["A"]
+    ).write_parquet(vllm_pq)
+    _make_parity_frame(model_id="m2", prompt_mode="0shot", preds=["A"], truths=["A"]).write_parquet(
+        shards_dir / "m2__0shot__seed42__k1.parquet"
+    )
+
+    report_path = tmp_path / "parity.json"
+    report_path.write_text(json.dumps({"passed": True}), encoding="utf-8")
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "check-parity",
+            "--candidates-parquet",
+            str(cand),
+            "--vllm-parquet",
+            str(vllm_pq),
+            "--pytorch-shards-dir",
+            str(shards_dir),
+            "--output-json",
+            str(report_path),
+        ],
+    )
+    assert res.exit_code != 0
+    invalidated = json.loads(report_path.read_text(encoding="utf-8"))
+    assert invalidated["passed"] is False
+
+    # vLLM stripping the stop-triggering token(s) when clipped text matches is not a divergence
+    _, model = _make_tiny_olmo2(seed=29)
+    probe_tok = _FakeTokenTokenizer()
+    raw_out = LoopedPyTorchBackend(model=model, tokenizer=probe_tok).generate(
+        ["3 4 5"], max_new_tokens=4, use_stop_sequences=False
+    )[0]
+    stop_tok_id = next(t for t in raw_out.token_ids[1:] if t != raw_out.token_ids[0])
+    stop_tok = _FakeTokenTokenizer(token_overrides={stop_tok_id: "\n\n---\nignored"})
+    looped_out = LoopedPyTorchBackend(model=model, tokenizer=stop_tok).generate(
+        ["3 4 5"], max_new_tokens=4, use_stop_sequences=True
+    )[0]
+    assert len(looped_out.token_ids) >= 2
+    assert looped_out.token_ids[-1] == stop_tok_id
+    stripped_vllm_ids = list(looped_out.token_ids[:-1])
+    reports = compare_hf_batch(
+        model,
+        stop_tok,
+        ["3 4 5"],
+        {"3 4 5": stripped_vllm_ids},
+        4,
+        reference_texts={"3 4 5": looped_out.text},
+    )
+    assert reports[0]["vllm_text_match"] is True
+    assert reports[0]["vllm_divergence"] is None

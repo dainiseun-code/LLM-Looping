@@ -656,6 +656,14 @@ def eval_looped(
         str | None,
         typer.Option(help="Optional tokenizer HF ID or directory override"),
     ] = None,
+    revision: Annotated[
+        str | None,
+        typer.Option(help="Optional immutable Hugging Face commit SHA/revision pin"),
+    ] = None,
+    canonical_checkpoint_path: Annotated[
+        str | None,
+        typer.Option(help="Optional canonical checkpoint path when staged on local SSD"),
+    ] = None,
     benchmarks: Annotated[
         list[str] | None,
         typer.Option(
@@ -703,6 +711,8 @@ def eval_looped(
         stop_on_final_answer_newline=stop_on_final_answer,
         bf16=bf16,
         tokenizer_id_or_path=tokenizer_path,
+        revision=revision,
+        canonical_checkpoint_path=canonical_checkpoint_path,
         benchmarks=benchmarks,
         locked_only=locked_only,
         overwrite=overwrite,
