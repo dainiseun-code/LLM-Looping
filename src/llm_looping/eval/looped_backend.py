@@ -13,8 +13,8 @@ import math
 import re
 import sys
 import time
-from contextlib import ExitStack
 from collections.abc import Collection, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -156,6 +156,8 @@ class LoopedPyTorchBackend:
         stop_sequences: Sequence[str] | None = None,
         partition: LoopPartition | None = None,
         tokenizer_id_or_path: str | Path | None = None,
+        revision: str | None = None,
+        tokenizer_revision: str | None = None,
         model: LoopedOLMo2 | None = None,
         tokenizer: DecodeTokenizer | None = None,
         require_loop_stabilizers: bool = False,
@@ -183,6 +185,8 @@ class LoopedPyTorchBackend:
             Path(model_id_or_path) if isinstance(model_id_or_path, Path) else model_id_or_path
         )
         self.tokenizer_id_or_path = tokenizer_id_or_path
+        self.revision = revision
+        self.tokenizer_revision = tokenizer_revision
         self.loop_k = loop_k
         self._explicit_batch_size = batch_size
         self.batch_size = batch_size if batch_size is not None else default_batch_size_for_k(loop_k)
@@ -244,12 +248,13 @@ class LoopedPyTorchBackend:
             ):
                 tok_source = BASE_1B_ID
 
-        tokenizer: Any = AutoTokenizer.from_pretrained(tok_source)
+        tokenizer: Any = AutoTokenizer.from_pretrained(tok_source, revision=self.tokenizer_revision)
         model = LoopedOLMo2.from_pretrained(
             self.model_id_or_path,
             partition=self.partition,
             loop_gradient_checkpointing=False,
             torch_dtype=self._dtype,
+            revision=self.revision,
             require_loop_stabilizers=self.require_loop_stabilizers,
         )
         model.to(device=self._device)
@@ -429,9 +434,8 @@ class LoopedPyTorchBackend:
         cfg, part = model.config, model.partition
         slots = part.prelude_layers + self.loop_k * part.core_layers + part.coda_layers
         dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
-        per_token = (
-            2 * cfg.num_key_value_heads * dim * next(model.parameters()).element_size() * slots
-        )
+        heads = cfg.num_key_value_heads or cfg.num_attention_heads
+        per_token = 2 * heads * dim * next(model.parameters()).element_size() * slots
         cap = self.batch_size
         for n, length in enumerate(lengths, 1):
             needed = kv_batch_bytes(lengths[:n], self.max_context_tokens, max_new, per_token)
@@ -441,7 +445,7 @@ class LoopedPyTorchBackend:
             if self.kv_limit is not None and needed > self.kv_limit:
                 if n == 1:
                     print(
-                        f"[eval] singleton prompt={length} KV={needed} exceeds budget={self.kv_limit}",
+                        f"[eval] singleton prompt={length} KV={needed} > budget={self.kv_limit}",
                         file=sys.stderr,
                     )
                 return max(1, n - 1)
@@ -507,14 +511,14 @@ class LoopedPyTorchBackend:
                     chunk_outs = None
                 elapsed = max(time.monotonic() - began, 1e-9)
                 info = (
-                    f"[eval] {self.model_id_or_path} k={self.loop_k} wave={start}:{start + size}/{len(order)} "
+                    f"[eval] {self.model_id_or_path} k={self.loop_k} "
+                    f"wave={start}:{start + size}/{len(order)} "
                     f"bsz={size} prompt={longest} max_new={max_new_tokens} elapsed={elapsed:.2f}s"
                 )
                 if cuda:
-                    info += (
-                        f" peak_allocated={torch.cuda.max_memory_allocated(self._device) / 2**30:.2f}GiB"
-                        f" peak_reserved={torch.cuda.max_memory_reserved(self._device) / 2**30:.2f}GiB"
-                    )
+                    allocated = torch.cuda.max_memory_allocated(self._device) / 2**30
+                    reserved = torch.cuda.max_memory_reserved(self._device) / 2**30
+                    info += f" peak_allocated={allocated:.2f}GiB peak_reserved={reserved:.2f}GiB"
                 if chunk_outs is None:
                     # The traceback must release the failed frame before allocator cleanup.
                     gc.collect()
@@ -531,7 +535,8 @@ class LoopedPyTorchBackend:
                     continue
                 generated = sum(o.gen_tokens for o in chunk_outs)
                 print(
-                    f"{info} max_gen={max(o.gen_tokens for o in chunk_outs)} tokens/s={generated / elapsed:.1f}",
+                    f"{info} max_gen={max(o.gen_tokens for o in chunk_outs)} "
+                    f"tokens/s={generated / elapsed:.1f}",
                     file=sys.stderr,
                 )
                 for orig_idx, out in zip(chunk_indices, chunk_outs, strict=True):

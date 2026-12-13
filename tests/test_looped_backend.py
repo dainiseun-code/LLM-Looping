@@ -1020,6 +1020,50 @@ class _CountingFakeBackend:
         return None
 
 
+def test_wave_resume_and_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Interruptible(_CountingFakeBackend):
+        interrupt = True
+
+        def generate(self, prompts: Sequence[str], **kwargs: Any) -> list[GenerationOutput]:
+            if self.calls == 1 and self.interrupt:
+                raise InterruptedError
+            return super().generate(prompts, **kwargs)
+
+    cand = _write_mixed_candidates(tmp_path / "cand.parquet")
+    shard = tmp_path / "shard.parquet"
+    backend = Interruptible()
+
+    def run(limit: int = 10) -> pl.DataFrame:
+        return run_stage5_looped_eval(
+            candidates_parquet=cand,
+            output_parquet=shard,
+            checkpoint_path="unused",
+            model_id="m2",
+            wave_size=1,
+            backend=backend,
+            max_new_tokens=limit,
+            benchmarks=["boardgameqa"],
+        )
+
+    with pytest.raises(InterruptedError):
+        run()
+    assert pl.read_parquet(shard).height == 1
+    backend.interrupt = False
+    monkeypatch.setenv("LLM_LOOPING_SOURCE_COMMIT", "next")
+    result = run()
+    assert result.height == backend.calls == 2
+    assert result["subtask"].n_unique() == 2
+    assert len(json.loads(stage5_provenance_path(shard).read_text())["sessions"]) == 2
+    with pytest.raises(RuntimeError, match="incompatible"):
+        run(11)
+    pl.concat([result, result]).write_parquet(shard)
+    with pytest.raises(ValueError, match="duplicate"):
+        run()
+    result.with_columns(pl.lit("wrong").alias("subtask")).write_parquet(shard)
+    with pytest.raises(ValueError, match="metadata"):
+        run()
+
+
 def test_stage5_shard_provenance_blocks_cross_checkpoint_reuse(tmp_path: Path) -> None:
     """Review fix 5: a shard is never silently reused for a different checkpoint/epoch."""
     cand = _write_mixed_candidates(tmp_path / "cand.parquet")

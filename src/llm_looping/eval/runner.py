@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib.metadata
 import json
 import os
 import re
+import sys
+import time
 from collections.abc import Collection
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 from rich.console import Console
 from rich.table import Table
 
 from llm_looping.config import (
+    BASE_1B_ID,
     BBH_ALL_CANDIDATES,
     BBH_LOCKED_SUBTASKS,
     DEFAULT_SEED,
@@ -22,9 +29,12 @@ from llm_looping.config import (
     MAX_NEW_TOKENS,
     REF_7B_ID,
     REF_13B_ID,
+    STAGE5_GENERATION_SEMANTICS_VERSION,
+    STAGE5_MAX_KV_CACHE_GIB,
     TEMPERATURE,
 )
 from llm_looping.data.parsing import extract_final_answer, parse_valid_choices, score_prediction
+from llm_looping.data.prompts import STOP_SEQUENCES
 from llm_looping.eval.looped_backend import LoopedPyTorchBackend
 from llm_looping.eval.vllm_backend import GenerationBackend, VLLMBackend
 
@@ -98,6 +108,53 @@ def filter_locked_stage5_candidates(df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def _pending_waves(
+    candidates: pl.DataFrame,
+    existing: pl.DataFrame,
+    *,
+    model_id: str,
+    seed: int,
+    loop_k: int,
+    mode: str,
+    length_col: str,
+    wave_size: int,
+) -> list[tuple[str, str, pl.DataFrame, pl.Expr]]:
+    if wave_size < 1:
+        raise ValueError("wave_size must be positive")
+    effective = pl.col("fewshot_mode") if mode == "fewshot" else pl.lit("0shot")
+    expected = candidates.with_columns(
+        effective.alias("prompt_mode"),
+        pl.lit(model_id).alias("model_id"),
+        pl.lit(seed, dtype=pl.Int64).alias("seed"),
+        pl.lit(loop_k, dtype=pl.Int64).alias("loop_k"),
+    )
+    keys = [
+        "item_id",
+        "benchmark",
+        "subtask",
+        "prompt_mode",
+        "model_id",
+        "seed",
+        "loop_k",
+        "y_true",
+    ]
+    for frame in (expected, existing):
+        if frame["item_id"].null_count() or frame["item_id"].n_unique() != frame.height:
+            raise ValueError("Missing or duplicate Stage 5 item IDs")
+    if existing.join(expected.select(keys), on=keys, how="anti").height:
+        raise ValueError("Unexpected item IDs or incompatible Stage 5 row metadata")
+    pending = expected.join(existing.select("item_id"), on="item_id", how="anti")
+    waves = []
+    pending = pending.sort(["benchmark", "prompt_mode", length_col, "item_id"])
+    for group in pending.partition_by(["benchmark", "prompt_mode"], maintain_order=True):
+        for wave in group.iter_slices(wave_size):
+            # Each wave only contains unseen IDs; never replace completed subtasks.
+            waves.append(
+                (str(wave["benchmark"][0]), str(wave["prompt_mode"][0]), wave, pl.lit(False))
+            )
+    return waves
+
+
 def run_stage1_baseline_eval(
     *,
     candidates_parquet: Path,
@@ -112,6 +169,7 @@ def run_stage1_baseline_eval(
     locked_only: bool = False,
     overwrite: bool = False,
     backend: GenerationBackend | None = None,
+    wave_size: int | None = None,
 ) -> pl.DataFrame:
     """Evaluate `model_id` over frozen candidate items with exact item-ID slice resume."""
     if prompt_mode not in {"0shot_chat", "0shot", "fewshot"}:
@@ -120,6 +178,7 @@ def run_stage1_baseline_eval(
     cand_df = pl.read_parquet(candidates_parquet)
     if locked_only:
         cand_df = filter_locked_stage5_candidates(cand_df)
+    all_candidates = cand_df
     if benchmarks is not None:
         requested = {b.strip() for b in benchmarks if b.strip()}
         if not requested:
@@ -149,7 +208,21 @@ def run_stage1_baseline_eval(
     )
 
     # Check if any slice actually needs generation before spinning up vLLM
-    pending_slices: list[tuple[str, str, str, pl.DataFrame, pl.Expr]] = []
+    pending_slices: list[tuple[str, str, pl.DataFrame, pl.Expr]] = []
+    if wave_size is not None:
+        pending_slices = _pending_waves(
+            all_candidates,
+            existing,
+            model_id=model_id,
+            seed=seed,
+            loop_k=loop_k,
+            mode=prompt_mode,
+            length_col=prompt_col.replace("prompt_", "tokens_", 1),
+            wave_size=wave_size,
+        )
+        selected = set(cand_df["benchmark"])
+        pending_slices = [w for w in pending_slices if w[0] in selected]
+        slices = []
     for sl in slices:
         bench = str(sl["benchmark"])
         subtask = str(sl["subtask"])
@@ -175,7 +248,7 @@ def run_stage1_baseline_eval(
             existing_ids = set(existing_slice["item_id"].to_list())
             if existing_slice.height == sub_df.height and existing_ids == expected_ids:
                 continue
-        pending_slices.append((bench, subtask, eff_mode, sub_df, mask))
+        pending_slices.append((bench, eff_mode, sub_df, mask))
 
     if not pending_slices:
         return existing
@@ -191,7 +264,16 @@ def run_stage1_baseline_eval(
     )
 
     try:
-        for bench, subtask, eff_mode, sub_df, mask in pending_slices:
+        began = time.monotonic()
+        total = sum(s[2].height for s in pending_slices)
+        completed = generated = 0
+        for number, (bench, eff_mode, sub_df, mask) in enumerate(pending_slices, 1):
+            if wave_size:
+                print(
+                    f"[eval] {model_id} k={loop_k} {eff_mode} {bench} "
+                    f"wave {number}/{len(pending_slices)}",
+                    file=sys.stderr,
+                )
             prompts = [str(p) for p in sub_df[prompt_col].to_list()]
             outputs = active_backend.generate(
                 prompts,
@@ -224,7 +306,7 @@ def run_stage1_baseline_eval(
                         "item_id": str(item_row["item_id"]),
                         "tier": str(item_row["tier"]),
                         "benchmark": bench,
-                        "subtask": subtask,
+                        "subtask": str(item_row["subtask"]),
                         "model_id": model_id,
                         "seed": seed,
                         "prompt_mode": eff_mode,
@@ -246,6 +328,25 @@ def run_stage1_baseline_eval(
             existing = existing.filter(~mask)
             existing = pl.concat([existing, slice_df], how="vertical")
             _atomic_write_parquet(existing, output_parquet)
+            if wave_size:
+                completed += len(outputs)
+                generated += sum(o.gen_tokens for o in outputs)
+                elapsed = max(1e-6, time.monotonic() - began)
+                print(
+                    f"[eval] {bench} saved={existing.height}/{all_candidates.height} "
+                    f"elapsed={elapsed:.1f}s prompts/s={completed / elapsed:.2f} "
+                    f"tokens/s={generated / elapsed:.1f} "
+                    f"ETA={elapsed * (total - completed) / completed:.0f}s",
+                    file=sys.stderr,
+                )
+                if number == len(pending_slices) or pending_slices[number][0] != bench:
+                    done = existing.filter(pl.col("benchmark") == bench)
+                    accuracy = done.select(pl.col("is_correct").mean()).item()
+                    print(
+                        f"[eval] {bench} n={done.height} accuracy={accuracy:.2%}", file=sys.stderr
+                    )
+        if wave_size and cand_df.join(existing, on="item_id", how="anti").height:
+            raise RuntimeError("Incomplete Stage 5 wave coverage")
     finally:
         if owns_backend:
             active_backend.close()
@@ -337,6 +438,33 @@ def _atomic_write_json_text(payload: object, path: Path) -> None:
     os.replace(tmp, path)
 
 
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def resolve_artifact(ref: str | Path) -> tuple[str, str | dict[str, str]]:
+    """Pin Hub downloads to immutable commits; hash local inference files in streaming reads."""
+    path = Path(ref)
+    if path.is_dir():
+        files = {
+            p.name: file_sha256(p)
+            for p in sorted(path.iterdir())
+            if p.is_file()
+            and p.suffix in {".json", ".bin", ".safetensors", ".pt", ".model", ".txt", ".jinja"}
+        }
+        return str(path.resolve()), files
+    if path.is_absolute() or str(ref).startswith("."):
+        # Missing local paths fail at model load; never send them to the Hub.
+        return str(path), {}
+    from huggingface_hub import model_info
+
+    sha = model_info(str(ref)).sha
+    if not sha:
+        raise RuntimeError(f"Cannot resolve immutable revision for {ref}")
+    return str(ref), sha
+
+
 def _check_and_write_stage5_provenance(
     output_parquet: Path,
     *,
@@ -346,20 +474,25 @@ def _check_and_write_stage5_provenance(
     seed: int,
     loop_k: int,
     overwrite: bool,
-) -> None:
+    compatibility: dict[str, Any],
+    environment: dict[str, Any],
+) -> dict[str, Any]:
     """Refuse to resume a shard produced by a different checkpoint; then record provenance.
 
     Shard names and resume keys carry model/mode/seed/k only, so without this check a run on a
     different checkpoint (another epoch, or a retrained model) would silently reuse old rows.
     """
     sidecar = stage5_provenance_path(output_parquet)
-    payload = {
-        "checkpoint_path": _normalize_checkpoint_ref(checkpoint_path),
-        "model_id": model_id,
-        "prompt_mode": prompt_mode,
-        "seed": int(seed),
-        "loop_k": int(loop_k),
-    }
+    compatibility.update(
+        {
+            "checkpoint_path": _normalize_checkpoint_ref(checkpoint_path),
+            "model_id": model_id,
+            "prompt_mode": prompt_mode,
+            "seed": int(seed),
+            "loop_k": int(loop_k),
+        }
+    )
+    sessions: list[dict[str, Any]] = []
     if output_parquet.exists() and not overwrite:
         if not sidecar.exists():
             raise RuntimeError(
@@ -368,14 +501,33 @@ def _check_and_write_stage5_provenance(
                 "(--overwrite) or write to a new shards directory."
             )
         recorded = json.loads(sidecar.read_text(encoding="utf-8"))
-        if recorded != payload:
+        if recorded.get("compatibility") != compatibility or recorded.get("version") != 1:
             raise RuntimeError(
-                f"{output_parquet} was produced by {recorded}, not {payload}. Refusing to "
+                f"{output_parquet} has incompatible provenance. Refusing to "
                 "reuse its rows. Use a separate shards directory per checkpoint/epoch, or "
                 "overwrite=True (--overwrite) to replace it."
             )
-        return
+        sessions = recorded["sessions"]
+        if sessions and sessions[-1]["environment"] != environment:
+            print("[eval] resuming with a changed runtime environment", file=sys.stderr)
+    if overwrite and output_parquet.exists():
+        # Clear rows BEFORE publishing new provenance, even if interrupted mid-overwrite.
+        _atomic_write_parquet(pl.DataFrame(schema=EVAL_PREDICTIONS_SCHEMA), output_parquet)
+    sessions.append(
+        {
+            "start": datetime.now(UTC).isoformat(),
+            "environment": environment,
+            "initial_rows": _load_existing_predictions(output_parquet).height,
+        }
+    )
+    payload = {
+        "version": 1,
+        "checkpoint_path": compatibility["checkpoint_path"],
+        "compatibility": compatibility,
+        "sessions": sessions,
+    }
     _atomic_write_json_text(payload, sidecar)
+    return payload
 
 
 def run_stage5_looped_eval(
@@ -389,6 +541,8 @@ def run_stage5_looped_eval(
     loop_k: int = 1,
     max_new_tokens: int = MAX_NEW_TOKENS,
     batch_size: int | None = None,
+    max_kv_cache_gb: float | None = STAGE5_MAX_KV_CACHE_GIB,
+    wave_size: int = 256,
     stop_on_final_answer_newline: bool = False,
     bf16: bool = True,
     tokenizer_id_or_path: str | Path | None = None,
@@ -403,32 +557,81 @@ def run_stage5_looped_eval(
             f"Stage 5 1B models use plain-text prompt modes ('0shot' or 'fewshot'); "
             f"got {prompt_mode!r}."
         )
-    _check_and_write_stage5_provenance(
-        output_parquet,
-        checkpoint_path=checkpoint_path,
-        model_id=model_id,
-        prompt_mode=prompt_mode,
-        seed=seed,
-        loop_k=loop_k,
-        overwrite=overwrite,
-    )
+    import torch
+
+    if wave_size < 1:
+        raise ValueError("wave_size must be positive")
+    if overwrite and benchmarks is not None:
+        raise ValueError("Use a separate output shard for a subset overwrite")
+    dtype = torch.bfloat16 if (bf16 and torch.cuda.is_available()) else torch.float32
+    if backend is None:
+        source, model_id_hash = resolve_artifact(checkpoint_path)
+        tok = tokenizer_id_or_path or source
+        if (
+            tokenizer_id_or_path is None
+            and Path(source).is_dir()
+            and not any(
+                (Path(source) / name).exists()
+                for name in ("tokenizer.json", "tokenizer_config.json")
+            )
+        ):
+            tok = BASE_1B_ID
+        tok_source, tok_hash = (
+            (source, model_id_hash) if str(tok) == source else resolve_artifact(tok)
+        )
+    else:
+        source = _normalize_checkpoint_ref(checkpoint_path)
+        tok_source = str(tokenizer_id_or_path or source)
+        model_id_hash = tok_hash = f"injected:{type(backend).__qualname__}"
     owns_backend = backend is None
     active_backend: GenerationBackend
     if backend is not None:
         active_backend = backend
     else:
-        import torch
-
-        dtype = torch.bfloat16 if (bf16 and torch.cuda.is_available()) else torch.float32
         active_backend = LoopedPyTorchBackend(
-            checkpoint_path,
+            source,
             loop_k=loop_k,
             batch_size=batch_size,
+            max_kv_cache_gb=max_kv_cache_gb,
             dtype=dtype,
             stop_on_final_answer_newline=stop_on_final_answer_newline,
-            tokenizer_id_or_path=tokenizer_id_or_path,
+            tokenizer_id_or_path=tok_source,
+            revision=model_id_hash if isinstance(model_id_hash, str) else None,
+            tokenizer_revision=tok_hash if isinstance(tok_hash, str) else None,
             require_loop_stabilizers=model_id in LOOPED_ARM_IDS,
         )
+    candidate_hash = file_sha256(candidates_parquet)
+    provenance = _check_and_write_stage5_provenance(
+        output_parquet,
+        checkpoint_path=source,
+        model_id=model_id,
+        prompt_mode=prompt_mode,
+        seed=seed,
+        loop_k=loop_k,
+        overwrite=overwrite,
+        compatibility={
+            "checkpoint_fingerprint": model_id_hash,
+            "tokenizer": tok_source,
+            "tokenizer_fingerprint": tok_hash,
+            "candidate_dataset_sha256": candidate_hash,
+            "max_new_tokens": max_new_tokens,
+            "stop_sequences": list(STOP_SEQUENCES),
+            "stop_on_final_answer_newline": stop_on_final_answer_newline,
+            "locked_only": locked_only,
+            "inference_dtype": str(dtype),
+            "generation_semantics_version": STAGE5_GENERATION_SEMANTICS_VERSION,
+        },
+        environment={
+            "source_commit": os.getenv("LLM_LOOPING_SOURCE_COMMIT"),
+            "torch": str(torch.__version__),
+            "transformers": importlib.metadata.version("transformers"),
+            "cuda": torch.version.cuda,
+            "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
+            "batch_size": getattr(active_backend, "batch_size", batch_size),
+            "wave_size": wave_size,
+            "max_kv_cache_gib": max_kv_cache_gb,
+        },
+    )
     try:
         return run_stage1_baseline_eval(
             candidates_parquet=candidates_parquet,
@@ -442,10 +645,16 @@ def run_stage5_looped_eval(
             locked_only=locked_only,
             overwrite=overwrite,
             backend=active_backend,
+            wave_size=wave_size,
         )
     finally:
         if owns_backend:
             active_backend.close()
+        provenance["sessions"][-1].update(
+            end=datetime.now(UTC).isoformat(),
+            saved_rows=_load_existing_predictions(output_parquet).height,
+        )
+        _atomic_write_json_text(provenance, stage5_provenance_path(output_parquet))
 
 
 def _extract_stage1_reference_rows(stage1_df: pl.DataFrame) -> pl.DataFrame:

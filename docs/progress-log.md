@@ -6,6 +6,8 @@
 
 - Cell 3 OOM: the 13.12 GiB full prompt projection exceeded 10.10 GiB available. Added last-position generation/probe projections, padded KV budgeting, peak logging and batch backoff. Tiny CPU tests passed; L4 peaks and matched parity remain unmeasured.
 
+- Stage 5 now checkpoints coalesced waves (default 256) with versioned compatibility checks and per-session audit history. Resume tests cover interruptions, duplicates, metadata drift and decoding settings.
+
 ## Earlier state
 - **Active Milestone:** **Milestone 4 — Stage 4 Cloud Training Runs (Colab L4).** Milestone 3.5 pilot PASSED under the stability-only gates (`a_init=0.05`, `lr_gate_a=1e-3`; `checkpoints/pilot_m5_preopen/`) and the `M4` 50-step smoke passed. Milestone 5 code and its ten review fixes are written ahead; its Colab runs wait on Stage 4 checkpoints. `feat/m5-eval`, `feat/m4-pilot-stability-gates` and `fix/m5-review-findings` are merged into `main` (fast-forward to `61d4a00e`; user signed off on the 9 `floor_guard` findings).
 - **Next Exact Action (Resume Here in Any New Chat):**

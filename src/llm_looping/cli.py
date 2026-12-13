@@ -43,6 +43,7 @@ from llm_looping.config import (
     STAGE4_VAL_EVERY_STEPS,
     STAGE4_WARMUP_RATIO,
     STAGE4_WEIGHT_DECAY,
+    STAGE5_MAX_KV_CACHE_GIB,
     STAGE5_PARITY_MAX_ACC_DIFF_PP,
     STAGE5_PARITY_MIN_EXACT_AGREEMENT,
     STAGE5_PROBE_DEFAULT_MAX_K,
@@ -626,6 +627,10 @@ def eval_looped(
         int | None,
         typer.Option(help="Eval batch size (defaults to L4 k-capped size: 32/32/24/16)"),
     ] = None,
+    max_kv_cache_gb: Annotated[
+        float, typer.Option(help="KV budget per batch in GiB")
+    ] = STAGE5_MAX_KV_CACHE_GIB,
+    wave_size: Annotated[int, typer.Option(min=1, help="Items per atomic checkpoint")] = 256,
     stop_on_final_answer: Annotated[
         bool,
         typer.Option(
@@ -693,6 +698,8 @@ def eval_looped(
         loop_k=loop_k,
         max_new_tokens=max_new_tokens,
         batch_size=batch_size,
+        max_kv_cache_gb=max_kv_cache_gb,
+        wave_size=wave_size,
         stop_on_final_answer_newline=stop_on_final_answer,
         bf16=bf16,
         tokenizer_id_or_path=tokenizer_path,

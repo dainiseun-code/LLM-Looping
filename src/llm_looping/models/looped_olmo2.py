@@ -627,6 +627,7 @@ class LoopedOLMo2(nn.Module):
         partition: LoopPartition | None = None,
         loop_gradient_checkpointing: bool = False,
         torch_dtype: torch.dtype | None = None,
+        revision: str | None = None,
         require_loop_stabilizers: bool = False,
     ) -> LoopedOLMo2:
         """Load a `LoopedOLMo2` checkpoint (or retrofit a raw HF OLMo-2 checkpoint).
@@ -642,6 +643,8 @@ class LoopedOLMo2(nn.Module):
             )
         path = Path(model_dir)
         load_kwargs: dict[str, Any] = {}
+        if revision is not None:
+            load_kwargs["revision"] = revision
         if torch_dtype is not None:
             load_kwargs["dtype"] = torch_dtype
         base_model = Olmo2ForCausalLM.from_pretrained(str(model_dir), **load_kwargs)
