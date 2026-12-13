@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gc
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from llm_looping.config import MAX_CONTEXT_TOKENS, MAX_NEW_TOKENS, TEMPERATURE
@@ -18,6 +18,7 @@ class GenerationOutput:
     text: str
     prompt_tokens: int
     gen_tokens: int
+    token_ids: tuple[int, ...] = field(default=(), compare=False, repr=False)
 
 
 class GenerationBackend(Protocol):

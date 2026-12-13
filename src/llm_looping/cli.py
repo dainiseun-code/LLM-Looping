@@ -710,11 +710,28 @@ def eval_looped(
     print_stage5_eval_summary(target_path)
 
 
+@app.command("check-hf-parity")
+def check_hf_parity(
+    candidates_parquet: Annotated[Path, typer.Option(...)],
+    vllm_parquet: Annotated[Path, typer.Option(...)],
+    output_json: Annotated[Path, typer.Option(...)],
+) -> None:
+    """Diagnose native HF vs looped vs matched vLLM on the frozen 300-case sample."""
+    from llm_looping.eval.parity import hf_diagnostic
+
+    report = hf_diagnostic(candidates_parquet, vllm_parquet)
+    atomic_write_json(report, output_json)
+    typer.echo(json.dumps({k: v for k, v in report.items() if k != "cases"}))
+
+
 @app.command("check-parity")
 def check_parity(
     vllm_parquet: Annotated[
         Path, typer.Option(..., help="Path to Stage 1 vLLM predictions Parquet")
     ],
+    candidates_parquet: Annotated[
+        Path | None, typer.Option(help="Enforce full matched Stage 5 parity")
+    ] = None,
     pytorch_parquets: Annotated[
         list[Path] | None,
         typer.Option("--pytorch-parquet", help="PyTorch M2 k=1 shard Parquet path (repeatable)"),
@@ -743,13 +760,24 @@ def check_parity(
     import polars as pl
 
     paths: list[Path] = list(pytorch_parquets or ())
+    if output_json is not None and candidates_parquet is not None:
+        atomic_write_json({"passed": False, "reason": "Incomplete validation"}, output_json)
     if pytorch_shards_dir is not None:
-        paths.extend(sorted(p for p in pytorch_shards_dir.glob("*.parquet") if p.is_file()))
+        pattern = f"{pytorch_model_id}__*.parquet" if candidates_parquet else "*.parquet"
+        paths.extend(sorted(p for p in pytorch_shards_dir.glob(pattern) if p.is_file()))
     if not paths:
         raise typer.BadParameter("Specify --pytorch-parquet (repeatable) or --pytorch-shards-dir.")
 
     pt_df = pl.concat([pl.read_parquet(p) for p in paths], how="vertical")
     vllm_df = pl.read_parquet(vllm_parquet)
+    if candidates_parquet is not None:
+        from llm_looping.eval.parity import validate_full_run
+
+        if set(pt_df["model_id"]) != {pytorch_model_id} or set(vllm_df["model_id"]) != {
+            vllm_model_id
+        }:
+            raise typer.BadParameter("Matched parity requires M2-only inputs")
+        fingerprints = validate_full_run(candidates_parquet, vllm_parquet, paths, pt_df, vllm_df)
     report = verify_vllm_parity(
         pt_df,
         vllm_df,
@@ -769,6 +797,8 @@ def check_parity(
         ),
     )
     payload = report.to_dict()
+    if candidates_parquet is not None:
+        payload["inputs"] = fingerprints
     if output_json is not None:
         atomic_write_json(payload, output_json)
     typer.echo(json.dumps(payload, indent=2))

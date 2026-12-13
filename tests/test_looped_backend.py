@@ -200,6 +200,39 @@ def test_kv_limits_and_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
         backend.generate(["4"])
 
 
+def test_mixed_precision_cache_budget() -> None:
+    _, model = _make_tiny_olmo2()
+    model.base_model.bfloat16()
+    assert model.loop_gate_a.dtype == torch.float32
+    # 2 prompts x 4 physical tokens x K/V x 32 hidden x 2 bytes x 8 layers.
+    backend = LoopedPyTorchBackend(
+        model=model, tokenizer=_FakeTokenTokenizer(), max_kv_cache_gb=8192 / 2**30
+    )
+    assert backend._pack(model, [2, 2, 2], 2) == 2
+
+
+def test_hf_diagnostic_and_matched_coverage(tmp_path: Path) -> None:
+    from llm_looping.eval.parity import compare_hf_batch, manifest, validate_coverage
+
+    _, model = _make_tiny_olmo2()
+    prompts = ["3 4 5", "4 5"]
+    reports = compare_hf_batch(model, _FakeTokenTokenizer(), prompts, {p: [] for p in prompts}, 3)
+    for report in reports:
+        assert report["hf_text_match"] and report["hf_divergence"] is None
+        assert report["first_logit_max_abs"] < 1e-6
+        assert report["cache_max_abs"] < 1e-5 and report["padding_max_abs"] < 1e-5
+    items = pl.read_parquet(_write_mixed_candidates(tmp_path / "sample.parquet"))
+    both = manifest(items).with_columns(pl.lit(42).alias("seed"), pl.lit(1).alias("loop_k"))
+    validate_coverage(items, both)
+    for broken in (
+        both.slice(1),
+        pl.concat([both.slice(1), both.tail(1)]),
+        both.with_columns(pl.lit("other").alias("benchmark")),
+    ):
+        with pytest.raises(ValueError, match="unique matched"):
+            validate_coverage(items, broken)
+
+
 def test_default_batch_size_and_stop_conditions() -> None:
     """Verify k-capped batch sizes and stop-string / Final-Answer-newline cutoff rules."""
     assert default_batch_size_for_k(1) == 32

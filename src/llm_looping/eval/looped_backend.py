@@ -426,6 +426,7 @@ class LoopedPyTorchBackend:
                     text=final_text,
                     prompt_tokens=prompt_lens[idx],
                     gen_tokens=len(generated_ids[idx]),
+                    token_ids=tuple(generated_ids[idx]),
                 )
             )
         return outputs
@@ -435,7 +436,9 @@ class LoopedPyTorchBackend:
         slots = part.prelude_layers + self.loop_k * part.core_layers + part.coda_layers
         dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
         heads = cfg.num_key_value_heads or cfg.num_attention_heads
-        per_token = 2 * heads * dim * next(model.parameters()).element_size() * slots
+        # Wrapper stabilizers remain fp32 even with a bf16 backbone.
+        kv_size = next(model.base_model.parameters()).element_size()
+        per_token = 2 * heads * dim * kv_size * slots
         cap = self.batch_size
         for n, length in enumerate(lengths, 1):
             needed = kv_batch_bytes(lengths[:n], self.max_context_tokens, max_new, per_token)

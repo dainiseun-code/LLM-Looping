@@ -8,6 +8,9 @@
 
 - Stage 5 now checkpoints coalesced waves (default 256) with versioned compatibility checks and per-session audit history. Resume tests cover interruptions, duplicates, metadata drift and decoding settings.
 
+- Added 04A (separate vLLM runtime) and 04 Cell 2A (native HF diagnostic and long TabFact stress). A local dry run using frozen prompts, real tokenizer and synthetic outputs accepted all 11,622 rows and rejected a missing row, invalidating the stale pass. This is a coverage test, not a measured M2 result.
+- **Colab handoff:** upload `llm-looping-src.tar.gz` and `stage5-release.sha` together to `MyDrive/llm-looping`. Open the two release notebooks as new copies. Run 04A setup/sample → 04 Cells 1–2A → 04A full reference → 04 Cell 3. On reconnect run setup again. Cell 3 archives the known unprovenanced 4,811-row shard before generation. Keep historical Stage 1 predictions for merges. Do not start student sweeps until the matched parity gate passes and training checkpoints are ready.
+
 ## Earlier state
 - **Active Milestone:** **Milestone 4 — Stage 4 Cloud Training Runs (Colab L4).** Milestone 3.5 pilot PASSED under the stability-only gates (`a_init=0.05`, `lr_gate_a=1e-3`; `checkpoints/pilot_m5_preopen/`) and the `M4` 50-step smoke passed. Milestone 5 code and its ten review fixes are written ahead; its Colab runs wait on Stage 4 checkpoints. `feat/m5-eval`, `feat/m4-pilot-stability-gates` and `fix/m5-review-findings` are merged into `main` (fast-forward to `61d4a00e`; user signed off on the 9 `floor_guard` findings).
 - **Next Exact Action (Resume Here in Any New Chat):**
