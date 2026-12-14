@@ -564,7 +564,7 @@ class LoopedPyTorchBackend:
 
 @dataclass(frozen=True)
 class ParityCheckReport:
-    """Milestone 5 exit-gate report comparing PyTorch `k=1` vs Stage 1 `vLLM` predictions."""
+    """Milestone 5 exit-gate report comparing PyTorch `k=1` vs matched `vLLM` predictions."""
 
     n_items: int
     pytorch_accuracy: float
@@ -580,6 +580,12 @@ class ParityCheckReport:
     passed: bool
     missing_benchmarks: tuple[str, ...] = ()
     per_benchmark_agreement_passed: bool = True
+    mcnemar_p: float = 1.0
+    min_correct_agreement: float | None = None
+    min_overall_correct_agreement: float | None = None
+    min_mcnemar_p: float | None = None
+    per_benchmark_acc_passed: bool = True
+    mcnemar_passed: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -590,12 +596,18 @@ class ParityCheckReport:
             "abs_acc_diff_pp": self.abs_acc_diff_pp,
             "exact_answer_agreement": self.exact_answer_agreement,
             "is_correct_agreement": self.is_correct_agreement,
+            "mcnemar_p": self.mcnemar_p,
             "max_acc_diff_pp": self.max_acc_diff_pp,
             "min_exact_agreement": self.min_exact_agreement,
+            "min_correct_agreement": self.min_correct_agreement,
+            "min_overall_correct_agreement": self.min_overall_correct_agreement,
+            "min_mcnemar_p": self.min_mcnemar_p,
             "per_prompt_mode": self.per_prompt_mode,
             "per_benchmark": self.per_benchmark,
             "missing_benchmarks": list(self.missing_benchmarks),
             "per_benchmark_agreement_passed": self.per_benchmark_agreement_passed,
+            "per_benchmark_acc_passed": self.per_benchmark_acc_passed,
+            "mcnemar_passed": self.mcnemar_passed,
             "passed": self.passed,
         }
 
@@ -605,11 +617,28 @@ def _series_mean(series: pl.Series) -> float:
     return 0.0 if val is None else float(cast(float | int, val))
 
 
+def _mcnemar_exact_p(pt_only: int, vllm_only: int) -> float:
+    """Return exact two-sided binomial McNemar p-value on discordant correctness flips."""
+    n = pt_only + vllm_only
+    if n == 0:
+        return 1.0
+    k = min(pt_only, vllm_only)
+    log_half = math.log(0.5) * n
+    log_n_fact = math.lgamma(n + 1)
+    tail = sum(
+        math.exp(log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) + log_half)
+        for i in range(k + 1)
+    )
+    return min(1.0, 2.0 * tail)
+
+
 def _compute_parity_slice(
     joined: pl.DataFrame,
     *,
     max_acc_diff_pp: float,
     min_exact_agreement: float,
+    min_correct_agreement: float | None = None,
+    min_mcnemar_p: float | None = None,
 ) -> dict[str, Any]:
     n_items = joined.height
     pt_acc = _series_mean(joined["is_correct_pt"])
@@ -618,8 +647,14 @@ def _compute_parity_slice(
     abs_acc_diff_pp = abs(acc_diff_pp)
     exact_agree = _series_mean(joined["pred_extracted_pt"] == joined["pred_extracted_vllm"])
     correct_agree = _series_mean(joined["is_correct_pt"] == joined["is_correct_vllm"])
+    pt_only = int(((joined["is_correct_pt"] == 1) & (joined["is_correct_vllm"] == 0)).sum())
+    vllm_only = int(((joined["is_correct_pt"] == 0) & (joined["is_correct_vllm"] == 1)).sum())
+    mcnemar_p = _mcnemar_exact_p(pt_only, vllm_only)
     passed = (
-        abs_acc_diff_pp <= max_acc_diff_pp + 1e-12 and exact_agree + 1e-12 >= min_exact_agreement
+        abs_acc_diff_pp <= max_acc_diff_pp + 1e-12
+        and exact_agree + 1e-12 >= min_exact_agreement
+        and (min_correct_agreement is None or correct_agree + 1e-12 >= min_correct_agreement)
+        and (min_mcnemar_p is None or mcnemar_p + 1e-12 >= min_mcnemar_p)
     )
     return {
         "n_items": n_items,
@@ -629,6 +664,9 @@ def _compute_parity_slice(
         "abs_acc_diff_pp": abs_acc_diff_pp,
         "exact_answer_agreement": exact_agree,
         "is_correct_agreement": correct_agree,
+        "pt_only_correct": pt_only,
+        "vllm_only_correct": vllm_only,
+        "mcnemar_p": mcnemar_p,
         "passed": passed,
     }
 
@@ -641,16 +679,23 @@ def verify_vllm_parity(
     vllm_model_id: str = BASE_1B_ID,
     max_acc_diff_pp: float = STAGE5_PARITY_MAX_ACC_DIFF_PP,
     min_exact_agreement: float = STAGE5_PARITY_MIN_EXACT_AGREEMENT,
+    min_correct_agreement: float | None = None,
+    min_overall_correct_agreement: float | None = None,
+    min_mcnemar_p: float | None = None,
+    enforce_per_benchmark_acc_diff: bool = False,
     required_benchmarks: Collection[str] | None = None,
 ) -> ParityCheckReport:
-    """Verify Milestone 5 `M2 (k=1)` PyTorch parity against Stage 1 `vLLM` predictions.
+    """Verify Milestone 5 `M2 (k=1)` PyTorch parity against Stage 1/matched `vLLM` predictions.
 
     Requires BOTH overall and every evaluated `prompt_mode` slice to satisfy:
-    - `abs(pytorch_acc - vllm_acc) <= max_acc_diff_pp` (default `1.0` percentage point), and
-    - `exact_answer_agreement >= min_exact_agreement` (default `0.97`).
+    - `abs(pytorch_acc - vllm_acc) <= max_acc_diff_pp` (default `1.0` percentage point),
+    - `exact_answer_agreement >= min_exact_agreement` (default `0.97` single-tier; `0.90` two-tier),
+    - optionally `is_correct_agreement >= min_overall_correct_agreement / min_correct_agreement`,
+    - optionally two-sided exact McNemar `p >= min_mcnemar_p` (no directional engine bias).
 
-    Every benchmark slice must also reach `min_exact_agreement`, and when `required_benchmarks`
-    is given, each must be present in the PyTorch rows (so a one-benchmark run cannot pass).
+    Every benchmark slice must meet the agreement thresholds (and accuracy diff when
+    `enforce_per_benchmark_acc_diff=True`), and when `required_benchmarks` is given, each must
+    be present in the PyTorch rows.
     """
     pt = pytorch_df.filter(pl.col("loop_k") == 1)
     if pytorch_model_id is not None:
@@ -698,10 +743,17 @@ def verify_vllm_parity(
             f"{joined.height} matched vllm_df."
         )
 
+    overall_min_correct = (
+        min_overall_correct_agreement
+        if min_overall_correct_agreement is not None
+        else min_correct_agreement
+    )
     overall = _compute_parity_slice(
         joined,
         max_acc_diff_pp=max_acc_diff_pp,
         min_exact_agreement=min_exact_agreement,
+        min_correct_agreement=overall_min_correct,
+        min_mcnemar_p=min_mcnemar_p,
     )
 
     per_prompt_mode: dict[str, dict[str, Any]] = {}
@@ -711,6 +763,8 @@ def verify_vllm_parity(
             mode_df,
             max_acc_diff_pp=max_acc_diff_pp,
             min_exact_agreement=min_exact_agreement,
+            min_correct_agreement=min_correct_agreement,
+            min_mcnemar_p=min_mcnemar_p,
         )
 
     per_benchmark: dict[str, dict[str, Any]] = {}
@@ -720,19 +774,38 @@ def verify_vllm_parity(
             bench_df,
             max_acc_diff_pp=max_acc_diff_pp,
             min_exact_agreement=min_exact_agreement,
+            min_correct_agreement=min_correct_agreement,
+            min_mcnemar_p=min_mcnemar_p,
         )
 
     missing = tuple(
         sorted(set(required_benchmarks or ()) - {str(b) for b in joined["benchmark"].unique()})
     )
     bench_agreement_ok = all(
-        float(stats["exact_answer_agreement"]) >= min_exact_agreement
+        float(stats["exact_answer_agreement"]) + 1e-12 >= min_exact_agreement
+        and (
+            min_correct_agreement is None
+            or float(stats["is_correct_agreement"]) + 1e-12 >= min_correct_agreement
+        )
         for stats in per_benchmark.values()
+    )
+    bench_acc_ok = all(
+        float(stats["abs_acc_diff_pp"]) <= max_acc_diff_pp + 1e-12
+        for stats in per_benchmark.values()
+    )
+    mcnemar_ok = min_mcnemar_p is None or (
+        float(overall["mcnemar_p"]) + 1e-12 >= min_mcnemar_p
+        and all(
+            float(stats["mcnemar_p"]) + 1e-12 >= min_mcnemar_p
+            for stats in (*per_prompt_mode.values(), *per_benchmark.values())
+        )
     )
     passed = (
         bool(overall["passed"])
         and all(bool(stats["passed"]) for stats in per_prompt_mode.values())
         and bench_agreement_ok
+        and (bench_acc_ok if enforce_per_benchmark_acc_diff else True)
+        and mcnemar_ok
         and not missing
     )
     return ParityCheckReport(
@@ -750,4 +823,10 @@ def verify_vllm_parity(
         passed=passed,
         missing_benchmarks=missing,
         per_benchmark_agreement_passed=bench_agreement_ok,
+        mcnemar_p=float(overall["mcnemar_p"]),
+        min_correct_agreement=min_correct_agreement,
+        min_overall_correct_agreement=overall_min_correct,
+        min_mcnemar_p=min_mcnemar_p,
+        per_benchmark_acc_passed=bench_acc_ok,
+        mcnemar_passed=mcnemar_ok,
     )

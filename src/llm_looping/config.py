@@ -97,8 +97,15 @@ PROBE_MIN_CORE_GRAD_SHIFT = 0.15
 PROBE_MAX_EFFECTIVE_KICK = 0.50
 
 # Locked Stage 5 unified PyTorch 1B eval & parity-gate constants (decisions.md §4, plan §3B)
-STAGE5_PARITY_MAX_ACC_DIFF_PP = 1.0  # <= 1.0 percentage point accuracy diff vs Stage 1 vLLM
-STAGE5_PARITY_MIN_EXACT_AGREEMENT = 0.97  # >= 97% exact-answer agreement vs Stage 1 vLLM
+STAGE5_PARITY_MAX_ACC_DIFF_PP = 1.0  # <= 1.0 percentage point accuracy diff vs matched vLLM
+STAGE5_PARITY_MIN_EXACT_AGREEMENT = 0.97  # legacy single-tier & native-HF exact-answer bar
+# Two-Tier M2 (k=1) parity gate (Tier 1: native HF 300-case; Tier 2: 11,622-row matched vLLM)
+STAGE5_PARITY_HF_MAX_FIRST_LOGIT_ABS = 0.0  # bit-exact LoopedOLMo2(k=1) vs Olmo2ForCausalLM
+STAGE5_PARITY_HF_MIN_EXACT_AGREEMENT = 0.97  # >= 97% exact-answer match vs native HF generate()
+STAGE5_PARITY_VLLM_MIN_EXACT_AGREEMENT = 0.90  # cross-engine bf16 CoT exact-answer floor
+STAGE5_PARITY_VLLM_MIN_CORRECT_AGREEMENT = 0.95  # >= 95% per-mode & per-benchmark is_correct match
+STAGE5_PARITY_VLLM_MIN_OVERALL_CORRECT_AGREEMENT = 0.97  # >= 97% overall is_correct match
+STAGE5_PARITY_VLLM_MIN_MCNEMAR_P = 0.01  # two-sided exact McNemar p >= 0.01 (no directional bias)
 STAGE5_EVAL_KS_SEED42: tuple[int, ...] = (1, 2, 3, 4)
 STAGE5_EVAL_KS_SEED137: tuple[int, ...] = (1, 3)
 STAGE5_M4_0SHOT_KS: tuple[int, ...] = (1, 3)

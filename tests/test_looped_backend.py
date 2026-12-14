@@ -1459,3 +1459,250 @@ def test_check_parity_cli_invalidates_stale_pass_and_vllm_stop_prefix(tmp_path: 
     )
     assert reports[0]["vllm_text_match"] is True
     assert reports[0]["vllm_divergence"] is None
+
+
+def test_two_tier_parity_gate_hf_and_vllm_statistical_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Option 1 two-tier parity gate: Tier-1 native HF + Tier-2 vLLM McNemar/acc/correct."""
+    import llm_looping.eval.parity as parity_mod
+    from llm_looping.config import LOCKED_STAGE5_BENCHMARKS
+    from llm_looping.eval.parity import parity_inputs, verify_hf_diagnostic
+    from llm_looping.eval.runner import file_sha256
+
+    # 1. McNemar directional bias check fails even when abs_acc_diff <= 1.0 pp and exact >= 99%
+    n = 2000
+    truths = ["A"] * n
+    ref_preds = list(truths)
+    pt_preds = list(truths)
+    # 10 unidirectional BBH flips (pt wrong, vllm right): -1.0 pp on BBH, -0.5 pp overall,
+    # 99.5% agreement, but exact two-sided McNemar p = 2/2^10 = 0.00195 < 0.01 -> FAIL
+    for idx in range(0, 20, 2):
+        pt_preds[idx] = "B"
+    ref_df = _make_parity_frame(
+        model_id="allenai/OLMo-2-0425-1B", prompt_mode="3shot", preds=ref_preds, truths=truths
+    )
+    pt_bias_df = _make_parity_frame(
+        model_id="m2", prompt_mode="3shot", preds=pt_preds, truths=truths
+    )
+    biased = verify_vllm_parity(
+        pt_bias_df,
+        ref_df,
+        pytorch_model_id="m2",
+        max_acc_diff_pp=1.0,
+        min_exact_agreement=0.90,
+        min_correct_agreement=0.95,
+        min_overall_correct_agreement=0.97,
+        min_mcnemar_p=0.01,
+        enforce_per_benchmark_acc_diff=True,
+    )
+    assert biased.abs_acc_diff_pp <= 1.0
+    assert biased.mcnemar_p < 0.01
+    assert biased.mcnemar_passed is False
+    assert biased.passed is False
+
+    # 2. Per-benchmark acc drift (+2 pp BBH, -2 pp ARC -> 0 pp overall) FAILS when enforced
+    pt_cancel = list(truths)
+    ref_cancel = list(truths)
+    for idx in range(0, 40, 2):  # 20 BBH items: pt right, vllm wrong (+2.0 pp BBH)
+        ref_cancel[idx] = "B"
+    for idx in range(1, 41, 2):  # 20 ARC items: pt wrong, vllm right (-2.0 pp ARC)
+        pt_cancel[idx] = "B"
+    cancel_rep = verify_vllm_parity(
+        _make_parity_frame(model_id="m2", prompt_mode="3shot", preds=pt_cancel, truths=truths),
+        _make_parity_frame(
+            model_id="allenai/OLMo-2-0425-1B", prompt_mode="3shot", preds=ref_cancel, truths=truths
+        ),
+        pytorch_model_id="m2",
+        max_acc_diff_pp=1.0,
+        min_exact_agreement=0.90,
+        min_correct_agreement=0.95,
+        min_overall_correct_agreement=0.97,
+        min_mcnemar_p=0.01,
+        enforce_per_benchmark_acc_diff=True,
+    )
+    assert cancel_rep.abs_acc_diff_pp == pytest.approx(0.0)
+    assert cancel_rep.per_benchmark_acc_passed is False
+    assert cancel_rep.passed is False
+
+    # 3. Symmetric both-wrong open-ended diffs (92% exact, 99% is_correct, p=1.0) PASSES two-tier
+    n_small = 200
+    truths_s = ["A"] * n_small
+    ref_s = list(truths_s)
+    pt_s = list(truths_s)
+    for idx in range(16):  # 8% both-wrong different answers (8 BBH + 8 ARC)
+        ref_s[idx] = "B"
+        pt_s[idx] = "C"
+    # Plus 2 balanced flips (1 pt+, 1 vllm+) -> 99% is_correct_agreement, 91% exact, mcnemar_p=1.0
+    ref_s[20] = "B"
+    pt_s[21] = "B"
+    sym_rep = verify_vllm_parity(
+        _make_parity_frame(model_id="m2", prompt_mode="3shot", preds=pt_s, truths=truths_s),
+        _make_parity_frame(
+            model_id="allenai/OLMo-2-0425-1B", prompt_mode="3shot", preds=ref_s, truths=truths_s
+        ),
+        pytorch_model_id="m2",
+        max_acc_diff_pp=1.0,
+        min_exact_agreement=0.90,
+        min_correct_agreement=0.95,
+        min_overall_correct_agreement=0.97,
+        min_mcnemar_p=0.01,
+        enforce_per_benchmark_acc_diff=True,
+    )
+    assert sym_rep.exact_answer_agreement == pytest.approx(0.91)
+    assert sym_rep.is_correct_agreement == pytest.approx(0.99)
+    assert sym_rep.mcnemar_p == pytest.approx(1.0)
+    assert sym_rep.passed is True
+
+    # 4. Tier-1 verify_hf_diagnostic() + portable parity_inputs()
+    cand_a = tmp_path / "dir_a" / "stage1_candidate_items.parquet"
+    ref_a = tmp_path / "dir_a" / "m2_vllm_matched_1024.parquet"
+    diag_a = tmp_path / "dir_a" / "m2_hf_diagnostic.json"
+    s0_a = tmp_path / "dir_a" / "m2__0shot__seed42__k1.parquet"
+    sf_a = tmp_path / "dir_a" / "m2__fewshot__seed42__k1.parquet"
+    cand_a.parent.mkdir()
+    cand_a.write_bytes(b"cand")
+    ref_a.write_bytes(b"ref")
+    s0_a.write_bytes(b"s0")
+    sf_a.write_bytes(b"sf")
+    rev = "a" * 40
+    stage5_provenance_path(ref_a).write_text(json.dumps({"revision": rev}), encoding="utf-8")
+    stage5_provenance_path(s0_a).write_text(json.dumps({"ok": 1}), encoding="utf-8")
+    stage5_provenance_path(sf_a).write_text(json.dumps({"ok": 2}), encoding="utf-8")
+
+    def _make_diag_cases(*, hf_diffs: int = 8, max_logit: float = 0.0) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        idx = 0
+        for bench in LOCKED_STAGE5_BENCHMARKS:
+            for mode in ("0shot", "3shot"):
+                for j in range(25):
+                    rows.append(
+                        {
+                            "item_id": f"{bench}_{mode}_{j}",
+                            "benchmark": bench,
+                            "prompt_mode": mode,
+                            "first_logit_max_abs": max_logit if idx == 0 else 0.0,
+                            "looped_answer": "A",
+                            "hf_answer": "B" if idx < hf_diffs else "A",
+                        }
+                    )
+                    idx += 1
+        return rows
+
+    diag_payload = {
+        "revision": rev,
+        "source_commit": "b" * 40,
+        "generation_semantics_version": 1,
+        "candidate_dataset_sha256": file_sha256(cand_a),
+        "cases": _make_diag_cases(hf_diffs=8, max_logit=0.0),
+    }
+    diag_a.write_text(json.dumps(diag_payload), encoding="utf-8")
+    hf_ok = verify_hf_diagnostic(cand_a, ref_a, diag_a)
+    assert hf_ok["passed"] is True
+    assert hf_ok["max_first_logit_abs"] == 0.0
+    assert hf_ok["hf_exact_agreement"] == pytest.approx(292 / 300)
+
+    # Portable parity_inputs uses filenames, so copying to dir_b yields identical fingerprints
+    dir_b = tmp_path / "dir_b"
+    dir_b.mkdir()
+    for src in (
+        cand_a,
+        ref_a,
+        stage5_provenance_path(ref_a),
+        diag_a,
+        s0_a,
+        stage5_provenance_path(s0_a),
+        sf_a,
+        stage5_provenance_path(sf_a),
+    ):
+        (dir_b / src.name).write_bytes(src.read_bytes())
+    fp_a = parity_inputs(cand_a, ref_a, [sf_a, s0_a], diagnostic=diag_a)
+    fp_b = parity_inputs(
+        dir_b / cand_a.name,
+        dir_b / ref_a.name,
+        [dir_b / s0_a.name, dir_b / sf_a.name],
+        diagnostic=dir_b / diag_a.name,
+    )
+    assert fp_a == fp_b
+    assert diag_a.name in fp_a
+
+    # Nonzero logit diff fails Tier 1
+    diag_bad_logit = tmp_path / "diag_bad_logit.json"
+    diag_bad_logit.write_text(
+        json.dumps({**diag_payload, "cases": _make_diag_cases(hf_diffs=0, max_logit=0.01)}),
+        encoding="utf-8",
+    )
+    assert verify_hf_diagnostic(cand_a, ref_a, diag_bad_logit)["passed"] is False
+
+    # < 97% HF agreement fails Tier 1
+    diag_bad_acc = tmp_path / "diag_bad_acc.json"
+    diag_bad_acc.write_text(
+        json.dumps({**diag_payload, "cases": _make_diag_cases(hf_diffs=12, max_logit=0.0)}),
+        encoding="utf-8",
+    )
+    assert verify_hf_diagnostic(cand_a, ref_a, diag_bad_acc)["passed"] is False
+
+    # Revision mismatch raises ValueError
+    diag_bad_rev = tmp_path / "diag_bad_rev.json"
+    diag_bad_rev.write_text(json.dumps({**diag_payload, "revision": "c" * 40}), encoding="utf-8")
+    with pytest.raises(ValueError, match="revision"):
+        verify_hf_diagnostic(cand_a, ref_a, diag_bad_rev)
+
+    # 5. CLI check-parity --hf-diagnostic-json enforces both tiers jointly
+    cli_shards = tmp_path / "cli_shards"
+    cli_shards.mkdir()
+    _make_parity_frame(
+        model_id="m2", prompt_mode="3shot", preds=pt_s, truths=truths_s
+    ).write_parquet(cli_shards / "m2__fewshot__seed42__k1.parquet")
+    _make_parity_frame(
+        model_id="allenai/OLMo-2-0425-1B", prompt_mode="3shot", preds=ref_s, truths=truths_s
+    ).write_parquet(ref_a)
+
+    monkeypatch.setattr(parity_mod, "validate_full_run", lambda *_a, **_kw: fp_a)
+    runner = CliRunner()
+    out_pass = tmp_path / "two_tier_pass.json"
+    res_ok = runner.invoke(
+        app,
+        [
+            "check-parity",
+            "--candidates-parquet",
+            str(cand_a),
+            "--vllm-parquet",
+            str(ref_a),
+            "--hf-diagnostic-json",
+            str(diag_a),
+            "--pytorch-shards-dir",
+            str(cli_shards),
+            "--output-json",
+            str(out_pass),
+        ],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    saved_ok = json.loads(out_pass.read_text(encoding="utf-8"))
+    assert saved_ok["protocol"] == "two_tier_v1"
+    assert saved_ok["passed"] is True
+    assert saved_ok["hf_diagnostic"]["passed"] is True
+
+    # Tier-1 failure fails CLI even when Tier-2 passes
+    out_fail = tmp_path / "two_tier_fail.json"
+    res_bad = runner.invoke(
+        app,
+        [
+            "check-parity",
+            "--candidates-parquet",
+            str(cand_a),
+            "--vllm-parquet",
+            str(ref_a),
+            "--hf-diagnostic-json",
+            str(diag_bad_logit),
+            "--pytorch-shards-dir",
+            str(cli_shards),
+            "--output-json",
+            str(out_fail),
+        ],
+    )
+    assert res_bad.exit_code == 1
+    saved_bad = json.loads(out_fail.read_text(encoding="utf-8"))
+    assert saved_bad["vllm_passed"] is True
+    assert saved_bad["hf_diagnostic"]["passed"] is False
+    assert saved_bad["passed"] is False

@@ -20,6 +20,8 @@ from llm_looping.config import (
     MAX_CONTEXT_TOKENS,
     MAX_NEW_TOKENS,
     STAGE5_GENERATION_SEMANTICS_VERSION,
+    STAGE5_PARITY_HF_MAX_FIRST_LOGIT_ABS,
+    STAGE5_PARITY_HF_MIN_EXACT_AGREEMENT,
 )
 from llm_looping.data.parsing import extract_final_answer, parse_valid_choices
 from llm_looping.data.prompts import STOP_SEQUENCES
@@ -104,13 +106,87 @@ def prompt_digest(items: pl.DataFrame, tokenizer: Any) -> str:
     return digest.hexdigest()
 
 
-def parity_inputs(candidates: Path, reference: Path, paths: list[Path]) -> dict[str, str]:
-    inputs = [candidates, reference, stage5_provenance_path(reference)]
+def parity_inputs(
+    candidates: Path,
+    reference: Path,
+    paths: list[Path],
+    *,
+    diagnostic: Path | None = None,
+) -> dict[str, str]:
+    inputs: list[Path] = [candidates, reference, stage5_provenance_path(reference)]
+    if diagnostic is not None:
+        inputs.append(diagnostic)
     if len(paths) != 2:
         raise ValueError("Expected one M2 shard per prompt mode")
-    for path in paths:
+    for path in sorted(paths, key=lambda p: p.name):
         inputs.extend([path, stage5_provenance_path(path)])
-    return {str(p): file_sha256(p) for p in inputs}
+    result: dict[str, str] = {}
+    for p in inputs:
+        if p.name in result:
+            raise ValueError(f"Duplicate parity input filename: {p.name}")
+        result[p.name] = file_sha256(p)
+    return result
+
+
+def verify_hf_diagnostic(
+    candidates: Path,
+    reference: Path,
+    diagnostic_path: Path,
+    *,
+    max_first_logit_abs: float = STAGE5_PARITY_HF_MAX_FIRST_LOGIT_ABS,
+    min_hf_exact_agreement: float = STAGE5_PARITY_HF_MIN_EXACT_AGREEMENT,
+) -> dict[str, Any]:
+    """Validate Tier-1 native HF identity (`LoopedOLMo2(k=1)` vs `Olmo2ForCausalLM`)."""
+    ref_meta = json.loads(stage5_provenance_path(reference).read_text(encoding="utf-8"))
+    diag = json.loads(diagnostic_path.read_text(encoding="utf-8"))
+    expected_cand_sha = file_sha256(candidates)
+    if diag.get("candidate_dataset_sha256") != expected_cand_sha:
+        raise ValueError("HF diagnostic candidate_dataset_sha256 does not match candidates file")
+    expected_revision = str(ref_meta["revision"])
+    if diag.get("revision") != expected_revision:
+        raise ValueError("HF diagnostic revision does not match vLLM reference revision")
+    semantics_version = int(diag.get("generation_semantics_version", 1))
+    if semantics_version != STAGE5_GENERATION_SEMANTICS_VERSION:
+        raise ValueError(
+            f"HF diagnostic generation_semantics_version={semantics_version} != "
+            f"{STAGE5_GENERATION_SEMANTICS_VERSION}"
+        )
+    cases = diag.get("cases")
+    if not isinstance(cases, list) or len(cases) != 300:
+        raise ValueError(
+            f"HF diagnostic must contain exactly 300 stratified cases; got "
+            f"{len(cases) if isinstance(cases, list) else type(cases).__name__}"
+        )
+    counts: dict[tuple[str, str], int] = {}
+    for case in cases:
+        key = (str(case["benchmark"]), str(case["prompt_mode"]))
+        counts[key] = counts.get(key, 0) + 1
+    for bench in LOCKED_STAGE5_BENCHMARKS:
+        for mode in ("0shot", "3shot"):
+            if counts.get((bench, mode), 0) != 25:
+                raise ValueError(
+                    f"HF diagnostic missing stratified coverage for ({bench}, {mode}): "
+                    f"got {counts.get((bench, mode), 0)}, expected 25"
+                )
+    observed_max_logit = max(float(case["first_logit_max_abs"]) for case in cases)
+    hf_matches = sum(1 for case in cases if case["looped_answer"] == case["hf_answer"])
+    hf_exact_agreement = hf_matches / len(cases)
+    passed = (
+        observed_max_logit <= max_first_logit_abs + 1e-12
+        and hf_exact_agreement + 1e-12 >= min_hf_exact_agreement
+    )
+    return {
+        "n_cases": len(cases),
+        "revision": expected_revision,
+        "source_commit": diag.get("source_commit"),
+        "generation_semantics_version": semantics_version,
+        "max_first_logit_abs": observed_max_logit,
+        "max_first_logit_abs_limit": max_first_logit_abs,
+        "hf_answer_matches": hf_matches,
+        "hf_exact_agreement": hf_exact_agreement,
+        "min_hf_exact_agreement": min_hf_exact_agreement,
+        "passed": passed,
+    }
 
 
 def validate_reference(
@@ -143,7 +219,13 @@ def validate_reference(
 
 
 def validate_full_run(
-    candidates: Path, reference: Path, paths: list[Path], pt: pl.DataFrame, ref: pl.DataFrame
+    candidates: Path,
+    reference: Path,
+    paths: list[Path],
+    pt: pl.DataFrame,
+    ref: pl.DataFrame,
+    *,
+    diagnostic: Path | None = None,
 ) -> dict[str, str]:
     items, revision = validate_reference(candidates, reference, sample=False)
     for path in paths:
@@ -168,7 +250,7 @@ def validate_full_run(
             raise ValueError(f"Incompatible M2 shard: {path}")
     validate_coverage(items, pt)
     validate_coverage(items, ref)
-    return parity_inputs(candidates, reference, paths)
+    return parity_inputs(candidates, reference, paths, diagnostic=diagnostic)
 
 
 def _clip(tokens: list[int], tokenizer: Any, eos: frozenset[int]) -> tuple[list[int], str]:
@@ -406,6 +488,7 @@ def hf_diagnostic(candidates: Path, reference: Path) -> dict[str, Any]:
     return {
         "revision": revision,
         "source_commit": os.getenv("LLM_LOOPING_SOURCE_COMMIT"),
+        "generation_semantics_version": STAGE5_GENERATION_SEMANTICS_VERSION,
         "candidate_dataset_sha256": file_sha256(candidates),
         "sample_sha256": file_sha256(reference),
         "stress_k": stress_k,

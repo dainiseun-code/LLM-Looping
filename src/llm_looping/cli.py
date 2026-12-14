@@ -44,8 +44,14 @@ from llm_looping.config import (
     STAGE4_WARMUP_RATIO,
     STAGE4_WEIGHT_DECAY,
     STAGE5_MAX_KV_CACHE_GIB,
+    STAGE5_PARITY_HF_MAX_FIRST_LOGIT_ABS,
+    STAGE5_PARITY_HF_MIN_EXACT_AGREEMENT,
     STAGE5_PARITY_MAX_ACC_DIFF_PP,
     STAGE5_PARITY_MIN_EXACT_AGREEMENT,
+    STAGE5_PARITY_VLLM_MIN_CORRECT_AGREEMENT,
+    STAGE5_PARITY_VLLM_MIN_EXACT_AGREEMENT,
+    STAGE5_PARITY_VLLM_MIN_MCNEMAR_P,
+    STAGE5_PARITY_VLLM_MIN_OVERALL_CORRECT_AGREEMENT,
     STAGE5_PROBE_DEFAULT_MAX_K,
     STAGE5_PROBE_ITEMS_PER_BENCHMARK,
 )
@@ -737,10 +743,16 @@ def check_hf_parity(
 @app.command("check-parity")
 def check_parity(
     vllm_parquet: Annotated[
-        Path, typer.Option(..., help="Path to Stage 1 vLLM predictions Parquet")
+        Path, typer.Option(..., help="Path to Stage 1/matched vLLM predictions Parquet")
     ],
     candidates_parquet: Annotated[
         Path | None, typer.Option(help="Enforce full matched Stage 5 parity")
+    ] = None,
+    hf_diagnostic_json: Annotated[
+        Path | None,
+        typer.Option(
+            help="Phase 2A native HF diagnostic JSON (enables formal Two-Tier Parity Gate)"
+        ),
     ] = None,
     pytorch_parquets: Annotated[
         list[Path] | None,
@@ -754,20 +766,72 @@ def check_parity(
         str, typer.Option(help="Model tag in PyTorch predictions to check")
     ] = "m2",
     vllm_model_id: Annotated[
-        str, typer.Option(help="Model ID in Stage 1 vLLM predictions")
+        str, typer.Option(help="Model ID in vLLM reference predictions")
     ] = BASE_1B_ID,
     max_acc_diff_pp: Annotated[
         float, typer.Option(help="Max allowed accuracy difference in percentage points")
     ] = STAGE5_PARITY_MAX_ACC_DIFF_PP,
     min_exact_agreement: Annotated[
-        float, typer.Option(help="Min required exact extracted-answer agreement (0..1)")
-    ] = STAGE5_PARITY_MIN_EXACT_AGREEMENT,
+        float | None,
+        typer.Option(
+            help="Min exact extracted-answer agreement (0..1; default 0.90 two-tier, 0.97 legacy)"
+        ),
+    ] = None,
+    min_correct_agreement: Annotated[
+        float | None,
+        typer.Option(
+            help="Min per-mode/per-benchmark is_correct agreement (default 0.95 two-tier)"
+        ),
+    ] = None,
+    min_overall_correct_agreement: Annotated[
+        float | None,
+        typer.Option(help="Min overall is_correct agreement (default 0.97 two-tier)"),
+    ] = None,
+    min_mcnemar_p: Annotated[
+        float | None,
+        typer.Option(help="Min exact two-sided McNemar p-value (default 0.01 two-tier)"),
+    ] = None,
+    min_hf_exact_agreement: Annotated[
+        float, typer.Option(help="Tier-1 min exact-answer agreement vs native HF generate()")
+    ] = STAGE5_PARITY_HF_MIN_EXACT_AGREEMENT,
+    max_hf_first_logit_abs: Annotated[
+        float, typer.Option(help="Tier-1 max abs first-token logit diff vs native HF")
+    ] = STAGE5_PARITY_HF_MAX_FIRST_LOGIT_ABS,
     output_json: Annotated[
         Path | None, typer.Option(help="Optional path to save parity_report.json")
     ] = None,
 ) -> None:
-    """Verify Milestone 5 M2 (k=1) PyTorch vs Stage 1 vLLM greedy parity gate."""
+    """Verify Milestone 5 M2 (k=1) PyTorch vs matched vLLM (+ optional Tier-1 native HF) gate."""
     import polars as pl
+
+    two_tier = hf_diagnostic_json is not None
+    if two_tier and candidates_parquet is None:
+        raise typer.BadParameter("--hf-diagnostic-json requires --candidates-parquet.")
+
+    eff_min_exact = (
+        min_exact_agreement
+        if min_exact_agreement is not None
+        else (
+            STAGE5_PARITY_VLLM_MIN_EXACT_AGREEMENT
+            if two_tier
+            else STAGE5_PARITY_MIN_EXACT_AGREEMENT
+        )
+    )
+    eff_min_correct = (
+        min_correct_agreement
+        if min_correct_agreement is not None
+        else (STAGE5_PARITY_VLLM_MIN_CORRECT_AGREEMENT if two_tier else None)
+    )
+    eff_min_overall_correct = (
+        min_overall_correct_agreement
+        if min_overall_correct_agreement is not None
+        else (STAGE5_PARITY_VLLM_MIN_OVERALL_CORRECT_AGREEMENT if two_tier else None)
+    )
+    eff_min_mcnemar_p = (
+        min_mcnemar_p
+        if min_mcnemar_p is not None
+        else (STAGE5_PARITY_VLLM_MIN_MCNEMAR_P if two_tier else None)
+    )
 
     paths: list[Path] = list(pytorch_parquets or ())
     if output_json is not None and candidates_parquet is not None:
@@ -780,21 +844,36 @@ def check_parity(
 
     pt_df = pl.concat([pl.read_parquet(p) for p in paths], how="vertical")
     vllm_df = pl.read_parquet(vllm_parquet)
+    hf_summary: dict[str, object] | None = None
     if candidates_parquet is not None:
-        from llm_looping.eval.parity import validate_full_run
+        from llm_looping.eval.parity import validate_full_run, verify_hf_diagnostic
 
         if set(pt_df["model_id"]) != {pytorch_model_id} or set(vllm_df["model_id"]) != {
             vllm_model_id
         }:
             raise typer.BadParameter("Matched parity requires M2-only inputs")
-        fingerprints = validate_full_run(candidates_parquet, vllm_parquet, paths, pt_df, vllm_df)
+        fingerprints = validate_full_run(
+            candidates_parquet, vllm_parquet, paths, pt_df, vllm_df, diagnostic=hf_diagnostic_json
+        )
+        if hf_diagnostic_json is not None:
+            hf_summary = verify_hf_diagnostic(
+                candidates_parquet,
+                vllm_parquet,
+                hf_diagnostic_json,
+                max_first_logit_abs=max_hf_first_logit_abs,
+                min_hf_exact_agreement=min_hf_exact_agreement,
+            )
     report = verify_vllm_parity(
         pt_df,
         vllm_df,
         pytorch_model_id=pytorch_model_id,
         vllm_model_id=vllm_model_id,
         max_acc_diff_pp=max_acc_diff_pp,
-        min_exact_agreement=min_exact_agreement,
+        min_exact_agreement=eff_min_exact,
+        min_correct_agreement=eff_min_correct,
+        min_overall_correct_agreement=eff_min_overall_correct,
+        min_mcnemar_p=eff_min_mcnemar_p,
+        enforce_per_benchmark_acc_diff=two_tier,
         # Every locked benchmark present in the vLLM reference must also be in the PyTorch run
         required_benchmarks=sorted(
             set(vllm_df.filter(pl.col("model_id") == vllm_model_id)["benchmark"].to_list())
@@ -809,10 +888,15 @@ def check_parity(
     payload = report.to_dict()
     if candidates_parquet is not None:
         payload["inputs"] = fingerprints
+    if hf_summary is not None:
+        payload["protocol"] = "two_tier_v1"
+        payload["hf_diagnostic"] = hf_summary
+        payload["vllm_passed"] = report.passed
+        payload["passed"] = bool(report.passed and bool(hf_summary["passed"]))
     if output_json is not None:
         atomic_write_json(payload, output_json)
     typer.echo(json.dumps(payload, indent=2))
-    if not report.passed:
+    if not payload["passed"]:
         raise typer.Exit(code=1)
 
 
