@@ -22,6 +22,7 @@ from llm_looping.config import (
     STAGE5_GENERATION_SEMANTICS_VERSION,
     STAGE5_PARITY_HF_MAX_FIRST_LOGIT_ABS,
     STAGE5_PARITY_HF_MIN_EXACT_AGREEMENT,
+    STAGE5_STOP_CHECK_INTERVAL,
 )
 from llm_looping.data.parsing import extract_final_answer, parse_valid_choices
 from llm_looping.data.prompts import STOP_SEQUENCES
@@ -305,6 +306,8 @@ def compare_hf_batch(
     *,
     reference_texts: dict[str, str] | None = None,
     compile_decode: bool = False,
+    compile_dynamic: bool = False,
+    stop_check_interval: int = STAGE5_STOP_CHECK_INTERVAL,
     backend: LoopedPyTorchBackend | None = None,
 ) -> list[dict[str, Any]]:
     """Compare native, cached and padded paths without retaining full vocabulary traces."""
@@ -328,6 +331,8 @@ def compare_hf_batch(
             tokenizer=tokenizer,
             batch_size=len(prompts) if compile_decode and prompts else None,
             compile_decode=compile_decode,
+            compile_dynamic=compile_dynamic,
+            stop_check_interval=stop_check_interval,
         )
     )
     outputs = active_backend.generate(prompts, max_new_tokens=limit)
@@ -392,6 +397,8 @@ def hf_diagnostic(
     reference: Path,
     *,
     compile_decode: bool = False,
+    compile_dynamic: bool = False,
+    stop_check_interval: int = STAGE5_STOP_CHECK_INTERVAL,
 ) -> dict[str, Any]:
     items, revision = validate_reference(candidates, reference, sample=True)
     predictions = pl.read_parquet(reference)
@@ -412,6 +419,8 @@ def hf_diagnostic(
         model=model,
         tokenizer=cast(DecodeTokenizer, tokenizer),
         compile_decode=compile_decode,
+        compile_dynamic=compile_dynamic,
+        stop_check_interval=stop_check_interval,
     )
     try:
         stress_k: dict[str, dict[str, Any]] = {}
@@ -490,6 +499,8 @@ def hf_diagnostic(
                 MAX_NEW_TOKENS,
                 reference_texts=ref_texts,
                 compile_decode=compile_decode,
+                compile_dynamic=compile_dynamic,
+                stop_check_interval=stop_check_interval,
                 backend=backend,
             )
             for item, report in zip(group.iter_rows(named=True), batch, strict=True):
@@ -516,6 +527,8 @@ def hf_diagnostic(
         "source_commit": os.getenv("LLM_LOOPING_SOURCE_COMMIT"),
         "generation_semantics_version": STAGE5_GENERATION_SEMANTICS_VERSION,
         "compile_decode": compile_decode,
+        "compile_dynamic": compile_dynamic,
+        "stop_check_interval": stop_check_interval,
         "candidate_dataset_sha256": file_sha256(candidates),
         "sample_sha256": file_sha256(reference),
         "stress_k": stress_k,

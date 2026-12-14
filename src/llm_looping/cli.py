@@ -54,6 +54,7 @@ from llm_looping.config import (
     STAGE5_PARITY_VLLM_MIN_OVERALL_CORRECT_AGREEMENT,
     STAGE5_PROBE_DEFAULT_MAX_K,
     STAGE5_PROBE_ITEMS_PER_BENCHMARK,
+    STAGE5_STOP_CHECK_INTERVAL,
 )
 from llm_looping.data.cot_gen import atomic_write_json, generate_stage2_cot
 from llm_looping.data.neutral_match import build_neutral_matched_corpus
@@ -665,6 +666,23 @@ def eval_looped(
             help="Enable opt-in torch.compile(mode='reduce-overhead') CUDA-graph decode on CUDA",
         ),
     ] = False,
+    compile_dynamic: Annotated[
+        bool,
+        typer.Option(
+            "--compile-dynamic/--no-compile-dynamic",
+            help=(
+                "Enable opt-in torch.compile(mode='default', dynamic=True) on static-KV decode "
+                "with dynamic mid-batch eviction on CUDA"
+            ),
+        ),
+    ] = False,
+    stop_check_interval: Annotated[
+        int,
+        typer.Option(
+            min=1,
+            help="Decode steps between batched CPU EOS/stop checks (exact trimming preserved)",
+        ),
+    ] = STAGE5_STOP_CHECK_INTERVAL,
     tokenizer_path: Annotated[
         str | None,
         typer.Option(help="Optional tokenizer HF ID or directory override"),
@@ -724,6 +742,8 @@ def eval_looped(
         stop_on_final_answer_newline=stop_on_final_answer,
         bf16=bf16,
         compile_decode=compile_decode,
+        compile_dynamic=compile_dynamic,
+        stop_check_interval=stop_check_interval,
         tokenizer_id_or_path=tokenizer_path,
         revision=revision,
         canonical_checkpoint_path=canonical_checkpoint_path,
@@ -746,11 +766,31 @@ def check_hf_parity(
             help="Validate opt-in torch.compile(mode='reduce-overhead') decode parity against HF",
         ),
     ] = False,
+    compile_dynamic: Annotated[
+        bool,
+        typer.Option(
+            "--compile-dynamic/--no-compile-dynamic",
+            help="Validate opt-in torch.compile(mode='default', dynamic=True) decode parity vs HF",
+        ),
+    ] = False,
+    stop_check_interval: Annotated[
+        int,
+        typer.Option(
+            min=1,
+            help="Decode steps between batched CPU EOS/stop checks",
+        ),
+    ] = STAGE5_STOP_CHECK_INTERVAL,
 ) -> None:
     """Diagnose native HF vs looped vs matched vLLM on the frozen 300-case sample."""
     from llm_looping.eval.parity import hf_diagnostic
 
-    report = hf_diagnostic(candidates_parquet, vllm_parquet, compile_decode=compile_decode)
+    report = hf_diagnostic(
+        candidates_parquet,
+        vllm_parquet,
+        compile_decode=compile_decode,
+        compile_dynamic=compile_dynamic,
+        stop_check_interval=stop_check_interval,
+    )
     atomic_write_json(report, output_json)
     typer.echo(json.dumps({k: v for k, v in report.items() if k != "cases"}))
 

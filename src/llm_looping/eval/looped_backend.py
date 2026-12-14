@@ -31,6 +31,7 @@ from llm_looping.config import (
     STAGE5_MAX_KV_CACHE_GIB,
     STAGE5_PARITY_MAX_ACC_DIFF_PP,
     STAGE5_PARITY_MIN_EXACT_AGREEMENT,
+    STAGE5_STOP_CHECK_INTERVAL,
     TEMPERATURE,
 )
 from llm_looping.data.prompts import STOP_SEQUENCES
@@ -45,6 +46,21 @@ DecodeStepFn = Callable[
     [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PerLoopKVCache],
     torch.Tensor,
 ]
+DynamicDecodeStepFn = Callable[
+    [torch.Tensor, torch.Tensor | None, torch.Tensor, PerLoopKVCache],
+    torch.Tensor,
+]
+
+
+def _mark_dynamic_dim(tensor: torch.Tensor, dim: int) -> None:
+    """Hint TorchDynamo that `tensor.shape[dim]` varies symbolically (requires size >= 2)."""
+    if tensor.shape[dim] < 2:
+        return
+    dynamo = getattr(torch, "_dynamo", None)
+    mark_dynamic = getattr(dynamo, "mark_dynamic", None)
+    if callable(mark_dynamic):
+        mark_dynamic(tensor, dim)
+
 
 # Matches `Final Answer: <non-empty span>\n` (never triggers on empty `Final Answer:\n`
 # so multi-line `Final Answer:\nproved\n` outputs are not cut off prematurely).
@@ -243,11 +259,17 @@ class LoopedPyTorchBackend:
         tokenizer: DecodeTokenizer | None = None,
         require_loop_stabilizers: bool = False,
         compile_decode: bool = False,
+        compile_dynamic: bool = False,
+        stop_check_interval: int = STAGE5_STOP_CHECK_INTERVAL,
     ) -> None:
         if loop_k < 1:
             raise ValueError(f"loop_k must be >= 1, got {loop_k}")
         if batch_size is not None and batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if stop_check_interval < 1:
+            raise ValueError(f"stop_check_interval must be >= 1, got {stop_check_interval}")
+        if compile_decode and compile_dynamic:
+            raise ValueError("Cannot enable both `compile_decode` and `compile_dynamic` together.")
         if max_kv_cache_gb is not None and (
             not math.isfinite(max_kv_cache_gb) or max_kv_cache_gb <= 0
         ):
@@ -281,10 +303,14 @@ class LoopedPyTorchBackend:
         self.partition = partition
         self.static_kv_cache = True
         self.compile_decode = compile_decode
+        self.compile_dynamic = compile_dynamic
+        self.stop_check_interval = stop_check_interval
         self._stop_tail_window = stop_tail_window_tokens(self.stop_sequences)
         self._compiled_decode_steps: dict[int, DecodeStepFn] = {}
+        self._compiled_dynamic_steps: dict[int, DynamicDecodeStepFn] = {}
         self._reusable_fixed_cache: tuple[tuple[int, int, int], PerLoopKVCache] | None = None
         self._compile_failed = False
+        self._compile_dynamic_failed = False
         self._warned_cpu_compile = False
 
         self._owns_model = model is None
@@ -382,6 +408,41 @@ class LoopedPyTorchBackend:
         self._compiled_decode_steps[loop_k] = compiled
         return compiled
 
+    @staticmethod
+    def _make_dynamic_eager_decode_step(model: LoopedOLMo2, loop_k: int) -> DynamicDecodeStepFn:
+        def _dynamic_decode_step(
+            cur_ids: torch.Tensor,
+            attn_mask: torch.Tensor | None,
+            pos_ids: torch.Tensor,
+            kv_cache: PerLoopKVCache,
+        ) -> torch.Tensor:
+            out = model(
+                input_ids=cur_ids,
+                attention_mask=attn_mask,
+                position_ids=pos_ids,
+                num_loops=loop_k,
+                kv_cache=kv_cache,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+            return out.logits[:, -1, :].argmax(dim=-1)
+
+        return _dynamic_decode_step
+
+    def _get_compiled_dynamic_decode_step(
+        self, model: LoopedOLMo2, loop_k: int
+    ) -> DynamicDecodeStepFn:
+        cached = self._compiled_dynamic_steps.get(loop_k)
+        if cached is not None:
+            return cached
+        eager_fn = self._make_dynamic_eager_decode_step(model, loop_k)
+        compiled = cast(
+            DynamicDecodeStepFn,
+            torch.compile(eager_fn, mode="default", dynamic=True),
+        )
+        self._compiled_dynamic_steps[loop_k] = compiled
+        return compiled
+
     def _ensure_loaded(self) -> tuple[LoopedOLMo2, DecodeTokenizer]:
         if self._model is not None and self._tokenizer is not None:
             return self._model, self._tokenizer
@@ -456,8 +517,9 @@ class LoopedPyTorchBackend:
         use_stop_sequences: bool,
         eos_token_ids: frozenset[int],
         pad_token_id: int,
+        dynamic_decode_step_fn: DynamicDecodeStepFn | None = None,
     ) -> list[GenerationOutput]:
-        """Run left-padded greedy decoding with preallocated static KV buffers and eviction."""
+        """Run left-padded greedy decoding with static KV buffers, eviction & batched stop sync."""
         bsz = len(batch_prompt_ids)
         prompt_lens = [len(ids) for ids in batch_prompt_ids]
         max_prompt_len = max(prompt_lens)
@@ -483,19 +545,6 @@ class LoopedPyTorchBackend:
 
         device = self._device
         max_cache_len = max_prompt_len + max_steps
-        prefill_ids = torch.full(
-            (bsz, max_prompt_len), pad_token_id, dtype=torch.long, device=device
-        )
-        attn_mask_buf = torch.ones((bsz, max_cache_len), dtype=torch.long, device=device)
-        for row_idx, ids in enumerate(batch_prompt_ids):
-            seq_len = len(ids)
-            start = max_prompt_len - seq_len
-            prefill_ids[row_idx, start:] = torch.tensor(ids, dtype=torch.long, device=device)
-            if start > 0:
-                attn_mask_buf[row_idx, :start] = 0
-        pos_ids = (attn_mask_buf[:, :max_prompt_len].cumsum(dim=-1) - 1).clamp(min=0)
-        last_pos = pos_ids[:, -1:].clone()
-
         generated_ids: list[list[int]] = [[] for _ in range(bsz)]
         finished_texts: list[str | None] = [None] * bsz
         active_slots: list[int] = [idx for idx in range(bsz) if per_item_token_budget[idx] > 0]
@@ -503,19 +552,38 @@ class LoopedPyTorchBackend:
             if per_item_token_budget[idx] <= 0:
                 finished_texts[idx] = ""
 
-        if len(active_slots) < bsz:
-            keep0 = torch.tensor(active_slots, dtype=torch.long, device=device)
-            prefill_ids = prefill_ids.index_select(0, keep0)
-            attn_mask_buf = attn_mask_buf.index_select(0, keep0)
-            pos_ids = pos_ids.index_select(0, keep0)
-            last_pos = last_pos.index_select(0, keep0)
-
         has_left_pad = any(prompt_lens[slot] < max_prompt_len for slot in active_slots)
         self._release_reusable_cache()
         kv_cache = PerLoopKVCache(max_cache_len=max_cache_len, fixed_shape=False)
+        use_dynamic_compiled = dynamic_decode_step_fn is not None
+        step_fn = (
+            dynamic_decode_step_fn
+            if dynamic_decode_step_fn is not None
+            else self._make_dynamic_eager_decode_step(model, self.loop_k)
+        )
 
         with torch.inference_mode(), ExitStack() as cleanup:
             cleanup.callback(kv_cache.reset)
+            prefill_ids = torch.full(
+                (bsz, max_prompt_len), pad_token_id, dtype=torch.long, device=device
+            )
+            attn_mask_buf = torch.ones((bsz, max_cache_len), dtype=torch.long, device=device)
+            for row_idx, ids in enumerate(batch_prompt_ids):
+                seq_len = len(ids)
+                start = max_prompt_len - seq_len
+                prefill_ids[row_idx, start:] = torch.tensor(ids, dtype=torch.long, device=device)
+                if start > 0:
+                    attn_mask_buf[row_idx, :start] = 0
+            pos_ids = (attn_mask_buf[:, :max_prompt_len].cumsum(dim=-1) - 1).clamp(min=0)
+            last_pos = pos_ids[:, -1:].clone()
+
+            if len(active_slots) < bsz:
+                keep0 = torch.tensor(active_slots, dtype=torch.long, device=device)
+                prefill_ids = prefill_ids.index_select(0, keep0)
+                attn_mask_buf = attn_mask_buf.index_select(0, keep0)
+                pos_ids = pos_ids.index_select(0, keep0)
+                last_pos = last_pos.index_select(0, keep0)
+
             prefill_out = model(
                 logits_to_keep=1,
                 input_ids=prefill_ids,
@@ -528,68 +596,101 @@ class LoopedPyTorchBackend:
             next_tokens = prefill_out.logits[:, -1, :].argmax(dim=-1)
             del prefill_out
 
+            decode_mask_buf = attn_mask_buf.bool()
+            del attn_mask_buf
+            if use_dynamic_compiled:
+                kv_cache.mark_dynamic()
+
+            pending_tokens: list[torch.Tensor] = []
+            last_sync_step = -1
+            min_active_budget = min(per_item_token_budget[slot] for slot in active_slots)
+
             for step in range(max_steps):
-                next_token_list = next_tokens.tolist()
-                keep_local_indices: list[int] = []
-                next_active_slots: list[int] = []
+                pending_tokens.append(next_tokens)
+                should_sync = (
+                    (step - last_sync_step) >= self.stop_check_interval
+                    or step + 1 >= max_steps
+                    or step + 1 >= min_active_budget
+                )
+                if should_sync:
+                    if len(pending_tokens) == 1:
+                        token_chunks = [[int(tok)] for tok in pending_tokens[0].tolist()]
+                    else:
+                        token_chunks = torch.stack(pending_tokens, dim=1).tolist()
+                    pending_tokens.clear()
+                    last_sync_step = step
 
-                for local_idx, slot in enumerate(active_slots):
-                    tok_id = int(next_token_list[local_idx])
-                    if tok_id in eos_token_ids:
-                        finished_texts[slot] = str(
-                            tokenizer.decode(generated_ids[slot], skip_special_tokens=True)
+                    keep_local_indices: list[int] = []
+                    next_active_slots: list[int] = []
+
+                    for local_idx, slot in enumerate(active_slots):
+                        finished = False
+                        for tok_id_raw in token_chunks[local_idx]:
+                            tok_id = int(tok_id_raw)
+                            if tok_id in eos_token_ids:
+                                finished_texts[slot] = str(
+                                    tokenizer.decode(generated_ids[slot], skip_special_tokens=True)
+                                )
+                                finished = True
+                                break
+
+                            generated_ids[slot].append(tok_id)
+                            if use_stop_sequences:
+                                triggered, clipped = check_incremental_stop(
+                                    generated_ids[slot],
+                                    tokenizer,
+                                    stop_sequences=self.stop_sequences,
+                                    stop_on_final_answer_newline=self.stop_on_final_answer_newline,
+                                    tail_window=self._stop_tail_window,
+                                )
+                                if triggered:
+                                    assert clipped is not None
+                                    finished_texts[slot] = clipped
+                                    finished = True
+                                    break
+
+                            if len(generated_ids[slot]) >= per_item_token_budget[slot]:
+                                finished_texts[slot] = str(
+                                    tokenizer.decode(generated_ids[slot], skip_special_tokens=True)
+                                )
+                                finished = True
+                                break
+
+                        if not finished:
+                            keep_local_indices.append(local_idx)
+                            next_active_slots.append(slot)
+
+                    if not keep_local_indices or step + 1 >= max_steps:
+                        break
+
+                    if len(keep_local_indices) < len(active_slots):
+                        keep_tensor = torch.tensor(
+                            keep_local_indices, dtype=torch.long, device=device
                         )
-                        continue
-
-                    generated_ids[slot].append(tok_id)
-                    if use_stop_sequences:
-                        triggered, clipped = check_incremental_stop(
-                            generated_ids[slot],
-                            tokenizer,
-                            stop_sequences=self.stop_sequences,
-                            stop_on_final_answer_newline=self.stop_on_final_answer_newline,
-                            tail_window=self._stop_tail_window,
+                        kv_cache.batch_select_indices(keep_tensor)
+                        decode_mask_buf = decode_mask_buf.index_select(0, keep_tensor)
+                        last_pos = last_pos.index_select(0, keep_tensor)
+                        next_tokens = next_tokens.index_select(0, keep_tensor)
+                        active_slots = next_active_slots
+                        has_left_pad = any(
+                            prompt_lens[slot] < max_prompt_len for slot in active_slots
                         )
-                        if triggered:
-                            assert clipped is not None
-                            finished_texts[slot] = clipped
-                            continue
-
-                    if len(generated_ids[slot]) >= per_item_token_budget[slot]:
-                        finished_texts[slot] = str(
-                            tokenizer.decode(generated_ids[slot], skip_special_tokens=True)
+                        min_active_budget = min(
+                            per_item_token_budget[slot] for slot in active_slots
                         )
-                        continue
-
-                    keep_local_indices.append(local_idx)
-                    next_active_slots.append(slot)
-
-                if not keep_local_indices or step + 1 >= max_steps:
-                    break
-
-                if len(keep_local_indices) < len(active_slots):
-                    keep_tensor = torch.tensor(keep_local_indices, dtype=torch.long, device=device)
-                    kv_cache.batch_select_indices(keep_tensor)
-                    attn_mask_buf = attn_mask_buf.index_select(0, keep_tensor)
-                    last_pos = last_pos.index_select(0, keep_tensor)
-                    next_tokens = next_tokens.index_select(0, keep_tensor)
-                    active_slots = next_active_slots
-                    has_left_pad = any(prompt_lens[slot] < max_prompt_len for slot in active_slots)
 
                 cur_ids = next_tokens.unsqueeze(-1)
                 cur_kv_len = max_prompt_len + step + 1
                 last_pos = last_pos + 1
+                step_attn_mask = decode_mask_buf[:, :cur_kv_len] if has_left_pad else None
+                if use_dynamic_compiled:
+                    _mark_dynamic_dim(cur_ids, 0)
+                    _mark_dynamic_dim(last_pos, 0)
+                    if step_attn_mask is not None:
+                        _mark_dynamic_dim(step_attn_mask, 0)
+                        _mark_dynamic_dim(step_attn_mask, 1)
 
-                step_out = model(
-                    input_ids=cur_ids,
-                    attention_mask=attn_mask_buf[:, :cur_kv_len] if has_left_pad else None,
-                    position_ids=last_pos,
-                    num_loops=self.loop_k,
-                    kv_cache=kv_cache,
-                    use_cache=True,
-                )
-                next_tokens = step_out.logits[:, -1, :].argmax(dim=-1)
-                del step_out
+                next_tokens = step_fn(cur_ids, step_attn_mask, last_pos, kv_cache)
 
         return self._finalize_outputs(
             bsz=bsz,
@@ -813,6 +914,39 @@ class LoopedPyTorchBackend:
                                 file=sys.stderr,
                             )
 
+        if self.compile_dynamic and not self._compile_dynamic_failed:
+            if not self._can_use_compiled_decode():
+                if not self._warned_cpu_compile:
+                    print(
+                        f"[eval] compile_dynamic=True requires CUDA; falling back to eager "
+                        f"static-KV decode on {self._device.type}",
+                        file=sys.stderr,
+                    )
+                    self._warned_cpu_compile = True
+            elif max_new_tokens > 0:
+                try:
+                    dynamic_step_fn = self._get_compiled_dynamic_decode_step(model, self.loop_k)
+                    return self._generate_batch_eager(
+                        model,
+                        tokenizer,
+                        batch_prompt_ids,
+                        max_new_tokens=max_new_tokens,
+                        use_stop_sequences=use_stop_sequences,
+                        eos_token_ids=eos_token_ids,
+                        pad_token_id=pad_token_id,
+                        dynamic_decode_step_fn=dynamic_step_fn,
+                    )
+                except torch.cuda.OutOfMemoryError:
+                    raise
+                except Exception as exc:
+                    self._compile_dynamic_failed = True
+                    self._compiled_dynamic_steps.clear()
+                    print(
+                        f"[eval] compile_dynamic failed ({type(exc).__name__}: {exc}); "
+                        "falling back to eager static-KV decode",
+                        file=sys.stderr,
+                    )
+
         return self._generate_batch_eager(
             model,
             tokenizer,
@@ -959,6 +1093,7 @@ class LoopedPyTorchBackend:
     def close(self) -> None:
         """Release owned model, compiled decode graphs, and tokenizer references."""
         self._compiled_decode_steps.clear()
+        self._compiled_dynamic_steps.clear()
         self._release_reusable_cache()
         if not self._owns_model:
             return

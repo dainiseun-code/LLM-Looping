@@ -32,6 +32,7 @@ from llm_looping.config import (
     REF_13B_ID,
     STAGE5_GENERATION_SEMANTICS_VERSION,
     STAGE5_MAX_KV_CACHE_GIB,
+    STAGE5_STOP_CHECK_INTERVAL,
     TEMPERATURE,
 )
 from llm_looping.data.parsing import extract_final_answer, parse_valid_choices, score_prediction
@@ -618,6 +619,8 @@ def run_stage5_looped_eval(
     stop_on_final_answer_newline: bool = False,
     bf16: bool = True,
     compile_decode: bool = False,
+    compile_dynamic: bool = False,
+    stop_check_interval: int = STAGE5_STOP_CHECK_INTERVAL,
     tokenizer_id_or_path: str | Path | None = None,
     revision: str | None = None,
     canonical_checkpoint_path: str | Path | None = None,
@@ -687,6 +690,8 @@ def run_stage5_looped_eval(
             tokenizer_revision=tok_hash if isinstance(tok_hash, str) else None,
             require_loop_stabilizers=model_id in LOOPED_ARM_IDS,
             compile_decode=compile_decode,
+            compile_dynamic=compile_dynamic,
+            stop_check_interval=stop_check_interval,
         )
     candidate_hash = file_sha256(candidates_parquet)
     compat = {
@@ -712,6 +717,10 @@ def run_stage5_looped_eval(
         "max_kv_cache_gib": max_kv_cache_gb,
         "static_kv_cache": bool(getattr(active_backend, "static_kv_cache", True)),
         "compile_decode": bool(getattr(active_backend, "compile_decode", compile_decode)),
+        "compile_dynamic": bool(getattr(active_backend, "compile_dynamic", compile_dynamic)),
+        "stop_check_interval": int(
+            getattr(active_backend, "stop_check_interval", stop_check_interval)
+        ),
     }
     # If the shard already covers every requested item with matching provenance, return
     # without mutating the sidecar (so parity input hashes stay stable across no-op reruns).

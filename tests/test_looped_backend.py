@@ -2119,3 +2119,235 @@ def test_compile_decode_fallbacks_provenance_and_cli(
         assert help_res.exit_code == 0, help_res.output
         assert "--compile-decode" in help_res.output
         assert "--no-compile-decode" in help_res.output
+
+
+def test_stop_check_interval_exact_parity_and_heterogeneous_budgets() -> None:
+    """Multi-step batched stop checking matches interval=1 bit-for-bit across all stop paths."""
+    _, model = _make_tiny_olmo2(seed=71, nonzero_stabilizers=True)
+    prompts = [
+        "3 9 15",
+        "4 8 12 16 20 24 28 32 36 40",
+        "6 12 18 24",
+        "11 22 33 44 55",
+        "13 26 39 52 65 78",
+    ]
+    max_new = 12
+
+    with pytest.raises(ValueError, match="stop_check_interval"):
+        LoopedPyTorchBackend(model=model, tokenizer=_FakeTokenTokenizer(), stop_check_interval=0)
+
+    # Probe raw trajectories so EOS, stop-string, and Final Answer fire at staggered steps.
+    probe_tok = _FakeTokenTokenizer(eos_token_id=1)
+    raw_outs = LoopedPyTorchBackend(
+        loop_k=3, batch_size=1, stop_check_interval=1, model=model, tokenizer=probe_tok
+    ).generate(prompts, max_new_tokens=max_new, use_stop_sequences=False)
+    trajectories = [list(out.token_ids) for out in raw_outs]
+    fa_tok = trajectories[2][2]
+    stop_tok = next(t for t in trajectories[3][3:8] if t != fa_tok)
+    eos_tok = next(t for t in trajectories[0][1:7] if t not in (fa_tok, stop_tok))
+    tok = _FakeTokenTokenizer(
+        eos_token_id=eos_tok,
+        token_overrides={
+            stop_tok: "\n\n---\ntrailing",
+            fa_tok: "\nFinal Answer: proved\nextra",
+        },
+    )
+
+    for loop_k in (1, 3):
+        for stop_on_fa in (False, True):
+            # Tight max_context_tokens=14 forces prompt[1] (len 10) to hit budget=4 mid-chunk!
+            ref = LoopedPyTorchBackend(
+                loop_k=loop_k,
+                batch_size=5,
+                max_context_tokens=14,
+                stop_on_final_answer_newline=stop_on_fa,
+                stop_check_interval=1,
+                model=model,
+                tokenizer=tok,
+            ).generate(prompts, max_new_tokens=max_new, use_stop_sequences=True)
+            assert ref[1].gen_tokens <= 4
+            for interval in (3, 8, 16):
+                batched = LoopedPyTorchBackend(
+                    loop_k=loop_k,
+                    batch_size=5,
+                    max_context_tokens=14,
+                    stop_on_final_answer_newline=stop_on_fa,
+                    stop_check_interval=interval,
+                    model=model,
+                    tokenizer=tok,
+                ).generate(prompts, max_new_tokens=max_new, use_stop_sequences=True)
+                assert batched == ref, (
+                    f"interval={interval} mismatch at k={loop_k}, stop_on_fa={stop_on_fa}"
+                )
+
+
+def test_compile_dynamic_parity_eviction_fallbacks_provenance_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify dynamic compiled static-KV decode parity, eviction, bounded compiles, and CLI."""
+    import inspect
+
+    from llm_looping.cli import check_hf_parity, eval_looped
+
+    # 1. Opt-in defaults and mutual exclusion with fixed-shape compile_decode
+    assert (
+        inspect.signature(LoopedPyTorchBackend.__init__).parameters["compile_dynamic"].default
+        is False
+    )
+    assert inspect.signature(run_stage5_looped_eval).parameters["compile_dynamic"].default is False
+    assert inspect.signature(eval_looped).parameters["compile_dynamic"].default is False
+    assert inspect.signature(check_hf_parity).parameters["compile_dynamic"].default is False
+
+    _, model = _make_tiny_olmo2(seed=72, nonzero_stabilizers=True)
+    tok = _FakeTokenTokenizer()
+    with pytest.raises(ValueError, match="compile_decode.*compile_dynamic"):
+        LoopedPyTorchBackend(model=model, tokenizer=tok, compile_decode=True, compile_dynamic=True)
+
+    prompts = [
+        "3 5 7",
+        "4 6",
+        "8 10 12 14",
+        "5 9 13",
+        "7 11 15 19 23",
+        "9 13 17",
+        "12 16 20 24",
+    ]
+    probe = LoopedPyTorchBackend(
+        loop_k=3, batch_size=1, stop_check_interval=1, model=model, tokenizer=tok
+    ).generate(prompts, max_new_tokens=10, use_stop_sequences=False)
+    eos_tok = probe[0].token_ids[2]
+    stop_tok = next(t for t in probe[2].token_ids[3:8] if t != eos_tok)
+    stop_tok_obj = _FakeTokenTokenizer(
+        eos_token_id=eos_tok,
+        token_overrides={stop_tok: "\n\nQuestion:\nextra"},
+    )
+
+    ref_outs = LoopedPyTorchBackend(
+        loop_k=3,
+        batch_size=3,
+        stop_check_interval=4,
+        model=model,
+        tokenizer=stop_tok_obj,
+        compile_dynamic=False,
+    ).generate(prompts, max_new_tokens=10, use_stop_sequences=True)
+
+    # 2. CPU fallback warns once and matches eager bit-for-bit
+    cpu_dyn = LoopedPyTorchBackend(
+        loop_k=3,
+        batch_size=3,
+        stop_check_interval=4,
+        model=model,
+        tokenizer=stop_tok_obj,
+        compile_dynamic=True,
+    )
+    assert cpu_dyn.generate(prompts, max_new_tokens=10, use_stop_sequences=True) == ref_outs
+    assert "compile_dynamic=True requires CUDA" in capsys.readouterr().err
+
+    # 3. Simulated CUDA dynamic compile across varied batches (3, 3, 1) + eviction + fullgraph=True
+    compile_calls = 0
+
+    def _counting_backend(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> object:
+        del example_inputs
+        nonlocal compile_calls
+        compile_calls += 1
+        return gm.forward
+
+    real_compile = torch.compile
+    monkeypatch.setattr(
+        torch,
+        "compile",
+        lambda fn, **_kw: real_compile(fn, backend=_counting_backend, dynamic=True, fullgraph=True),
+    )
+    sim_dyn = LoopedPyTorchBackend(
+        loop_k=3,
+        batch_size=3,
+        stop_check_interval=4,
+        model=model,
+        tokenizer=stop_tok_obj,
+        compile_dynamic=True,
+    )
+    monkeypatch.setattr(sim_dyn, "_can_use_compiled_decode", lambda: True)
+    sim_outs = sim_dyn.generate(prompts, max_new_tokens=10, use_stop_sequences=True)
+    assert sim_outs == ref_outs
+    # Varying batch sizes (3 -> evicted -> 1), prompt lengths, and kv lengths compile <= 4 graphs
+    assert 1 <= compile_calls <= 4
+    sim_dyn.close()
+    assert not sim_dyn._compiled_dynamic_steps
+
+    # 4. Runtime failure falls back cleanly to eager static-KV without corrupting outputs
+    def _boom_compile(fn: Any, **_kw: Any) -> Any:
+        def _bad_step(*_a: Any, **_k: Any) -> torch.Tensor:
+            raise RuntimeError("simulated dynamic inductor failure")
+
+        del fn
+        return _bad_step
+
+    monkeypatch.setattr(torch, "compile", _boom_compile)
+    fail_dyn = LoopedPyTorchBackend(
+        loop_k=3,
+        batch_size=3,
+        stop_check_interval=4,
+        model=model,
+        tokenizer=stop_tok_obj,
+        compile_dynamic=True,
+    )
+    monkeypatch.setattr(fail_dyn, "_can_use_compiled_decode", lambda: True)
+    fallback_outs = fail_dyn.generate(prompts, max_new_tokens=10, use_stop_sequences=True)
+    assert "compile_dynamic failed" in capsys.readouterr().err
+    assert fail_dyn._compile_dynamic_failed is True
+    assert fallback_outs == ref_outs
+
+    # 5. Provenance records compile_dynamic & stop_check_interval in audit env (not hard compat)
+    cand = _write_mixed_candidates(tmp_path / "cand_dyn.parquet")
+    shard = tmp_path / "m2__0shot__seed42__k1.parquet"
+    b1 = _CountingFakeBackend()
+    run_stage5_looped_eval(
+        candidates_parquet=cand,
+        output_parquet=shard,
+        checkpoint_path="/ckpt/m2",
+        model_id="m2",
+        prompt_mode="0shot",
+        wave_size=2,
+        compile_dynamic=False,
+        stop_check_interval=1,
+        benchmarks=["boardgameqa"],
+        backend=b1,
+    )
+    prov1 = json.loads(stage5_provenance_path(shard).read_text(encoding="utf-8"))
+    assert "compile_dynamic" not in prov1["compatibility"]
+    assert "stop_check_interval" not in prov1["compatibility"]
+    assert prov1["sessions"][-1]["environment"]["compile_dynamic"] is False
+    assert prov1["sessions"][-1]["environment"]["stop_check_interval"] == 1
+
+    b2 = _CountingFakeBackend()
+    df_resumed = run_stage5_looped_eval(
+        candidates_parquet=cand,
+        output_parquet=shard,
+        checkpoint_path="/ckpt/m2",
+        model_id="m2",
+        prompt_mode="0shot",
+        wave_size=2,
+        compile_dynamic=True,
+        stop_check_interval=8,
+        backend=b2,
+    )
+    assert df_resumed.height == 4
+    assert b2.calls == 2
+    prov2 = json.loads(stage5_provenance_path(shard).read_text(encoding="utf-8"))
+    assert prov2["sessions"][-1]["environment"]["compile_dynamic"] is True
+    assert prov2["sessions"][-1]["environment"]["stop_check_interval"] == 8
+
+    # 6. CLI exposes --compile-dynamic / --no-compile-dynamic and --stop-check-interval
+    runner = CliRunner()
+    for subcmd in ("eval-looped", "check-hf-parity"):
+        help_res = runner.invoke(
+            app,
+            [subcmd, "--help"],
+            env={"COLUMNS": "200", "NO_COLOR": "1"},
+        )
+        assert help_res.exit_code == 0, help_res.output
+        assert "--compile-dynamic" in help_res.output
+        assert "--no-compile-dynamic" in help_res.output
+        assert "--stop-check-interval" in help_res.output

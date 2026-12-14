@@ -18,6 +18,16 @@ def _mark_static_address_if_eager(tensor: torch.Tensor) -> None:
         mark_static(tensor)
 
 
+def _mark_dynamic_dim_if_eager(tensor: torch.Tensor, dim: int) -> None:
+    """Hint TorchDynamo that `tensor.shape[dim]` varies symbolically (requires size >= 2)."""
+    if torch.compiler.is_compiling() or tensor.shape[dim] < 2:
+        return
+    dynamo = getattr(torch, "_dynamo", None)
+    mark_dynamic = getattr(dynamo, "mark_dynamic", None)
+    if callable(mark_dynamic):
+        mark_dynamic(tensor, dim)
+
+
 def _extract_cache_position(
     cache_kwargs: dict[str, Any] | None,
     extra_kwargs: dict[str, Any],
@@ -236,6 +246,17 @@ class StaticBufferCache:
                 v_buf[:new_bsz, :, :cur_len, :].copy_(selected_v)
         self._active_batch_size = new_bsz
 
+    def mark_dynamic(self) -> None:
+        """Mark backing KV buffer batch and capacity dims dynamic for symbolic `torch.compile`."""
+        if self.fixed_shape:
+            return
+        for k_buf in self._keys.values():
+            _mark_dynamic_dim_if_eager(k_buf, 0)
+            _mark_dynamic_dim_if_eager(k_buf, 2)
+        for v_buf in self._values.values():
+            _mark_dynamic_dim_if_eager(v_buf, 0)
+            _mark_dynamic_dim_if_eager(v_buf, 2)
+
     def reset_positions(self) -> None:
         """Reset logical lengths to 0 while keeping preallocated buffer addresses intact."""
         for idx in self._seq_lens:
@@ -414,6 +435,14 @@ class PerLoopKVCache:
         _batch_select_layer_cache(self._prelude_coda_cache, indices)
         for core_cache in self._core_caches.values():
             _batch_select_layer_cache(core_cache, indices)
+
+    def mark_dynamic(self) -> None:
+        """Mark all static sub-cache backing buffers dynamic along batch and capacity dims."""
+        if isinstance(self._prelude_coda_cache, StaticBufferCache):
+            self._prelude_coda_cache.mark_dynamic()
+        for core_cache in self._core_caches.values():
+            if isinstance(core_cache, StaticBufferCache):
+                core_cache.mark_dynamic()
 
     def reset_positions(self) -> None:
         """Reset logical lengths to 0 across static sub-caches while preserving buffer addresses."""
