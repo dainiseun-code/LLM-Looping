@@ -27,6 +27,14 @@
     - **Why fixed-shape `--compile-decode` stays off by default:** Measured `0.38×` slower (`65.3s` vs `26.3s` at `k=1 bsz=64`) because disabling mid-batch eviction forces reading dead KV slots across all `1,024` straggler steps.
     - **VRAM ceiling confirmed:** Preallocated static buffers at `max_kv_cache_gb=14.0` triggered OOM backoff on `prompt=2531` (`21.32 GiB`, recovered cleanly to `bsz=16`); keeping `max_kv_cache_gb=11.0` with `STAGE5_FAST_BATCH_SIZE_BY_K = {1: 80, 2: 64, 3: 48, 4: 32}` plus once-per-arm local SSD checkpoint staging (`/content/ssd_ckpt`, `--canonical-checkpoint-path`) in Notebook 04 Cell 4 cuts projected Cell 4 wall-clock from `~23–31 hrs` to **`~10–14 hrs` (`~28–39` CUs)**. Ready to run Stage 5 Cell 4 sweeps.
 
+- **Phase 3B Fast PyTorch Decoding v2 (`feat/m5-fast-decode-v2`, L4-validated `2026-12-14`, `3.13` CUs, `285.20` CUs remaining):**
+  - Added multi-step EOS/stop sync (`--stop-check-interval 8`, bit-exact trimming with `min_active_budget` guard) and opt-in `--compile-dynamic` (`torch.compile(mode="default", dynamic=True)` with `PerLoopKVCache.mark_dynamic()`), plus prioritized `m5 0shot k=1, 3` in Cell 4.
+  - **L4 empirical benchmark (`PyTorch 2.14.1+cu130`):**
+    - **Option 1 + 3 (eager, `kv=14.5`, `sync=8`, `bsz={1:96, 2:80, 3:64, 4:48}`):** Long-decode GSM8K (`96` prompts, `max_new=512`) improved **`+30%`** at `k=4` (`97.3s` → `74.8s`, `491` → `639 tok/s`, `15.53 GiB` res) and **`+43%`** at `k=1` (`35.0s` → `24.4s`, `1364` → `1960 tok/s`).
+    - **Option 2B (`--compile-dynamic`):** Faster on `0-shot` eviction (`2.15×–2.47×`: `k=4` `240.1s` → `97.3s`, `k=3` `172.4s` → `80.0s`) and `+12%–14%` further on long decode, **but** Tier-1 300-case HF diagnostic dropped to `289/300` (**`96.33% < 97%` gate**, vs `97.33%` eager; `max_first_logit_abs = 0.0`) and `bsz=1` 0/1 specialization + multi-`k` hit `torch._dynamo` `recompile_limit=8`.
+    - **VRAM ceiling on `TabFact` `prompt=2531`:** `kv=14.5` hit OOM backoff at `k=1` (`bsz=32`, `21.32 GiB`, recovered cleanly to `bsz=16`) while `k=4` stayed OOM-free (`19.29 / 19.67 GiB`).
+  - **Locked Cell 4 config (Safe / Gate-Strict):** `STAGE5_COMPILE_DYNAMIC = False`, `STAGE5_STOP_CHECK_INTERVAL = 8`, `STAGE5_KV_BUDGET_GB_BY_K = {1: 12.5, 2: 14.5, 3: 14.5, 4: 14.5}`, `STAGE5_FAST_BATCH_SIZE_BY_K = {1: 96, 2: 80, 3: 64, 4: 48}`.
+
 ## Earlier state
 - **Active Milestone:** **Milestone 4 — Stage 4 Cloud Training Runs (Colab L4).** Milestone 3.5 pilot PASSED under the stability-only gates (`a_init=0.05`, `lr_gate_a=1e-3`; `checkpoints/pilot_m5_preopen/`) and the `M4` 50-step smoke passed. Milestone 5 code and its ten review fixes are written ahead; its Colab runs wait on Stage 4 checkpoints. `feat/m5-eval`, `feat/m4-pilot-stability-gates` and `fix/m5-review-findings` are merged into `main` (fast-forward to `61d4a00e`; user signed off on the 9 `floor_guard` findings).
 - **Next Exact Action (Resume Here in Any New Chat):**
