@@ -617,6 +617,7 @@ def run_stage5_looped_eval(
     wave_size: int = 256,
     stop_on_final_answer_newline: bool = False,
     bf16: bool = True,
+    compile_decode: bool = False,
     tokenizer_id_or_path: str | Path | None = None,
     revision: str | None = None,
     canonical_checkpoint_path: str | Path | None = None,
@@ -685,6 +686,7 @@ def run_stage5_looped_eval(
             revision=model_id_hash if isinstance(model_id_hash, str) else None,
             tokenizer_revision=tok_hash if isinstance(tok_hash, str) else None,
             require_loop_stabilizers=model_id in LOOPED_ARM_IDS,
+            compile_decode=compile_decode,
         )
     candidate_hash = file_sha256(candidates_parquet)
     compat = {
@@ -708,6 +710,8 @@ def run_stage5_looped_eval(
         "batch_size": getattr(active_backend, "batch_size", batch_size),
         "wave_size": wave_size,
         "max_kv_cache_gib": max_kv_cache_gb,
+        "static_kv_cache": bool(getattr(active_backend, "static_kv_cache", True)),
+        "compile_decode": bool(getattr(active_backend, "compile_decode", compile_decode)),
     }
     # If the shard already covers every requested item with matching provenance, return
     # without mutating the sidecar (so parity input hashes stay stable across no-op reruns).

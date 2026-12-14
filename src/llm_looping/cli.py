@@ -658,6 +658,13 @@ def eval_looped(
     bf16: Annotated[
         bool, typer.Option("--bf16/--no-bf16", help="Use bfloat16 weights on CUDA")
     ] = True,
+    compile_decode: Annotated[
+        bool,
+        typer.Option(
+            "--compile-decode/--no-compile-decode",
+            help="Enable opt-in torch.compile(mode='reduce-overhead') CUDA-graph decode on CUDA",
+        ),
+    ] = False,
     tokenizer_path: Annotated[
         str | None,
         typer.Option(help="Optional tokenizer HF ID or directory override"),
@@ -716,6 +723,7 @@ def eval_looped(
         wave_size=wave_size,
         stop_on_final_answer_newline=stop_on_final_answer,
         bf16=bf16,
+        compile_decode=compile_decode,
         tokenizer_id_or_path=tokenizer_path,
         revision=revision,
         canonical_checkpoint_path=canonical_checkpoint_path,
@@ -731,11 +739,18 @@ def check_hf_parity(
     candidates_parquet: Annotated[Path, typer.Option(...)],
     vllm_parquet: Annotated[Path, typer.Option(...)],
     output_json: Annotated[Path, typer.Option(...)],
+    compile_decode: Annotated[
+        bool,
+        typer.Option(
+            "--compile-decode/--no-compile-decode",
+            help="Validate opt-in torch.compile(mode='reduce-overhead') decode parity against HF",
+        ),
+    ] = False,
 ) -> None:
     """Diagnose native HF vs looped vs matched vLLM on the frozen 300-case sample."""
     from llm_looping.eval.parity import hf_diagnostic
 
-    report = hf_diagnostic(candidates_parquet, vllm_parquet)
+    report = hf_diagnostic(candidates_parquet, vllm_parquet, compile_decode=compile_decode)
     atomic_write_json(report, output_json)
     typer.echo(json.dumps({k: v for k, v in report.items() if k != "cases"}))
 

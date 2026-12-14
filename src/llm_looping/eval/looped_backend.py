@@ -13,7 +13,7 @@ import math
 import re
 import sys
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +37,14 @@ from llm_looping.data.prompts import STOP_SEQUENCES
 from llm_looping.eval.vllm_backend import GenerationOutput
 from llm_looping.models.kv_cache import PerLoopKVCache
 from llm_looping.models.looped_olmo2 import LoopedOLMo2, LoopPartition
+
+# Bucket multiple for fixed-shape static KV caches under `compile_decode=True`.
+COMPILE_CACHE_BUCKET_SIZE = 512
+
+DecodeStepFn = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PerLoopKVCache],
+    torch.Tensor,
+]
 
 # Matches `Final Answer: <non-empty span>\n` (never triggers on empty `Final Answer:\n`
 # so multi-line `Final Answer:\nproved\n` outputs are not cut off prematurely).
@@ -131,11 +139,84 @@ def _resolve_pad_token_id(
     return 0
 
 
-def kv_batch_bytes(lengths: Sequence[int], context: int, max_new: int, per_token: int) -> int:
+def stop_tail_window_tokens(stop_sequences: Sequence[str]) -> int:
+    """Return safe trailing token window size for incremental stop-string detection."""
+    max_stop_bytes = max(
+        (len(stop.encode("utf-8")) for stop in stop_sequences if stop),
+        default=0,
+    )
+    return max(32, max_stop_bytes + 16)
+
+
+def check_incremental_stop(
+    token_ids: Sequence[int],
+    tokenizer: DecodeTokenizer,
+    *,
+    stop_sequences: Sequence[str],
+    stop_on_final_answer_newline: bool,
+    tail_window: int | None = None,
+) -> tuple[bool, str | None]:
+    """Check stop condition on growing `token_ids` using a verified tail window.
+
+    When `stop_on_final_answer_newline=False`, decodes only the trailing `tail_window`
+    tokens first and confirms any hit with one full-prefix decode for exact clipping.
+    When `stop_on_final_answer_newline=True`, runs full-prefix decoding to stay 100% exact.
+    """
+    if not stop_on_final_answer_newline:
+        if not any(stop_sequences):
+            return False, None
+        window = tail_window if tail_window is not None else stop_tail_window_tokens(stop_sequences)
+        if len(token_ids) > window:
+            tail_text = str(tokenizer.decode(token_ids[-window:], skip_special_tokens=True))
+            tail_hit, _ = check_stop_condition(
+                tail_text,
+                stop_sequences=stop_sequences,
+                stop_on_final_answer_newline=False,
+            )
+            if not tail_hit:
+                return False, None
+    full_text = str(tokenizer.decode(token_ids, skip_special_tokens=True))
+    triggered, clipped = check_stop_condition(
+        full_text,
+        stop_sequences=stop_sequences,
+        stop_on_final_answer_newline=stop_on_final_answer_newline,
+    )
+    if triggered:
+        return True, clipped
+    return False, None
+
+
+def bucket_cache_len(
+    physical_len: int,
+    max_context_tokens: int,
+    *,
+    bucket_size: int = COMPILE_CACHE_BUCKET_SIZE,
+) -> int:
+    """Round `physical_len` up to a multiple of `bucket_size`, clamped to `max_context_tokens`."""
+    if physical_len < 1:
+        raise ValueError(f"physical_len must be >= 1, got {physical_len}")
+    if bucket_size < 1:
+        raise ValueError(f"bucket_size must be >= 1, got {bucket_size}")
+    if physical_len >= max_context_tokens:
+        return physical_len
+    rounded = ((physical_len + bucket_size - 1) // bucket_size) * bucket_size
+    return min(max_context_tokens, rounded)
+
+
+def kv_batch_bytes(
+    lengths: Sequence[int],
+    context: int,
+    max_new: int,
+    per_token: int,
+    *,
+    bucket_size: int | None = None,
+) -> int:
     """Eviction removes rows, not the surviving shorter rows' left padding."""
     if max(lengths) > context:
         raise ValueError(f"Prompt length {max(lengths)} exceeds max_context_tokens={context}.")
     physical = max(lengths) + min(max(0, max_new), context - min(lengths))
+    if bucket_size is not None:
+        physical = bucket_cache_len(physical, context, bucket_size=bucket_size)
     return len(lengths) * physical * per_token
 
 
@@ -161,6 +242,7 @@ class LoopedPyTorchBackend:
         model: LoopedOLMo2 | None = None,
         tokenizer: DecodeTokenizer | None = None,
         require_loop_stabilizers: bool = False,
+        compile_decode: bool = False,
     ) -> None:
         if loop_k < 1:
             raise ValueError(f"loop_k must be >= 1, got {loop_k}")
@@ -197,6 +279,13 @@ class LoopedPyTorchBackend:
             tuple(STOP_SEQUENCES) if stop_sequences is None else tuple(stop_sequences)
         )
         self.partition = partition
+        self.static_kv_cache = True
+        self.compile_decode = compile_decode
+        self._stop_tail_window = stop_tail_window_tokens(self.stop_sequences)
+        self._compiled_decode_steps: dict[int, DecodeStepFn] = {}
+        self._reusable_fixed_cache: tuple[tuple[int, int, int], PerLoopKVCache] | None = None
+        self._compile_failed = False
+        self._warned_cpu_compile = False
 
         self._owns_model = model is None
         self._model: LoopedOLMo2 | None = model
@@ -222,6 +311,8 @@ class LoopedPyTorchBackend:
             raise ValueError(f"loop_k must be >= 1, got {loop_k}")
         if batch_size is not None and batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if loop_k != self.loop_k:
+            self._release_reusable_cache()
         self.loop_k = loop_k
         if batch_size is not None:
             self._explicit_batch_size = batch_size
@@ -230,6 +321,66 @@ class LoopedPyTorchBackend:
             self.batch_size = self._explicit_batch_size
         else:
             self.batch_size = default_batch_size_for_k(loop_k)
+
+    def _can_use_compiled_decode(self) -> bool:
+        return self._device.type == "cuda"
+
+    def _release_reusable_cache(self) -> None:
+        if self._reusable_fixed_cache is not None:
+            _, cached = self._reusable_fixed_cache
+            cached.reset()
+            self._reusable_fixed_cache = None
+
+    def _acquire_fixed_cache(
+        self,
+        *,
+        bsz: int,
+        max_cache_len: int,
+        loop_k: int,
+    ) -> PerLoopKVCache:
+        key = (bsz, max_cache_len, loop_k)
+        if self._reusable_fixed_cache is not None:
+            cached_key, cached = self._reusable_fixed_cache
+            if cached_key == key:
+                cached.reset_positions()
+                return cached
+            cached.reset()
+            self._reusable_fixed_cache = None
+        fresh = PerLoopKVCache(max_cache_len=max_cache_len, fixed_shape=True)
+        self._reusable_fixed_cache = (key, fresh)
+        return fresh
+
+    @staticmethod
+    def _make_eager_decode_step(model: LoopedOLMo2, loop_k: int) -> DecodeStepFn:
+        def _decode_step(
+            cur_ids: torch.Tensor,
+            attn_mask: torch.Tensor,
+            pos_ids: torch.Tensor,
+            cache_pos: torch.Tensor,
+            kv_cache: PerLoopKVCache,
+        ) -> torch.Tensor:
+            out = model(
+                input_ids=cur_ids,
+                attention_mask=attn_mask,
+                position_ids=pos_ids,
+                cache_position=cache_pos,
+                num_loops=loop_k,
+                kv_cache=kv_cache,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+            return out.logits[:, -1, :].argmax(dim=-1)
+
+        return _decode_step
+
+    def _get_compiled_decode_step(self, model: LoopedOLMo2, loop_k: int) -> DecodeStepFn:
+        cached = self._compiled_decode_steps.get(loop_k)
+        if cached is not None:
+            return cached
+        eager_fn = self._make_eager_decode_step(model, loop_k)
+        compiled = cast(DecodeStepFn, torch.compile(eager_fn, mode="reduce-overhead"))
+        self._compiled_decode_steps[loop_k] = compiled
+        return compiled
 
     def _ensure_loaded(self) -> tuple[LoopedOLMo2, DecodeTokenizer]:
         if self._model is not None and self._tokenizer is not None:
@@ -263,7 +414,39 @@ class LoopedPyTorchBackend:
         self._tokenizer = tokenizer
         return model, tokenizer
 
-    def _generate_batch(
+    def _finalize_outputs(
+        self,
+        *,
+        bsz: int,
+        prompt_lens: Sequence[int],
+        generated_ids: Sequence[list[int]],
+        finished_texts: Sequence[str | None],
+        tokenizer: DecodeTokenizer,
+        use_stop_sequences: bool,
+    ) -> list[GenerationOutput]:
+        outputs: list[GenerationOutput] = []
+        for idx in range(bsz):
+            final_text = finished_texts[idx]
+            if final_text is None:
+                decoded = str(tokenizer.decode(generated_ids[idx], skip_special_tokens=True))
+                if use_stop_sequences:
+                    _, decoded = check_stop_condition(
+                        decoded,
+                        stop_sequences=self.stop_sequences,
+                        stop_on_final_answer_newline=self.stop_on_final_answer_newline,
+                    )
+                final_text = decoded
+            outputs.append(
+                GenerationOutput(
+                    text=final_text,
+                    prompt_tokens=prompt_lens[idx],
+                    gen_tokens=len(generated_ids[idx]),
+                    token_ids=tuple(generated_ids[idx]),
+                )
+            )
+        return outputs
+
+    def _generate_batch_eager(
         self,
         model: LoopedOLMo2,
         tokenizer: DecodeTokenizer,
@@ -274,7 +457,7 @@ class LoopedPyTorchBackend:
         eos_token_ids: frozenset[int],
         pad_token_id: int,
     ) -> list[GenerationOutput]:
-        """Run left-padded batched greedy decoding with dynamic finished-sequence eviction."""
+        """Run left-padded greedy decoding with preallocated static KV buffers and eviction."""
         bsz = len(batch_prompt_ids)
         prompt_lens = [len(ids) for ids in batch_prompt_ids]
         max_prompt_len = max(prompt_lens)
@@ -299,16 +482,18 @@ class LoopedPyTorchBackend:
             ]
 
         device = self._device
+        max_cache_len = max_prompt_len + max_steps
         prefill_ids = torch.full(
             (bsz, max_prompt_len), pad_token_id, dtype=torch.long, device=device
         )
-        attn_mask = torch.zeros((bsz, max_prompt_len), dtype=torch.long, device=device)
+        attn_mask_buf = torch.ones((bsz, max_cache_len), dtype=torch.long, device=device)
         for row_idx, ids in enumerate(batch_prompt_ids):
             seq_len = len(ids)
             start = max_prompt_len - seq_len
             prefill_ids[row_idx, start:] = torch.tensor(ids, dtype=torch.long, device=device)
-            attn_mask[row_idx, start:] = 1
-        pos_ids = (attn_mask.cumsum(dim=-1) - 1).clamp(min=0)
+            if start > 0:
+                attn_mask_buf[row_idx, :start] = 0
+        pos_ids = (attn_mask_buf[:, :max_prompt_len].cumsum(dim=-1) - 1).clamp(min=0)
         last_pos = pos_ids[:, -1:].clone()
 
         generated_ids: list[list[int]] = [[] for _ in range(bsz)]
@@ -321,18 +506,20 @@ class LoopedPyTorchBackend:
         if len(active_slots) < bsz:
             keep0 = torch.tensor(active_slots, dtype=torch.long, device=device)
             prefill_ids = prefill_ids.index_select(0, keep0)
-            attn_mask = attn_mask.index_select(0, keep0)
+            attn_mask_buf = attn_mask_buf.index_select(0, keep0)
             pos_ids = pos_ids.index_select(0, keep0)
             last_pos = last_pos.index_select(0, keep0)
 
-        kv_cache = PerLoopKVCache()
+        has_left_pad = any(prompt_lens[slot] < max_prompt_len for slot in active_slots)
+        self._release_reusable_cache()
+        kv_cache = PerLoopKVCache(max_cache_len=max_cache_len, fixed_shape=False)
 
         with torch.inference_mode(), ExitStack() as cleanup:
             cleanup.callback(kv_cache.reset)
             prefill_out = model(
                 logits_to_keep=1,
                 input_ids=prefill_ids,
-                attention_mask=attn_mask,
+                attention_mask=attn_mask_buf[:, :max_prompt_len],
                 position_ids=pos_ids,
                 num_loops=self.loop_k,
                 kv_cache=kv_cache,
@@ -356,15 +543,15 @@ class LoopedPyTorchBackend:
 
                     generated_ids[slot].append(tok_id)
                     if use_stop_sequences:
-                        decoded = str(
-                            tokenizer.decode(generated_ids[slot], skip_special_tokens=True)
-                        )
-                        triggered, clipped = check_stop_condition(
-                            decoded,
+                        triggered, clipped = check_incremental_stop(
+                            generated_ids[slot],
+                            tokenizer,
                             stop_sequences=self.stop_sequences,
                             stop_on_final_answer_newline=self.stop_on_final_answer_newline,
+                            tail_window=self._stop_tail_window,
                         )
                         if triggered:
+                            assert clipped is not None
                             finished_texts[slot] = clipped
                             continue
 
@@ -383,24 +570,19 @@ class LoopedPyTorchBackend:
                 if len(keep_local_indices) < len(active_slots):
                     keep_tensor = torch.tensor(keep_local_indices, dtype=torch.long, device=device)
                     kv_cache.batch_select_indices(keep_tensor)
-                    attn_mask = attn_mask.index_select(0, keep_tensor)
+                    attn_mask_buf = attn_mask_buf.index_select(0, keep_tensor)
                     last_pos = last_pos.index_select(0, keep_tensor)
                     next_tokens = next_tokens.index_select(0, keep_tensor)
                     active_slots = next_active_slots
+                    has_left_pad = any(prompt_lens[slot] < max_prompt_len for slot in active_slots)
 
                 cur_ids = next_tokens.unsqueeze(-1)
-                attn_mask = torch.cat(
-                    [
-                        attn_mask,
-                        torch.ones((len(active_slots), 1), dtype=torch.long, device=device),
-                    ],
-                    dim=-1,
-                )
+                cur_kv_len = max_prompt_len + step + 1
                 last_pos = last_pos + 1
 
                 step_out = model(
                     input_ids=cur_ids,
-                    attention_mask=attn_mask,
+                    attention_mask=attn_mask_buf[:, :cur_kv_len] if has_left_pad else None,
                     position_ids=last_pos,
                     num_loops=self.loop_k,
                     kv_cache=kv_cache,
@@ -409,27 +591,237 @@ class LoopedPyTorchBackend:
                 next_tokens = step_out.logits[:, -1, :].argmax(dim=-1)
                 del step_out
 
-        outputs: list[GenerationOutput] = []
-        for idx in range(bsz):
-            final_text = finished_texts[idx]
-            if final_text is None:
-                decoded = str(tokenizer.decode(generated_ids[idx], skip_special_tokens=True))
-                if use_stop_sequences:
-                    _, decoded = check_stop_condition(
-                        decoded,
-                        stop_sequences=self.stop_sequences,
-                        stop_on_final_answer_newline=self.stop_on_final_answer_newline,
-                    )
-                final_text = decoded
-            outputs.append(
-                GenerationOutput(
-                    text=final_text,
-                    prompt_tokens=prompt_lens[idx],
-                    gen_tokens=len(generated_ids[idx]),
-                    token_ids=tuple(generated_ids[idx]),
-                )
+        return self._finalize_outputs(
+            bsz=bsz,
+            prompt_lens=prompt_lens,
+            generated_ids=generated_ids,
+            finished_texts=finished_texts,
+            tokenizer=tokenizer,
+            use_stop_sequences=use_stop_sequences,
+        )
+
+    def _generate_batch_fixed_shape(
+        self,
+        model: LoopedOLMo2,
+        tokenizer: DecodeTokenizer,
+        batch_prompt_ids: Sequence[list[int]],
+        *,
+        max_new_tokens: int,
+        use_stop_sequences: bool,
+        eos_token_ids: frozenset[int],
+        pad_token_id: int,
+        decode_step_fn: DecodeStepFn | None = None,
+        reuse_cache: bool = True,
+    ) -> list[GenerationOutput]:
+        """Run fixed-shape static-KV greedy decoding (compatible with CUDA-graph torch.compile)."""
+        bsz = len(batch_prompt_ids)
+        prompt_lens = [len(ids) for ids in batch_prompt_ids]
+        max_prompt_len = max(prompt_lens)
+        if max_prompt_len > self.max_context_tokens:
+            raise ValueError(
+                f"Prompt length {max_prompt_len} exceeds max_context_tokens="
+                f"{self.max_context_tokens}."
             )
-        return outputs
+
+        if max_new_tokens <= 0:
+            return [
+                GenerationOutput(text="", prompt_tokens=plen, gen_tokens=0) for plen in prompt_lens
+            ]
+
+        per_item_token_budget = [
+            min(max_new_tokens, self.max_context_tokens - plen) for plen in prompt_lens
+        ]
+        max_steps = max(per_item_token_budget, default=0)
+        if max_steps <= 0:
+            return [
+                GenerationOutput(text="", prompt_tokens=plen, gen_tokens=0) for plen in prompt_lens
+            ]
+
+        device = self._device
+        physical_len = max_prompt_len + max_steps
+        max_cache_len = bucket_cache_len(physical_len, self.max_context_tokens)
+
+        prefill_ids = torch.full(
+            (bsz, max_prompt_len), pad_token_id, dtype=torch.long, device=device
+        )
+        attn_mask = torch.zeros((bsz, max_cache_len), dtype=torch.long, device=device)
+        for row_idx, ids in enumerate(batch_prompt_ids):
+            seq_len = len(ids)
+            start = max_prompt_len - seq_len
+            prefill_ids[row_idx, start:] = torch.tensor(ids, dtype=torch.long, device=device)
+            attn_mask[row_idx, start:max_prompt_len] = 1
+        pos_ids = (attn_mask[:, :max_prompt_len].cumsum(dim=-1) - 1).clamp(min=0)
+        last_pos = pos_ids[:, -1:].clone()
+        prefill_cache_pos = torch.arange(max_prompt_len, dtype=torch.long, device=device)
+
+        generated_ids: list[list[int]] = [[] for _ in range(bsz)]
+        finished_texts: list[str | None] = [None] * bsz
+        active_slots: list[int] = [idx for idx in range(bsz) if per_item_token_budget[idx] > 0]
+        for idx in range(bsz):
+            if per_item_token_budget[idx] <= 0:
+                finished_texts[idx] = ""
+
+        step_fn = (
+            decode_step_fn
+            if decode_step_fn is not None
+            else self._make_eager_decode_step(model, self.loop_k)
+        )
+        mark_step = getattr(torch.compiler, "cudagraph_mark_step_begin", None)
+
+        with torch.inference_mode(), ExitStack() as cleanup:
+            if reuse_cache:
+                kv_cache = self._acquire_fixed_cache(
+                    bsz=bsz,
+                    max_cache_len=max_cache_len,
+                    loop_k=self.loop_k,
+                )
+            else:
+                kv_cache = PerLoopKVCache(max_cache_len=max_cache_len, fixed_shape=True)
+                cleanup.callback(kv_cache.reset)
+
+            prefill_out = model(
+                logits_to_keep=1,
+                input_ids=prefill_ids,
+                attention_mask=attn_mask,
+                position_ids=pos_ids,
+                cache_position=prefill_cache_pos,
+                num_loops=self.loop_k,
+                kv_cache=kv_cache,
+                use_cache=True,
+            )
+            next_tokens = prefill_out.logits[:, -1, :].argmax(dim=-1)
+            del prefill_out
+
+            cur_ids = torch.empty((bsz, 1), dtype=torch.long, device=device)
+            cache_pos = torch.tensor([max_prompt_len - 1], dtype=torch.long, device=device)
+
+            for step in range(max_steps):
+                next_token_list = next_tokens.tolist()
+                next_active_slots: list[int] = []
+
+                for slot in active_slots:
+                    tok_id = int(next_token_list[slot])
+                    if tok_id in eos_token_ids:
+                        finished_texts[slot] = str(
+                            tokenizer.decode(generated_ids[slot], skip_special_tokens=True)
+                        )
+                        continue
+
+                    generated_ids[slot].append(tok_id)
+                    if use_stop_sequences:
+                        triggered, clipped = check_incremental_stop(
+                            generated_ids[slot],
+                            tokenizer,
+                            stop_sequences=self.stop_sequences,
+                            stop_on_final_answer_newline=self.stop_on_final_answer_newline,
+                            tail_window=self._stop_tail_window,
+                        )
+                        if triggered:
+                            assert clipped is not None
+                            finished_texts[slot] = clipped
+                            continue
+
+                    if len(generated_ids[slot]) >= per_item_token_budget[slot]:
+                        finished_texts[slot] = str(
+                            tokenizer.decode(generated_ids[slot], skip_special_tokens=True)
+                        )
+                        continue
+
+                    next_active_slots.append(slot)
+
+                active_slots = next_active_slots
+                if not active_slots or step + 1 >= max_steps:
+                    break
+
+                cur_ids.copy_(next_tokens.unsqueeze(-1))
+                last_pos.add_(1).clamp_(max=self.max_context_tokens - 1)
+                cache_pos.add_(1)
+                attn_mask[:, max_prompt_len + step] = 1
+
+                if callable(mark_step):
+                    mark_step()
+                raw_next = step_fn(cur_ids, attn_mask, last_pos, cache_pos, kv_cache)
+                next_tokens = raw_next.clone()
+
+        return self._finalize_outputs(
+            bsz=bsz,
+            prompt_lens=prompt_lens,
+            generated_ids=generated_ids,
+            finished_texts=finished_texts,
+            tokenizer=tokenizer,
+            use_stop_sequences=use_stop_sequences,
+        )
+
+    def _generate_batch(
+        self,
+        model: LoopedOLMo2,
+        tokenizer: DecodeTokenizer,
+        batch_prompt_ids: Sequence[list[int]],
+        *,
+        max_new_tokens: int,
+        use_stop_sequences: bool,
+        eos_token_ids: frozenset[int],
+        pad_token_id: int,
+        allow_compiled: bool = False,
+    ) -> list[GenerationOutput]:
+        """Dispatch to compiled fixed-shape decode (CUDA opt-in) or eager static-KV decode."""
+        if self.compile_decode and not self._compile_failed:
+            if not self._can_use_compiled_decode():
+                if not self._warned_cpu_compile:
+                    print(
+                        f"[eval] compile_decode=True requires CUDA; falling back to eager "
+                        f"static-KV decode on {self._device.type}",
+                        file=sys.stderr,
+                    )
+                    self._warned_cpu_compile = True
+            elif allow_compiled and max_new_tokens > 0:
+                prompt_lens = [len(ids) for ids in batch_prompt_ids]
+                max_prompt_len = max(prompt_lens)
+                if max_prompt_len <= self.max_context_tokens:
+                    budgets = [
+                        min(max_new_tokens, self.max_context_tokens - plen) for plen in prompt_lens
+                    ]
+                    max_steps = max(budgets, default=0)
+                    if (
+                        max_steps > 0
+                        and all(budget > 0 for budget in budgets)
+                        and max_prompt_len + max_steps <= self.max_context_tokens
+                    ):
+                        try:
+                            step_fn = self._get_compiled_decode_step(model, self.loop_k)
+                            return self._generate_batch_fixed_shape(
+                                model,
+                                tokenizer,
+                                batch_prompt_ids,
+                                max_new_tokens=max_new_tokens,
+                                use_stop_sequences=use_stop_sequences,
+                                eos_token_ids=eos_token_ids,
+                                pad_token_id=pad_token_id,
+                                decode_step_fn=step_fn,
+                                reuse_cache=True,
+                            )
+                        except torch.cuda.OutOfMemoryError:
+                            self._release_reusable_cache()
+                            raise
+                        except Exception as exc:
+                            self._compile_failed = True
+                            self._compiled_decode_steps.clear()
+                            self._release_reusable_cache()
+                            print(
+                                f"[eval] compile_decode failed ({type(exc).__name__}: {exc}); "
+                                "falling back to eager static-KV decode",
+                                file=sys.stderr,
+                            )
+
+        return self._generate_batch_eager(
+            model,
+            tokenizer,
+            batch_prompt_ids,
+            max_new_tokens=max_new_tokens,
+            use_stop_sequences=use_stop_sequences,
+            eos_token_ids=eos_token_ids,
+            pad_token_id=pad_token_id,
+        )
 
     def _pack(self, model: LoopedOLMo2, lengths: list[int], max_new: int) -> int:
         cfg, part = model.config, model.partition
@@ -439,9 +831,18 @@ class LoopedPyTorchBackend:
         # Wrapper stabilizers remain fp32 even with a bf16 backbone.
         kv_size = next(model.base_model.parameters()).element_size()
         per_token = 2 * heads * dim * kv_size * slots
+        bucket_size = (
+            COMPILE_CACHE_BUCKET_SIZE if self.compile_decode and not self._compile_failed else None
+        )
         cap = self.batch_size
         for n, length in enumerate(lengths, 1):
-            needed = kv_batch_bytes(lengths[:n], self.max_context_tokens, max_new, per_token)
+            needed = kv_batch_bytes(
+                lengths[:n],
+                self.max_context_tokens,
+                max_new,
+                per_token,
+                bucket_size=bucket_size,
+            )
             cap = min(cap, self._retry_caps.get((self.loop_k, length // 512), cap))
             if n > cap:
                 return n - 1
@@ -497,6 +898,7 @@ class LoopedPyTorchBackend:
                 chunk_indices = window[:size]
                 chunk_ids = [encoded_prompts[i] for i in chunk_indices]
                 longest = len(chunk_ids[-1])
+                full_packed_batch = size == self.batch_size or size < len(window)
                 if cuda:
                     torch.cuda.reset_peak_memory_stats(self._device)
                 began = time.monotonic()
@@ -509,6 +911,7 @@ class LoopedPyTorchBackend:
                         use_stop_sequences=use_stop_sequences,
                         eos_token_ids=eos_token_ids,
                         pad_token_id=pad_token_id,
+                        allow_compiled=full_packed_batch,
                     )
                 except torch.cuda.OutOfMemoryError:
                     chunk_outs = None
@@ -524,6 +927,7 @@ class LoopedPyTorchBackend:
                     info += f" peak_allocated={allocated:.2f}GiB peak_reserved={reserved:.2f}GiB"
                 if chunk_outs is None:
                     # The traceback must release the failed frame before allocator cleanup.
+                    self._release_reusable_cache()
                     gc.collect()
                     torch.cuda.empty_cache()
                     if size == 1:
@@ -546,13 +950,16 @@ class LoopedPyTorchBackend:
                     results[orig_idx] = out
                 start += size
         finally:
+            self._release_reusable_cache()
             if was_training:
                 model.train()
 
         return [out for out in results if out is not None]
 
     def close(self) -> None:
-        """Release owned model and tokenizer references and free CUDA cache."""
+        """Release owned model, compiled decode graphs, and tokenizer references."""
+        self._compiled_decode_steps.clear()
+        self._release_reusable_cache()
         if not self._owns_model:
             return
         self._model = None

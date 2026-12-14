@@ -25,13 +25,15 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 from transformers import Olmo2ForCausalLM
-from transformers.cache_utils import DynamicCache
 from transformers.masking_utils import create_causal_mask
 
-from llm_looping.models.kv_cache import PerLoopKVCache
+from llm_looping.models.kv_cache import LayerKVCache, PerLoopKVCache, StaticBufferCache
 
 LOOP_CONFIG_FILENAME = "loop_config.json"
 LOOP_STABILIZERS_FILENAME = "loop_stabilizers.pt"
+_CREATE_CAUSAL_MASK_HAS_CACHE_ARG: bool = (
+    "cache" in inspect.signature(create_causal_mask).parameters
+)
 
 
 @dataclass(frozen=True)
@@ -79,16 +81,83 @@ def _detect_decoder_cache_kwarg(decoder_layer: nn.Module) -> str:
     return "cache" if "cache" in params else "past_key_values"
 
 
+def _detect_accepts_cache_position(decoder_layer: nn.Module) -> bool:
+    params = inspect.signature(decoder_layer.forward).parameters
+    return "cache_position" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _format_4d_decode_mask(
+    mask_bool: torch.Tensor,
+    *,
+    attn_impl: str,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    if attn_impl == "sdpa":
+        return mask_bool
+    min_dtype = torch.finfo(dtype).min
+    return torch.where(mask_bool, torch.zeros((), device=mask_bool.device, dtype=dtype), min_dtype)
+
+
 def _build_causal_mask(
     *,
     config: Any,
     inputs_embeds: torch.Tensor,
     attention_mask: torch.Tensor | None,
-    cache: DynamicCache | None,
+    cache: LayerKVCache | None,
     position_ids: torch.Tensor,
+    cache_position: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    sig_params = inspect.signature(create_causal_mask).parameters
-    if "cache" in sig_params:
+    if attention_mask is not None and attention_mask.ndim == 4:
+        return attention_mask
+
+    # Fast single-token decode mask path (avoids per-step create_causal_mask Python overhead
+    # and stays CUDA-graph / torch.compile safe with zero host syncs in fixed_shape mode).
+    attn_impl = getattr(config, "_attn_implementation", None)
+    if (
+        inputs_embeds.shape[1] == 1
+        and cache is not None
+        and getattr(config, "is_causal", True)
+        and attn_impl in ("sdpa", "eager")
+    ):
+        bsz = inputs_embeds.shape[0]
+        device = inputs_embeds.device
+        dtype = inputs_embeds.dtype
+        if isinstance(cache, StaticBufferCache) and cache.fixed_shape:
+            kv_len = cache.max_cache_len
+            cur_pos = (
+                cache_position
+                if cache_position is not None
+                else torch.tensor([cache.get_seq_length()], device=device, dtype=torch.long)
+            )
+            causal_1d = torch.arange(kv_len, device=device) <= cur_pos
+            if attention_mask is None:
+                mask_bool = causal_1d.view(1, 1, 1, kv_len).expand(bsz, 1, 1, kv_len)
+                return _format_4d_decode_mask(mask_bool, attn_impl=attn_impl, dtype=dtype)
+            if attention_mask.ndim == 2:
+                pad_bool = attention_mask.to(device=device, dtype=torch.bool)
+                if pad_bool.shape[-1] < kv_len:
+                    pad_bool = F.pad(pad_bool, (0, kv_len - pad_bool.shape[-1]), value=False)
+                elif pad_bool.shape[-1] > kv_len:
+                    pad_bool = pad_bool[:, :kv_len]
+                mask_bool = (pad_bool & causal_1d.unsqueeze(0)).view(bsz, 1, 1, kv_len)
+                return _format_4d_decode_mask(mask_bool, attn_impl=attn_impl, dtype=dtype)
+        else:
+            past_seen = int(cache.get_seq_length())
+            if past_seen > 0:
+                kv_len = past_seen + 1
+                if attention_mask is None:
+                    if attn_impl == "sdpa":
+                        return None
+                    return torch.zeros((bsz, 1, 1, kv_len), device=device, dtype=dtype)
+                if attention_mask.ndim == 2 and attention_mask.shape[-1] == kv_len:
+                    mask_bool = attention_mask.to(device=device, dtype=torch.bool).view(
+                        bsz, 1, 1, kv_len
+                    )
+                    return _format_4d_decode_mask(mask_bool, attn_impl=attn_impl, dtype=dtype)
+
+    if _CREATE_CAUSAL_MASK_HAS_CACHE_ARG:
         mask: Any = create_causal_mask(
             config=config,
             inputs_embeds=inputs_embeds,
@@ -97,12 +166,16 @@ def _build_causal_mask(
             position_ids=position_ids,
         )
         return mask
-    cache_position = position_ids[0] if position_ids.ndim == 2 else position_ids
+    resolved_cache_pos = (
+        cache_position
+        if cache_position is not None
+        else (position_ids[0] if position_ids.ndim == 2 else position_ids)
+    )
     mask = create_causal_mask(
         config=config,
         input_embeds=inputs_embeds,
         attention_mask=attention_mask,
-        cache_position=cache_position,
+        cache_position=resolved_cache_pos,
         past_key_values=cache,
         position_ids=position_ids,
     )
@@ -133,6 +206,9 @@ class LoopedOLMo2(nn.Module):
         self.refinement_step_emb = nn.Parameter(torch.zeros(hidden_size, dtype=torch.float32))
 
         self._cache_kwarg = _detect_decoder_cache_kwarg(self.base_model.model.layers[0])
+        self._accepts_cache_position = _detect_accepts_cache_position(
+            self.base_model.model.layers[0]
+        )
 
     @property
     def prelude(self) -> nn.ModuleList:
@@ -280,8 +356,9 @@ class LoopedOLMo2(nn.Module):
         causal_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         position_ids: torch.Tensor,
-        cache: DynamicCache | None,
+        cache: LayerKVCache | None,
         use_cache: bool,
+        cache_position: torch.Tensor | None = None,
     ) -> torch.Tensor:
         checkpoint_layers = self._should_checkpoint(use_cache=use_cache)
         cos, sin = position_embeddings
@@ -325,6 +402,8 @@ class LoopedOLMo2(nn.Module):
                     "use_cache": use_cache,
                     self._cache_kwarg: cache,
                 }
+                if cache_position is not None and self._accepts_cache_position:
+                    layer_kwargs["cache_position"] = cache_position
                 out = layer(h, **layer_kwargs)
                 h = out[0] if isinstance(out, tuple) else out
         return h
@@ -336,8 +415,9 @@ class LoopedOLMo2(nn.Module):
         causal_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         position_ids: torch.Tensor,
-        cache: DynamicCache | None,
+        cache: LayerKVCache | None,
         use_cache: bool,
+        cache_position: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self._run_layer_block(
             self.core,
@@ -347,6 +427,7 @@ class LoopedOLMo2(nn.Module):
             position_ids=position_ids,
             cache=cache,
             use_cache=use_cache,
+            cache_position=cache_position,
         )
 
     def coda_norm_from_core_state(
@@ -356,8 +437,9 @@ class LoopedOLMo2(nn.Module):
         causal_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         position_ids: torch.Tensor,
-        cache: DynamicCache | None = None,
+        cache: LayerKVCache | None = None,
         use_cache: bool = False,
+        cache_position: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run Coda + final RMSNorm on a core output state `h^(i)` (before `lm_head`)."""
         coda_out = self._run_layer_block(
@@ -368,6 +450,7 @@ class LoopedOLMo2(nn.Module):
             position_ids=position_ids,
             cache=cache,
             use_cache=use_cache,
+            cache_position=cache_position,
         )
         normed: torch.Tensor = self.base_model.model.norm(coda_out)
         return normed
@@ -380,8 +463,9 @@ class LoopedOLMo2(nn.Module):
         causal_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         position_ids: torch.Tensor,
-        cache: DynamicCache | None = None,
+        cache: LayerKVCache | None = None,
         use_cache: bool = False,
+        cache_position: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run Coda + final RMSNorm + LM head on a core output state `h^(i)`."""
         normed = self.coda_norm_from_core_state(
@@ -391,6 +475,7 @@ class LoopedOLMo2(nn.Module):
             position_ids=position_ids,
             cache=cache,
             use_cache=use_cache,
+            cache_position=cache_position,
         )
         if token_indices is not None:
             if token_indices.shape != (normed.size(0),):
@@ -444,6 +529,7 @@ class LoopedOLMo2(nn.Module):
         *,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        cache_position: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         num_loops: int = 1,
         kv_cache: PerLoopKVCache | None = None,
@@ -474,12 +560,24 @@ class LoopedOLMo2(nn.Module):
         active_cache = kv_cache if use_cache else None
         prelude_coda_cache = active_cache.cache_for_prelude_coda() if active_cache else None
 
-        if position_ids is None:
-            past_seen = active_cache.get_seq_length() if active_cache is not None else 0
+        if active_cache is not None and active_cache.fixed_shape and cache_position is None:
+            past_seen = active_cache.get_seq_length()
             seq_len = inputs_embeds.shape[1]
-            position_ids = (
+            cache_position = (
                 torch.arange(seq_len, device=inputs_embeds.device, dtype=torch.long) + past_seen
-            ).unsqueeze(0)
+            )
+
+        if position_ids is None:
+            if cache_position is not None:
+                position_ids = (
+                    cache_position.unsqueeze(0) if cache_position.ndim == 1 else cache_position
+                )
+            else:
+                past_seen = active_cache.get_seq_length() if active_cache is not None else 0
+                seq_len = inputs_embeds.shape[1]
+                position_ids = (
+                    torch.arange(seq_len, device=inputs_embeds.device, dtype=torch.long) + past_seen
+                ).unsqueeze(0)
 
         causal_mask = _build_causal_mask(
             config=self.config,
@@ -487,6 +585,7 @@ class LoopedOLMo2(nn.Module):
             attention_mask=attention_mask,
             cache=prelude_coda_cache,
             position_ids=position_ids,
+            cache_position=cache_position,
         )
         position_embeddings: tuple[torch.Tensor, torch.Tensor] = self.base_model.model.rotary_emb(
             inputs_embeds, position_ids=position_ids
@@ -501,6 +600,7 @@ class LoopedOLMo2(nn.Module):
             position_ids=position_ids,
             cache=prelude_coda_cache,
             use_cache=use_cache,
+            cache_position=cache_position,
         )
 
         # 2. Core Pass 1 (i = 1, unmodified pretrained identity: h^(1) = Core(e))
@@ -512,6 +612,7 @@ class LoopedOLMo2(nn.Module):
             position_ids=position_ids,
             cache=step1_cache,
             use_cache=use_cache,
+            cache_position=cache_position,
         )
         collected_hiddens: list[torch.Tensor] | None = [h] if return_loop_hiddens else None
 
@@ -533,6 +634,7 @@ class LoopedOLMo2(nn.Module):
                     position_ids=position_ids,
                     cache=step_cache,
                     use_cache=use_cache,
+                    cache_position=cache_position,
                 )
                 h = h + alpha * (core_out - x_in)
                 if collected_hiddens is not None:
@@ -546,6 +648,7 @@ class LoopedOLMo2(nn.Module):
             position_ids=position_ids,
             cache=prelude_coda_cache,
             use_cache=use_cache,
+            cache_position=cache_position,
         )
         return (
             normed,
@@ -560,6 +663,7 @@ class LoopedOLMo2(nn.Module):
         *,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        cache_position: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         num_loops: int = 1,
@@ -575,6 +679,7 @@ class LoopedOLMo2(nn.Module):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
+            cache_position=cache_position,
             inputs_embeds=inputs_embeds,
             num_loops=num_loops,
             kv_cache=kv_cache,

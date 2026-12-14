@@ -304,6 +304,8 @@ def compare_hf_batch(
     limit: int,
     *,
     reference_texts: dict[str, str] | None = None,
+    compile_decode: bool = False,
+    backend: LoopedPyTorchBackend | None = None,
 ) -> list[dict[str, Any]]:
     """Compare native, cached and padded paths without retaining full vocabulary traces."""
     device = next(model.parameters()).device
@@ -318,8 +320,17 @@ def compare_hf_batch(
         ids[i, -len(row) :] = ids.new_tensor(row)
         mask[i, -len(row) :] = 1
     pos = (mask.cumsum(-1) - 1).clamp(min=0)
-    backend = LoopedPyTorchBackend(model=model, tokenizer=tokenizer)
-    outputs = backend.generate(prompts, max_new_tokens=limit)
+    active_backend = (
+        backend
+        if backend is not None
+        else LoopedPyTorchBackend(
+            model=model,
+            tokenizer=tokenizer,
+            batch_size=len(prompts) if compile_decode and prompts else None,
+            compile_decode=compile_decode,
+        )
+    )
+    outputs = active_backend.generate(prompts, max_new_tokens=limit)
     native: Any = model.base_model
     first = native(input_ids=ids, attention_mask=mask, position_ids=pos, logits_to_keep=1).logits[
         :, -1
@@ -376,7 +387,12 @@ def compare_hf_batch(
     return details
 
 
-def hf_diagnostic(candidates: Path, reference: Path) -> dict[str, Any]:
+def hf_diagnostic(
+    candidates: Path,
+    reference: Path,
+    *,
+    compile_decode: bool = False,
+) -> dict[str, Any]:
     items, revision = validate_reference(candidates, reference, sample=True)
     predictions = pl.read_parquet(reference)
     validate_coverage(items, predictions)
@@ -392,103 +408,114 @@ def hf_diagnostic(candidates: Path, reference: Path) -> dict[str, Any]:
         .head(32)
         .to_list()
     )
-    backend = LoopedPyTorchBackend(model=model, tokenizer=cast(DecodeTokenizer, tokenizer))
-    stress_k: dict[str, dict[str, Any]] = {}
-    for k in (1, 2, 3, 4):
-        backend.set_loop_k(k)
+    backend = LoopedPyTorchBackend(
+        model=model,
+        tokenizer=cast(DecodeTokenizer, tokenizer),
+        compile_decode=compile_decode,
+    )
+    try:
+        stress_k: dict[str, dict[str, Any]] = {}
+        for k in (1, 2, 3, 4):
+            backend.set_loop_k(k)
+            torch.cuda.reset_peak_memory_stats(device)
+            t0 = time.monotonic()
+            outs = backend.generate(long_prompts, max_new_tokens=MAX_NEW_TOKENS)
+            stress_k[f"k{k}"] = {
+                "n_prompts": len(outs),
+                "max_prompt_tokens": max(o.prompt_tokens for o in outs),
+                "max_gen_tokens": max(o.gen_tokens for o in outs),
+                "elapsed_s": round(time.monotonic() - t0, 2),
+                "peak_allocated_gib": round(torch.cuda.max_memory_allocated(device) / 2**30, 3),
+                "peak_reserved_gib": round(torch.cuda.max_memory_reserved(device) / 2**30, 3),
+            }
+        # Also exercise Cell 7's right-padded activation probe path on longest TabFact 0-shot items.
+        probe_rows = (
+            tabfact.sort("tokens_0shot_plain", descending=True)
+            .select(["item_id", "benchmark", "prompt_0shot_plain"])
+            .head(16)
+        )
+        probe_prompts = [
+            ProbePrompt(
+                item_id=str(row["item_id"]),
+                benchmark=str(row["benchmark"]),
+                input_ids=list(
+                    tokenizer.encode(str(row["prompt_0shot_plain"]), add_special_tokens=False)
+                ),
+            )
+            for row in probe_rows.iter_rows(named=True)
+        ]
+        pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
         torch.cuda.reset_peak_memory_stats(device)
         t0 = time.monotonic()
-        outs = backend.generate(long_prompts, max_new_tokens=MAX_NEW_TOKENS)
-        stress_k[f"k{k}"] = {
-            "n_prompts": len(outs),
-            "max_prompt_tokens": max(o.prompt_tokens for o in outs),
-            "max_gen_tokens": max(o.gen_tokens for o in outs),
+        probe_df = run_loop_probes(
+            model,
+            probe_prompts,
+            model_id="m2_stress",
+            seed=DEFAULT_SEED,
+            max_k=4,
+            batch_size=8,
+            pad_token_id=pad_id,
+            output_parquet=None,
+        )
+        probe_stress = {
+            "n_prompts": len(probe_prompts),
+            "max_prompt_tokens": max(len(p.input_ids) for p in probe_prompts),
+            "max_k": 4,
+            "rows": probe_df.height,
             "elapsed_s": round(time.monotonic() - t0, 2),
             "peak_allocated_gib": round(torch.cuda.max_memory_allocated(device) / 2**30, 3),
             "peak_reserved_gib": round(torch.cuda.max_memory_reserved(device) / 2**30, 3),
         }
-    # Also exercise Cell 7's right-padded activation probe path on the longest TabFact 0-shot items.
-    probe_rows = (
-        tabfact.sort("tokens_0shot_plain", descending=True)
-        .select(["item_id", "benchmark", "prompt_0shot_plain"])
-        .head(16)
-    )
-    probe_prompts = [
-        ProbePrompt(
-            item_id=str(row["item_id"]),
-            benchmark=str(row["benchmark"]),
-            input_ids=list(
-                tokenizer.encode(str(row["prompt_0shot_plain"]), add_special_tokens=False)
-            ),
-        )
-        for row in probe_rows.iter_rows(named=True)
-    ]
-    pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
-    torch.cuda.reset_peak_memory_stats(device)
-    t0 = time.monotonic()
-    probe_df = run_loop_probes(
-        model,
-        probe_prompts,
-        model_id="m2_stress",
-        seed=DEFAULT_SEED,
-        max_k=4,
-        batch_size=8,
-        pad_token_id=pad_id,
-        output_parquet=None,
-    )
-    probe_stress = {
-        "n_prompts": len(probe_prompts),
-        "max_prompt_tokens": max(len(p.input_ids) for p in probe_prompts),
-        "max_k": 4,
-        "rows": probe_df.height,
-        "elapsed_s": round(time.monotonic() - t0, 2),
-        "peak_allocated_gib": round(torch.cuda.max_memory_allocated(device) / 2**30, 3),
-        "peak_reserved_gib": round(torch.cuda.max_memory_reserved(device) / 2**30, 3),
-    }
-    cases = (
-        manifest(items)
-        .join(items.select("item_id", "answer_type", "valid_choices"), on="item_id")
-        .join(
-            predictions.select("item_id", "prompt_mode", "pred_raw", "pred_extracted"),
-            on=["item_id", "prompt_mode"],
-        )
-        .sort(pl.col("prompt").str.len_chars())
-    )
-    ref_texts = {
-        str(r["prompt"]): str(r["pred_raw"])
-        for r in cases.select(["prompt", "pred_raw"]).iter_rows(named=True)
-    }
-    rows = []
-    for group in cases.iter_slices(8):
-        batch = compare_hf_batch(
-            model,
-            tokenizer,
-            group["prompt"].to_list(),
-            tokens,
-            MAX_NEW_TOKENS,
-            reference_texts=ref_texts,
-        )
-        for item, report in zip(group.iter_rows(named=True), batch, strict=True):
-            for engine in ("looped", "hf"):
-                report[f"{engine}_answer"] = extract_final_answer(
-                    report.pop(f"{engine}_text"),
-                    item["answer_type"],
-                    valid_choices=parse_valid_choices(item["valid_choices"]),
-                )
-            rows.append(
-                {
-                    "item_id": item["item_id"],
-                    "benchmark": item["benchmark"],
-                    "prompt_mode": item["prompt_mode"],
-                    "vllm_answer": item["pred_extracted"],
-                    **report,
-                }
+        cases = (
+            manifest(items)
+            .join(items.select("item_id", "answer_type", "valid_choices"), on="item_id")
+            .join(
+                predictions.select("item_id", "prompt_mode", "pred_raw", "pred_extracted"),
+                on=["item_id", "prompt_mode"],
             )
-        print(f"HF diagnostics {len(rows)}/{cases.height}", flush=True)
+            .sort(pl.col("prompt").str.len_chars())
+        )
+        ref_texts = {
+            str(r["prompt"]): str(r["pred_raw"])
+            for r in cases.select(["prompt", "pred_raw"]).iter_rows(named=True)
+        }
+        backend.set_loop_k(1, batch_size=8)
+        rows = []
+        for group in cases.iter_slices(8):
+            batch = compare_hf_batch(
+                model,
+                tokenizer,
+                group["prompt"].to_list(),
+                tokens,
+                MAX_NEW_TOKENS,
+                reference_texts=ref_texts,
+                compile_decode=compile_decode,
+                backend=backend,
+            )
+            for item, report in zip(group.iter_rows(named=True), batch, strict=True):
+                for engine in ("looped", "hf"):
+                    report[f"{engine}_answer"] = extract_final_answer(
+                        report.pop(f"{engine}_text"),
+                        item["answer_type"],
+                        valid_choices=parse_valid_choices(item["valid_choices"]),
+                    )
+                rows.append(
+                    {
+                        "item_id": item["item_id"],
+                        "benchmark": item["benchmark"],
+                        "prompt_mode": item["prompt_mode"],
+                        "vllm_answer": item["pred_extracted"],
+                        **report,
+                    }
+                )
+            print(f"HF diagnostics {len(rows)}/{cases.height}", flush=True)
+    finally:
+        backend.close()
     return {
         "revision": revision,
         "source_commit": os.getenv("LLM_LOOPING_SOURCE_COMMIT"),
         "generation_semantics_version": STAGE5_GENERATION_SEMANTICS_VERSION,
+        "compile_decode": compile_decode,
         "candidate_dataset_sha256": file_sha256(candidates),
         "sample_sha256": file_sha256(reference),
         "stress_k": stress_k,

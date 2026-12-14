@@ -1706,3 +1706,416 @@ def test_two_tier_parity_gate_hf_and_vllm_statistical_checks(
     assert saved_bad["vllm_passed"] is True
     assert saved_bad["hf_diagnostic"]["passed"] is False
     assert saved_bad["passed"] is False
+
+
+def test_fixed_shape_decode_parity_vs_hf_and_eager_across_k() -> None:
+    """Fixed-shape static-KV decode matches HF model.generate at k=1 and eager across k=1..4."""
+    base, looped_zero = _make_tiny_olmo2(seed=51, nonzero_stabilizers=False)
+    tok = _FakeTokenTokenizer()
+    prompts = [
+        "10 20 30",
+        "5 15 25 35 45 55",
+        "7 14 21 28",
+        "9 18 27 36 45",
+    ]
+    max_new = 10
+
+    # 1. Parity vs native HF model.generate at k=1
+    ref_texts: list[str] = []
+    with torch.no_grad():
+        for prompt in prompts:
+            ids = tok.encode(prompt, add_special_tokens=False)
+            inp = torch.tensor([ids], dtype=torch.long)
+            gen_ids = base.generate(
+                input_ids=inp,
+                attention_mask=torch.ones_like(inp),
+                max_new_tokens=max_new,
+                do_sample=False,
+                pad_token_id=0,
+                eos_token_id=1,
+            )
+            new_tokens = [int(t) for t in gen_ids[0, len(ids) :].tolist()]
+            if 1 in new_tokens:
+                new_tokens = new_tokens[: new_tokens.index(1)]
+            ref_texts.append(tok.decode(new_tokens, skip_special_tokens=True))
+
+    backend_k1 = LoopedPyTorchBackend(loop_k=1, batch_size=4, model=looped_zero, tokenizer=tok)
+    encoded = [tok.encode(p, add_special_tokens=False) for p in prompts]
+    fixed_k1 = backend_k1._generate_batch_fixed_shape(
+        looped_zero,
+        tok,
+        encoded,
+        max_new_tokens=max_new,
+        use_stop_sequences=False,
+        eos_token_ids=frozenset({1}),
+        pad_token_id=0,
+        reuse_cache=False,
+    )
+    assert [o.text for o in fixed_k1] == ref_texts
+
+    # 2. Parity vs eager LoopedPyTorchBackend across k=1..4 with nonzero stabilizers + stops
+    _, looped_nz = _make_tiny_olmo2(seed=52, nonzero_stabilizers=True)
+    probe_outs = LoopedPyTorchBackend(
+        loop_k=3, batch_size=1, model=looped_nz, tokenizer=tok
+    ).generate(prompts, max_new_tokens=max_new, use_stop_sequences=False)
+    stop_tok = probe_outs[1].token_ids[2]
+    eos_tok = next(t for t in probe_outs[0].token_ids[1:5] if t != stop_tok)
+    stop_tokenizer = _FakeTokenTokenizer(
+        eos_token_id=eos_tok,
+        token_overrides={stop_tok: "\n\n---\ntrailing"},
+    )
+
+    for k in (1, 2, 3, 4):
+        eager_backend = LoopedPyTorchBackend(
+            loop_k=k, batch_size=2, model=looped_nz, tokenizer=stop_tokenizer
+        )
+        eager_outs = eager_backend.generate(
+            prompts, max_new_tokens=max_new, use_stop_sequences=True
+        )
+
+        # Exercise fixed-shape decode across two consecutive 2-item batches (testing cache reuse!)
+        fixed_backend = LoopedPyTorchBackend(
+            loop_k=k, batch_size=2, model=looped_nz, tokenizer=stop_tokenizer
+        )
+        enc_stop = [stop_tokenizer.encode(p, add_special_tokens=False) for p in prompts]
+        fixed_outs: list[GenerationOutput] = []
+        for start in (0, 2):
+            fixed_outs.extend(
+                fixed_backend._generate_batch_fixed_shape(
+                    looped_nz,
+                    stop_tokenizer,
+                    enc_stop[start : start + 2],
+                    max_new_tokens=max_new,
+                    use_stop_sequences=True,
+                    eos_token_ids=frozenset({eos_tok, 1}),
+                    pad_token_id=0,
+                    reuse_cache=True,
+                )
+            )
+        fixed_backend.close()
+        assert fixed_outs == eager_outs, f"fixed-shape parity mismatch at k={k}"
+
+
+def test_bucketed_pack_kv_cache_budget_under_compile_decode() -> None:
+    """Verify 512-token bucketing in bucket_cache_len, kv_batch_bytes, and _pack()."""
+    from llm_looping.eval.looped_backend import bucket_cache_len
+
+    assert bucket_cache_len(1, 4096) == 512
+    assert bucket_cache_len(512, 4096) == 512
+    assert bucket_cache_len(513, 4096) == 1024
+    assert bucket_cache_len(3555, 4096) == 3584
+    assert bucket_cache_len(3585, 4096) == 4096
+    assert bucket_cache_len(4096, 4096) == 4096
+    assert bucket_cache_len(12, 16) == 16  # clamped to small max_context_tokens
+    assert bucket_cache_len(4500, 4096) == 4500  # never truncates below physical length
+
+    # Unbucketed vs 512-bucketed bytes on L4 1B geometry (2600 + 1024 = 3624 -> bucket 4096)
+    per_k1 = 2 * 16 * 128 * 2 * (8 + 8 * 1)
+    assert kv_batch_bytes([2600] * 23, 4096, 1024, per_k1) <= 11 * 2**30
+    assert kv_batch_bytes([2600] * 23, 4096, 1024, per_k1, bucket_size=512) > 11 * 2**30
+    assert kv_batch_bytes([2600] * 20, 4096, 1024, per_k1, bucket_size=512) <= 11 * 2**30
+
+    _, model = _make_tiny_olmo2(seed=53)
+    # Tiny model: 8 layers (k=1), 4 heads, head_dim=8, fp32 (4 B) -> 2048 B/token.
+    # prompt_len=4, max_new=4: physical=8 (16 KiB/item); bucketed to context=64 (128 KiB/item).
+    # Budget = 256 KiB -> unbucketed packs all 4, bucketed packs strictly 2.
+    budget_gib = (2 * 64 * 2048) / 2**30
+    eager_backend = LoopedPyTorchBackend(
+        model=model,
+        tokenizer=_FakeTokenTokenizer(),
+        batch_size=4,
+        max_context_tokens=64,
+        max_kv_cache_gb=budget_gib,
+        compile_decode=False,
+    )
+    compiled_backend = LoopedPyTorchBackend(
+        model=model,
+        tokenizer=_FakeTokenTokenizer(),
+        batch_size=4,
+        max_context_tokens=64,
+        max_kv_cache_gb=budget_gib,
+        compile_decode=True,
+    )
+    assert eager_backend._pack(model, [4, 4, 4, 4], 4) == 4
+    assert compiled_backend._pack(model, [4, 4, 4, 4], 4) == 2
+
+
+def test_tail_window_stop_detection_differential_synthetic_and_olmo2() -> None:
+    """Differential test: tail-window incremental stop matches full-prefix check at every step."""
+    from transformers import AutoTokenizer
+
+    from llm_looping.data.prompts import STOP_SEQUENCES
+    from llm_looping.eval.looped_backend import check_incremental_stop
+
+    class _CountingDecoder:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.eos_token_id = getattr(inner, "eos_token_id", 1)
+            self.pad_token_id = getattr(inner, "pad_token_id", 0)
+            self.total_tokens_decoded = 0
+
+        def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+            return list(self._inner.encode(text, add_special_tokens=add_special_tokens))
+
+        def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
+            self.total_tokens_decoded += len(token_ids)
+            return str(self._inner.decode(token_ids, skip_special_tokens=skip_special_tokens))
+
+    def _assert_stepwise_equivalence(
+        tok: Any,
+        token_ids: Sequence[int],
+        *,
+        stop_sequences: Sequence[str],
+        stop_on_final_answer_newline: bool,
+    ) -> None:
+        for end in range(1, len(token_ids) + 1):
+            prefix = token_ids[:end]
+            full_text = str(tok.decode(prefix, skip_special_tokens=True))
+            ref_trig, ref_clip = check_stop_condition(
+                full_text,
+                stop_sequences=stop_sequences,
+                stop_on_final_answer_newline=stop_on_final_answer_newline,
+            )
+            inc_trig, inc_clip = check_incremental_stop(
+                prefix,
+                tok,
+                stop_sequences=stop_sequences,
+                stop_on_final_answer_newline=stop_on_final_answer_newline,
+            )
+            assert inc_trig is ref_trig, f"step={end} trigger mismatch ({inc_trig} vs {ref_trig})"
+            if ref_trig:
+                assert inc_clip == ref_clip
+                break
+
+    # 1. Synthetic multi-token stop split, long prefix, and O(window) decode work check
+    split_tok = _FakeTokenTokenizer(
+        token_overrides={
+            50: "\n",
+            51: "Quest",
+            52: "ion",
+            53: ":",
+            54: "---",
+            55: " Final Answer: proved\n",
+            56: " \u2603\U0001f680",  # multi-byte UTF-8 symbols
+        }
+    )
+    counting_tok = _CountingDecoder(split_tok)
+    long_seq = [10 + (i % 20) for i in range(60)] + [56, 50, 50, 51, 52, 53, 15]
+    _assert_stepwise_equivalence(
+        counting_tok,
+        long_seq,
+        stop_sequences=STOP_SEQUENCES,
+        stop_on_final_answer_newline=False,
+    )
+    # Also verify total tokens decoded across a 100-token non-stopping stream is strictly < O(T^2)
+    counting_no_stop = _CountingDecoder(split_tok)
+    no_stop_seq = [10 + (i % 20) for i in range(100)]
+    for end in range(1, len(no_stop_seq) + 1):
+        trig, _ = check_incremental_stop(
+            no_stop_seq[:end],
+            counting_no_stop,
+            stop_sequences=STOP_SEQUENCES,
+            stop_on_final_answer_newline=False,
+        )
+        assert trig is False
+    # Full O(T^2) decode would decode 100*101/2 = 5,050 tokens; tail window (32) decodes ~2,704
+    assert counting_no_stop.total_tokens_decoded < 3000
+
+    # stop_on_final_answer_newline=True remains 100% exact across long prefixes
+    fa_seq = [10 + (i % 20) for i in range(50)] + [55, 12]
+    _assert_stepwise_equivalence(
+        split_tok,
+        fa_seq,
+        stop_sequences=STOP_SEQUENCES,
+        stop_on_final_answer_newline=True,
+    )
+
+    # 2. Real cached OLMo-2-0425-1B tokenizer (synthetic edge cases + parity parquet outputs)
+    real_tok: Any | None = None
+    try:
+        real_tok = AutoTokenizer.from_pretrained("allenai/OLMo-2-0425-1B", local_files_only=True)
+    except OSError:
+        real_tok = None
+
+    if real_tok is not None:
+        # Synthetic OLMo-2 BPE edge cases: multi-byte UTF-8 straddling window, split newlines,
+        # long custom stop strings, and multi-token stop sequences.
+        synthetic_texts = [
+            " ".join(f"step{i}" for i in range(45)) + "\n\nQuestion: What is 2+2?",
+            " ".join(f"word{i}" for i in range(30))
+            + " café 🚀 日本語 résumé "
+            + "x " * 15
+            + "\n\n---\nnext",
+            " ".join(f"item{i}" for i in range(38)) + "\n\nQuestion:\nFinal Answer: yes",
+            " ".join(f"line{i}" for i in range(40)) + "\n--- not a stop yet\n\n---\ntrailing",
+        ]
+        for text in synthetic_texts:
+            ids = list(real_tok.encode(text, add_special_tokens=False))
+            assert len(ids) > 35
+            _assert_stepwise_equivalence(
+                real_tok,
+                ids,
+                stop_sequences=STOP_SEQUENCES,
+                stop_on_final_answer_newline=False,
+            )
+
+        # Sample real generated outputs from artifacts/stage5_parity/m2_vllm_matched_1024.parquet
+        parity_parquet = (
+            Path(__file__).resolve().parents[1]
+            / "artifacts"
+            / "stage5_parity"
+            / "m2_vllm_matched_1024.parquet"
+        )
+        if parity_parquet.exists():
+            parity_df = pl.read_parquet(parity_parquet)
+            long_samples = (
+                parity_df.filter(pl.col("gen_tokens") >= 48)
+                .sort(["benchmark", "item_id"])
+                .group_by("benchmark", maintain_order=True)
+                .head(4)["pred_raw"]
+                .to_list()
+            )
+            assert len(long_samples) >= 4
+            for idx, raw_text in enumerate(long_samples):
+                suffix = STOP_SEQUENCES[idx % len(STOP_SEQUENCES)] + " extra"
+                ids = list(real_tok.encode(str(raw_text) + suffix, add_special_tokens=False))
+                # Cap prefix length to keep CPU differential test fast while still > 32 tail window
+                if len(ids) > 120:
+                    ids = ids[-120:]
+                _assert_stepwise_equivalence(
+                    real_tok,
+                    ids,
+                    stop_sequences=STOP_SEQUENCES,
+                    stop_on_final_answer_newline=False,
+                )
+
+
+def test_compile_decode_fallbacks_provenance_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify CPU & CUDA compile fallbacks, provenance audit metadata, and CLI flags."""
+    import inspect
+
+    from llm_looping.cli import check_hf_parity, eval_looped
+
+    # 1. Defaults are opt-in (False) everywhere
+    assert (
+        inspect.signature(LoopedPyTorchBackend.__init__).parameters["compile_decode"].default
+        is False
+    )
+    assert inspect.signature(run_stage5_looped_eval).parameters["compile_decode"].default is False
+    assert inspect.signature(eval_looped).parameters["compile_decode"].default is False
+    assert inspect.signature(check_hf_parity).parameters["compile_decode"].default is False
+
+    _, model = _make_tiny_olmo2(seed=61, nonzero_stabilizers=True)
+    tok = _FakeTokenTokenizer()
+    prompts = ["3 5 7", "4 6", "8 10 12 14", "5 9 13", "7 11"]
+
+    ref_outs = LoopedPyTorchBackend(
+        loop_k=2, batch_size=2, model=model, tokenizer=tok, compile_decode=False
+    ).generate(prompts, max_new_tokens=6)
+
+    # 2. compile_decode=True on CPU warns once and matches eager outputs cleanly
+    cpu_compiled = LoopedPyTorchBackend(
+        loop_k=2, batch_size=2, model=model, tokenizer=tok, compile_decode=True
+    )
+    cpu_outs = cpu_compiled.generate(prompts, max_new_tokens=6)
+    err_cpu = capsys.readouterr().err
+    assert "requires CUDA" in err_cpu
+    assert cpu_outs == ref_outs
+
+    # 3. Simulated CUDA compiled path: full batches (bsz=2) compile once, odd remainder runs eager
+    compile_calls = 0
+
+    def _counting_backend(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> object:
+        del example_inputs
+        nonlocal compile_calls
+        compile_calls += 1
+        return gm.forward
+
+    real_compile = torch.compile
+    monkeypatch.setattr(
+        torch,
+        "compile",
+        lambda fn, **_kw: real_compile(fn, backend=_counting_backend, fullgraph=True),
+    )
+    sim_cuda = LoopedPyTorchBackend(
+        loop_k=2, batch_size=2, model=model, tokenizer=tok, compile_decode=True
+    )
+    monkeypatch.setattr(sim_cuda, "_can_use_compiled_decode", lambda: True)
+    sim_outs = sim_cuda.generate(prompts, max_new_tokens=6)
+    assert sim_outs == ref_outs
+    assert compile_calls == 1  # Compiled once for bsz=2, odd remainder (bsz=1) ran eagerly!
+    sim_cuda.close()
+    assert not sim_cuda._compiled_decode_steps
+
+    # 4. Simulated CUDA compile runtime failure falls back to eager static-KV without crashing
+    def _boom_compile(fn: Any, **_kw: Any) -> Any:
+        def _bad_step(*_a: Any, **_k: Any) -> torch.Tensor:
+            raise RuntimeError("simulated inductor compile failure")
+
+        del fn
+        return _bad_step
+
+    monkeypatch.setattr(torch, "compile", _boom_compile)
+    fail_backend = LoopedPyTorchBackend(
+        loop_k=2, batch_size=2, model=model, tokenizer=tok, compile_decode=True
+    )
+    monkeypatch.setattr(fail_backend, "_can_use_compiled_decode", lambda: True)
+    fallback_outs = fail_backend.generate(prompts, max_new_tokens=6)
+    err_fail = capsys.readouterr().err
+    assert "compile_decode failed" in err_fail
+    assert fail_backend._compile_failed is True
+    assert fallback_outs == ref_outs
+
+    # 5. Provenance records static_kv_cache and compile_decode in session env (not hard compat)
+    cand = _write_mixed_candidates(tmp_path / "cand.parquet")
+    shard = tmp_path / "m2__0shot__seed42__k1.parquet"
+    b1 = _CountingFakeBackend()
+    run_stage5_looped_eval(
+        candidates_parquet=cand,
+        output_parquet=shard,
+        checkpoint_path="/ckpt/m2",
+        model_id="m2",
+        prompt_mode="0shot",
+        wave_size=2,
+        compile_decode=False,
+        benchmarks=["boardgameqa"],
+        backend=b1,
+    )
+    prov1 = json.loads(stage5_provenance_path(shard).read_text(encoding="utf-8"))
+    assert "static_kv_cache" not in prov1["compatibility"]
+    assert "compile_decode" not in prov1["compatibility"]
+    assert prov1["sessions"][-1]["environment"]["static_kv_cache"] is True
+    assert prov1["sessions"][-1]["environment"]["compile_decode"] is False
+
+    # Resuming the same shard with compile_decode=True succeeds seamlessly (audit-only env diff)
+    b2 = _CountingFakeBackend()
+    df_resumed = run_stage5_looped_eval(
+        candidates_parquet=cand,
+        output_parquet=shard,
+        checkpoint_path="/ckpt/m2",
+        model_id="m2",
+        prompt_mode="0shot",
+        wave_size=2,
+        compile_decode=True,
+        backend=b2,
+    )
+    assert df_resumed.height == 4
+    assert b2.calls == 2  # Only the 2 remaining non-boardgameqa items generated
+    prov2 = json.loads(stage5_provenance_path(shard).read_text(encoding="utf-8"))
+    assert prov2["sessions"][-1]["environment"]["compile_decode"] is True
+
+    # 6. CLI exposes --compile-decode / --no-compile-decode on eval-looped and check-hf-parity
+    runner = CliRunner()
+    for subcmd in ("eval-looped", "check-hf-parity"):
+        help_res = runner.invoke(
+            app,
+            [subcmd, "--help"],
+            env={"COLUMNS": "200", "NO_COLOR": "1"},
+        )
+        assert help_res.exit_code == 0, help_res.output
+        assert "--compile-decode" in help_res.output
+        assert "--no-compile-decode" in help_res.output
