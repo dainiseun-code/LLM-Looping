@@ -438,3 +438,196 @@ def test_plot_curves_average_only_seeds_present_at_every_k() -> None:
     # A single-k anchor keeps every seed it has.
     assert agg[("m3", 1)]["n_seeds"] == 2
     assert agg[("m3", 1)]["near_ood_acc"] == pytest.approx(0.42)
+
+
+def test_parse_mcq_choices_and_failure_classification() -> None:
+    """Verify A-G choice extraction, exact/fuzzy/body recovery, and SFT abstention buckets."""
+    q_body = (
+        "Which item is third?\nOptions:\n"
+        "(A) trees\n(B) 4 times\n(C) True\n(D) mechanical heat\n(G) seventh item\n"
+        "(H) out of range"
+    )
+    choices = analyze_evals.parse_mcq_choices(q_body, valid_choices="A,B,C,D,G")
+    assert set(choices) == {"A", "B", "C", "D", "G"}
+    assert choices["A"] == "trees"
+    assert choices["G"] == "seventh item"
+
+    # Exact option text match wins even when option text is literally "True"
+    assert analyze_evals.classify_parse_failure(
+        "Reasoning...\nFinal Answer: trees", gen_tokens=50, choices=choices
+    ) == ("exact_option_text", "A")
+    assert analyze_evals.classify_parse_failure(
+        "Reasoning...\nFinal Answer: True", gen_tokens=50, choices=choices
+    ) == ("exact_option_text", "C")
+
+    # Genuine SFT abstention / domain leakage
+    assert analyze_evals.classify_parse_failure(
+        "No info.\nFinal Answer: unknown", gen_tokens=80, choices=choices
+    ) == ("sft_abstention_leak", None)
+    assert analyze_evals.classify_parse_failure(
+        "Cannot tell.\nFinal Answer: not possible", gen_tokens=80, choices={}
+    ) == ("sft_abstention_leak", None)
+
+    # Fuzzy unique substring match vs ambiguous substring
+    assert analyze_evals.classify_parse_failure(
+        "It increases.\nFinal Answer: 4", gen_tokens=80, choices=choices
+    ) == ("fuzzy_option_text", "B")
+    ambig_choices = {"A": "chemical mechanical heat", "B": "mechanical heat chemical"}
+    assert analyze_evals.classify_parse_failure(
+        "Energy.\nFinal Answer: Mechanical", gen_tokens=80, choices=ambig_choices
+    ) == ("other_unparseable", None)
+
+    # Body-letter fallback when Final Answer tail is unparseable
+    assert analyze_evals.classify_parse_failure(
+        "The correct answer is (B).\nFinal Answer: Energy transfer",
+        gen_tokens=80,
+        choices=ambig_choices,
+    ) == ("body_letter_fallback", "B")
+
+    # Truncation vs missing delimiter
+    assert analyze_evals.classify_parse_failure(
+        "Still reasoning without delimiter", gen_tokens=1024, choices=choices
+    ) == ("truncated_no_final", None)
+    assert analyze_evals.classify_parse_failure(
+        "Stopped early without delimiter", gen_tokens=120, choices=choices
+    ) == ("no_final_delim", None)
+
+
+def test_parse_failure_sensitivity_preserves_primary_and_computes_offline_contrasts(
+    tmp_path: Path,
+) -> None:
+    """Offline option-text sensitivity never alters primary IUT and computes exact contrasts."""
+    df = _build_synthetic_eval_df(n_per_bench=20, m5_s137_k3_boost=4, m4_s42_k3_boost=0)
+
+    # Build candidates table with MCQ options for arc_challenge & mmlu
+    cand_rows: list[dict[str, str]] = []
+    for item_id, bench in (
+        df.select(["item_id", "benchmark"]).unique().sort(["benchmark", "item_id"]).iter_rows()
+    ):
+        if bench in ("arc_challenge", "mmlu"):
+            body = (
+                "Question?\nOptions:\n"
+                "(A) alpha choice\n(B) beta 4 times\n(C) gamma trees\n(D) delta rock\n"
+            )
+            vc = "A,B,C,D"
+        else:
+            body = "Non-MCQ question?"
+            vc = ""
+        cand_rows.append({"item_id": item_id, "question_body": body, "valid_choices": vc})
+    cand_df = pl.DataFrame(cand_rows)
+
+    # Inject 4 distinct parse failures into M3 Seed 42 on arc_challenge (rows 15..18, all wrong)
+    # y_true cycles A, B, C, D by idx % 4: idx 16 -> A, idx 17 -> B, idx 18 -> C, idx 19 -> D
+    opt_by_letter = {
+        "A": "alpha choice",
+        "B": "beta 4 times",
+        "C": "gamma trees",
+        "D": "delta rock",
+    }
+
+    def _patch_row(r: dict[str, object]) -> dict[str, object]:
+        if (
+            r["benchmark"] == "arc_challenge"
+            and r["model_id"] == "m3"
+            and r["seed"] == 42
+            and r["loop_k"] == 1
+        ):
+            iid = str(r["item_id"])
+            if iid == "arc_challenge_0016":  # exact option text -> correct (A)
+                r = {
+                    **r,
+                    "pred_raw": f"Step 1.\nFinal Answer: {opt_by_letter['A']}",
+                    "pred_extracted": "",
+                    "is_correct": 0,
+                }
+            elif iid == "arc_challenge_0017":  # fuzzy option text -> correct (B)
+                r = {
+                    **r,
+                    "pred_raw": "Step 1.\nFinal Answer: 4 times",
+                    "pred_extracted": "",
+                    "is_correct": 0,
+                }
+            elif iid == "arc_challenge_0018":  # body letter fallback -> correct (C)
+                r = {
+                    **r,
+                    "pred_raw": "The correct answer is (C).\nFinal Answer: something weird",
+                    "pred_extracted": "",
+                    "is_correct": 0,
+                }
+            elif iid == "arc_challenge_0019":  # SFT abstention leak -> unrecoverable
+                r = {
+                    **r,
+                    "pred_raw": "Not enough info.\nFinal Answer: unknown",
+                    "pred_extracted": "",
+                    "is_correct": 0,
+                }
+        return r
+
+    patched_df = pl.DataFrame([_patch_row(r) for r in df.iter_rows(named=True)], schema=df.schema)
+
+    rep_no_cand = analyze_evals.analyze_eval_predictions(
+        patched_df, n_resamples=300, bootstrap_seed=42
+    )
+    rep_with_cand = analyze_evals.analyze_eval_predictions(
+        patched_df, candidates_df=cand_df, n_resamples=300, bootstrap_seed=42
+    )
+
+    # Primary pre-registered endpoint is bit-for-bit identical
+    assert rep_with_cand["primary_near_ood"] == rep_no_cand["primary_near_ood"]
+    assert rep_no_cand["parse_failure_sensitivity"]["option_text_matching_enabled"] is False
+    sens = rep_with_cand["parse_failure_sensitivity"]
+    assert sens["option_text_matching_enabled"] is True
+
+    m3_arc = next(
+        r
+        for r in sens["by_benchmark_run"]
+        if r["benchmark"] == "arc_challenge"
+        and r["model_id"] == "m3"
+        and r["seed"] == 42
+        and r["loop_k"] == 1
+    )
+    assert m3_arc["parse_fail_count"] == 4
+    assert m3_arc["buckets"]["exact_option_text"] == 1
+    assert m3_arc["buckets"]["fuzzy_option_text"] == 1
+    assert m3_arc["buckets"]["body_letter_fallback"] == 1
+    assert m3_arc["buckets"]["sft_abstention_leak"] == 1
+    assert m3_arc["recovered_correct"] == {
+        "exact_option_text": 1,
+        "fuzzy_option_text": 1,
+        "body_letter_fallback": 1,
+    }
+    assert m3_arc["option_text_exact_acc"] == pytest.approx(m3_arc["strict_acc"] + 1 / 20)
+    assert m3_arc["option_text_all_acc"] == pytest.approx(m3_arc["strict_acc"] + 3 / 20)
+
+    # Secondary Near-OOD Gate 1 shifts downward as M3 recovers 1 (exact) / 3 (all) ARC-C items
+    strict_g1 = rep_with_cand["primary_near_ood"]["gate1_m5_k3_minus_m3"]["point_pp"]
+    exact_g1 = sens["near_ood_option_text_exact"]["gate1_m5_k3_minus_m3"]["point_pp"]
+    all_g1 = sens["near_ood_option_text_all"]["gate1_m5_k3_minus_m3"]["point_pp"]
+    assert all_g1 < exact_g1 < strict_g1
+
+    # End-to-end CLI with --candidates-parquet renders both secondary Markdown sections
+    pred_path = tmp_path / "eval_predictions.parquet"
+    cand_path = tmp_path / "candidates.parquet"
+    out_json = tmp_path / "summary.json"
+    out_md = tmp_path / "summary.md"
+    patched_df.write_parquet(pred_path)
+    cand_df.write_parquet(cand_path)
+    rc = analyze_evals.main(
+        [
+            "--predictions",
+            str(pred_path),
+            "--candidates-parquet",
+            str(cand_path),
+            "--output-json",
+            str(out_json),
+            "--output-markdown",
+            str(out_md),
+            "--no-evalscope",
+            "--resamples",
+            "300",
+        ]
+    )
+    assert rc == 0
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "Secondary Offline Sensitivity — Option-Text-Resolved Near-OOD" in md_text
+    assert "Parse-Failure Mode Decomposition (Secondary Diagnostic)" in md_text

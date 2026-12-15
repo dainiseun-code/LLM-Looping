@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -40,6 +41,7 @@ from llm_looping.config import (
     FAR_OOD_BENCHMARKS,
     IN_DOMAIN_BENCHMARKS,
     M1_TEACHER_ID,
+    MAX_NEW_TOKENS,
     NEAR_OOD_BENCHMARKS,
     OLMO2_ARCH_GEOMETRY,
     REF_7B_ID,
@@ -56,6 +58,32 @@ from llm_looping.data.cot_gen import atomic_write_json
 from llm_looping.eval.runner import filter_locked_stage5_candidates
 
 _PARSE_FAIL_LABEL = "__PARSE_FAIL__"
+_FINAL_ANSWER_LINE_RE = re.compile(r"Final\s+Answer\s*:\s*([^\n]+)", re.IGNORECASE)
+_MCQ_CHOICE_LINE_RE = re.compile(r"^\s*\(?([A-G])[\)\.:]\s*(.+?)\s*$", re.MULTILINE)
+_BODY_LETTER_FALLBACK_RE = re.compile(
+    r"(?:correct\s+answer|best\s+answer|answer)\s+is\s+\(?([A-G])\)?\b"
+)
+_SFT_ABSTENTION_LEAK_RE = re.compile(
+    r"\b("
+    r"unknown|not\s+possible|cannot\s+be\s+determined|cannot\s+determine|"
+    r"not\s+enough\s+information|insufficient|proved|disproved|entailed|refuted|"
+    r"none\s+of\s+the|not\s+directly\s+applicable|no\s+conclusion|not\s+supported|"
+    r"not\s+certain|unanswerable|unsolvable|unproven|not\s+determined|not\s+applicable|"
+    r"true|false|yes|no"
+    r")\b",
+    re.IGNORECASE,
+)
+_CHOICE_PREFIX_RE = re.compile(r"^[\(\[]?[a-g][\)\]\.:]?\s+")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9\.\-\s]+")
+_FAILURE_BUCKET_KEYS: tuple[str, ...] = (
+    "truncated_no_final",
+    "no_final_delim",
+    "sft_abstention_leak",
+    "exact_option_text",
+    "fuzzy_option_text",
+    "body_letter_fallback",
+    "other_unparseable",
+)
 
 
 def _infer_arch_key(model_id: str) -> str:
@@ -854,9 +882,271 @@ def _summarize_boardgameqa_by_depth(df: pl.DataFrame) -> list[dict[str, Any]]:
     ]
 
 
+def _normalize_option_text(text: str) -> str:
+    """Normalize MCQ option text or a Final Answer tail for deterministic matching."""
+    cleaned = text.strip().lower()
+    cleaned = _CHOICE_PREFIX_RE.sub("", cleaned)
+    cleaned = _NON_ALNUM_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def parse_mcq_choices(question_body: str, valid_choices: str = "") -> dict[str, str]:
+    """Extract `{letter: choice_text}` pairs from a frozen candidate `question_body`."""
+    allowed = {c.strip().upper() for c in valid_choices.split(",") if c.strip()}
+    choices: dict[str, str] = {}
+    for match in _MCQ_CHOICE_LINE_RE.finditer(question_body or ""):
+        letter = match.group(1).upper()
+        if allowed and letter not in allowed:
+            continue
+        choices[letter] = match.group(2).strip()
+    return choices
+
+
+def _normalize_choice_label(label: str) -> str:
+    """Normalize MCQ ground-truth labels such as `(A)` or `A` to bare uppercase letters."""
+    return label.strip().strip("()").strip().upper()
+
+
+def classify_parse_failure(
+    pred_raw: str,
+    *,
+    gen_tokens: int,
+    choices: Mapping[str, str],
+    max_new_tokens: int = MAX_NEW_TOKENS,
+) -> tuple[str, str | None]:
+    """Categorize a strict-parser failure and optionally recover an unambiguous MCQ letter."""
+    matches = _FINAL_ANSWER_LINE_RE.findall(pred_raw or "")
+    if not matches:
+        return ("truncated_no_final" if gen_tokens >= max_new_tokens else "no_final_delim"), None
+
+    final_tail = matches[-1].strip()
+    norm_tail = _normalize_option_text(final_tail)
+
+    if choices and norm_tail:
+        exact_hits = [
+            letter for letter, text in choices.items() if _normalize_option_text(text) == norm_tail
+        ]
+        if len(exact_hits) == 1:
+            return "exact_option_text", exact_hits[0]
+
+    if _SFT_ABSTENTION_LEAK_RE.search(final_tail):
+        return "sft_abstention_leak", None
+
+    if choices and norm_tail:
+        if len(norm_tail) >= 2:
+            fuzzy_hits = [
+                letter
+                for letter, text in choices.items()
+                if (norm_opt := _normalize_option_text(text))
+                and (norm_tail in norm_opt or (len(norm_opt) >= 2 and norm_opt in norm_tail))
+            ]
+        elif norm_tail.isdigit():
+            digit_re = re.compile(rf"\b{re.escape(norm_tail)}\b")
+            fuzzy_hits = [
+                letter
+                for letter, text in choices.items()
+                if digit_re.search(_normalize_option_text(text))
+            ]
+        else:
+            fuzzy_hits = []
+        if len(fuzzy_hits) == 1:
+            return "fuzzy_option_text", fuzzy_hits[0]
+
+    if choices:
+        body_hits = [
+            letter.upper()
+            for letter in _BODY_LETTER_FALLBACK_RE.findall(pred_raw or "")
+            if letter.upper() in choices
+        ]
+        if body_hits:
+            return "body_letter_fallback", body_hits[-1]
+
+    return "other_unparseable", None
+
+
+def _build_choice_lookup(candidates_df: pl.DataFrame) -> dict[str, dict[str, str]]:
+    """Build `{item_id: {letter: option_text}}` lookup from frozen candidate items."""
+    required = {"item_id", "question_body"}
+    missing = required - set(candidates_df.columns)
+    if missing:
+        raise ValueError(f"candidates_df is missing required column(s): {sorted(missing)}")
+    has_valid = "valid_choices" in candidates_df.columns
+    cols = ["item_id", "question_body"] + (["valid_choices"] if has_valid else [])
+    lookup: dict[str, dict[str, str]] = {}
+    for row in candidates_df.select(cols).unique(subset=["item_id"]).iter_rows(named=True):
+        valid_str = str(row["valid_choices"] or "") if has_valid else ""
+        choices = parse_mcq_choices(str(row["question_body"] or ""), valid_choices=valid_str)
+        if choices:
+            lookup[str(row["item_id"])] = choices
+    return lookup
+
+
+def analyze_parse_failure_sensitivity(
+    df: pl.DataFrame,
+    *,
+    candidates_df: pl.DataFrame | None = None,
+    m2_id: str = "m2",
+    m3_id: str = "m3",
+    m4_id: str = "m4",
+    m5_id: str = "m5",
+    n_resamples: int = STAGE6_BOOTSTRAP_RESAMPLES,
+    bootstrap_seed: int = STAGE6_BOOTSTRAP_SEED,
+    alpha: float = STAGE6_CI_ALPHA,
+    max_new_tokens: int = MAX_NEW_TOKENS,
+) -> dict[str, Any]:
+    """Decompose strict parse failures and run offline option-text-resolved sensitivity analysis.
+
+    This is strictly a secondary diagnostic over saved `pred_raw` outputs; primary pre-registered
+    strict-parser endpoints remain untouched.
+    """
+    choice_lookup = _build_choice_lookup(candidates_df) if candidates_df is not None else {}
+    option_matching_enabled = candidates_df is not None
+
+    exact_correct_col: list[int] = []
+    all_correct_col: list[int] = []
+    agg_map: dict[tuple[str, str, int, str, int], dict[str, int]] = {}
+
+    cols = [
+        "item_id",
+        "benchmark",
+        "model_id",
+        "seed",
+        "prompt_mode",
+        "loop_k",
+        "y_true",
+        "pred_raw",
+        "pred_extracted",
+        "is_correct",
+        "gen_tokens",
+    ]
+    for row in df.select(cols).iter_rows(named=True):
+        key = (
+            str(row["benchmark"]),
+            str(row["model_id"]),
+            int(row["seed"]),
+            str(row["prompt_mode"]),
+            int(row["loop_k"]),
+        )
+        stats = agg_map.get(key)
+        if stats is None:
+            stats = {
+                "n": 0,
+                "strict_correct": 0,
+                "parse_fail_count": 0,
+                "exact_option_text_correct": 0,
+                "fuzzy_option_text_correct": 0,
+                "body_letter_fallback_correct": 0,
+                **{bucket: 0 for bucket in _FAILURE_BUCKET_KEYS},
+            }
+            agg_map[key] = stats
+
+        stats["n"] += 1
+        strict_right = int(bool(row["is_correct"]))
+        stats["strict_correct"] += strict_right
+        pred_ext = "" if row["pred_extracted"] is None else str(row["pred_extracted"]).strip()
+        if pred_ext:
+            exact_correct_col.append(strict_right)
+            all_correct_col.append(strict_right)
+            continue
+
+        stats["parse_fail_count"] += 1
+        choices = choice_lookup.get(str(row["item_id"]), {})
+        category, recovered_letter = classify_parse_failure(
+            str(row["pred_raw"] or ""),
+            gen_tokens=int(row["gen_tokens"] or 0),
+            choices=choices,
+            max_new_tokens=max_new_tokens,
+        )
+        stats[category] += 1
+        recovered_right = (
+            1
+            if (
+                recovered_letter is not None
+                and recovered_letter == _normalize_choice_label(str(row["y_true"] or ""))
+            )
+            else 0
+        )
+        if category == "exact_option_text":
+            stats["exact_option_text_correct"] += recovered_right
+            exact_correct_col.append(recovered_right)
+            all_correct_col.append(recovered_right)
+        elif category in ("fuzzy_option_text", "body_letter_fallback"):
+            stats[f"{category}_correct"] += recovered_right
+            exact_correct_col.append(0)
+            all_correct_col.append(recovered_right)
+        else:
+            exact_correct_col.append(0)
+            all_correct_col.append(0)
+
+    by_benchmark_run: list[dict[str, Any]] = []
+    for key in sorted(agg_map):
+        benchmark, model_id, seed, prompt_mode, loop_k = key
+        s = agg_map[key]
+        n = s["n"]
+        parsed_n = n - s["parse_fail_count"]
+        exact_total = s["strict_correct"] + s["exact_option_text_correct"]
+        all_total = exact_total + s["fuzzy_option_text_correct"] + s["body_letter_fallback_correct"]
+        by_benchmark_run.append(
+            {
+                "benchmark": benchmark,
+                "model_id": model_id,
+                "seed": seed,
+                "prompt_mode": prompt_mode,
+                "loop_k": loop_k,
+                "n": n,
+                "strict_acc": s["strict_correct"] / n,
+                "parse_fail_count": s["parse_fail_count"],
+                "parse_fail_rate": s["parse_fail_count"] / n,
+                "acc_given_parsed": (s["strict_correct"] / parsed_n) if parsed_n > 0 else None,
+                "option_text_exact_acc": exact_total / n,
+                "option_text_all_acc": all_total / n,
+                "buckets": {bucket: s[bucket] for bucket in _FAILURE_BUCKET_KEYS},
+                "recovered_correct": {
+                    "exact_option_text": s["exact_option_text_correct"],
+                    "fuzzy_option_text": s["fuzzy_option_text_correct"],
+                    "body_letter_fallback": s["body_letter_fallback_correct"],
+                },
+            }
+        )
+
+    result: dict[str, Any] = {
+        "option_text_matching_enabled": option_matching_enabled,
+        "by_benchmark_run": by_benchmark_run,
+    }
+    if option_matching_enabled:
+        exact_df = df.with_columns(pl.Series("is_correct", exact_correct_col, dtype=pl.Int64()))
+        all_df = df.with_columns(pl.Series("is_correct", all_correct_col, dtype=pl.Int64()))
+        result["near_ood_option_text_exact"] = _evaluate_endpoint_contrasts(
+            exact_df,
+            benchmarks=NEAR_OOD_BENCHMARKS,
+            m2_id=m2_id,
+            m3_id=m3_id,
+            m4_id=m4_id,
+            m5_id=m5_id,
+            n_resamples=n_resamples,
+            bootstrap_seed=bootstrap_seed,
+            alpha=alpha,
+            sesoi_pp=STAGE6_SESOI_PP,
+        )
+        result["near_ood_option_text_all"] = _evaluate_endpoint_contrasts(
+            all_df,
+            benchmarks=NEAR_OOD_BENCHMARKS,
+            m2_id=m2_id,
+            m3_id=m3_id,
+            m4_id=m4_id,
+            m5_id=m5_id,
+            n_resamples=n_resamples,
+            bootstrap_seed=bootstrap_seed,
+            alpha=alpha,
+            sesoi_pp=STAGE6_SESOI_PP,
+        )
+    return result
+
+
 def analyze_eval_predictions(
     predictions_df: pl.DataFrame,
     *,
+    candidates_df: pl.DataFrame | None = None,
     locked_only: bool = True,
     m2_id: str = "m2",
     m3_id: str = "m3",
@@ -925,6 +1215,18 @@ def analyze_eval_predictions(
         alpha=alpha,
     )
 
+    sensitivity = analyze_parse_failure_sensitivity(
+        df,
+        candidates_df=candidates_df,
+        m2_id=eff_m2_id,
+        m3_id=m3_id,
+        m4_id=m4_id,
+        m5_id=m5_id,
+        n_resamples=n_resamples,
+        bootstrap_seed=bootstrap_seed,
+        alpha=alpha,
+    )
+
     return {
         "locked_only": locked_only,
         "total_rows": df.height,
@@ -935,6 +1237,7 @@ def analyze_eval_predictions(
         "control_mmlu": control,
         "leaderboard": _summarize_leaderboard(df),
         "boardgameqa_by_depth": _summarize_boardgameqa_by_depth(df),
+        "parse_failure_sensitivity": sensitivity,
     }
 
 
@@ -1243,6 +1546,90 @@ def _format_summary_markdown(report: Mapping[str, Any]) -> str:
             f"{_pct(row['far_ood_acc'])} | {_pct(row['control_acc'])} |"
         )
     lines.append("")
+
+    sens = report.get("parse_failure_sensitivity")
+    if isinstance(sens, dict):
+        exact_near = sens.get("near_ood_option_text_exact")
+        all_near = sens.get("near_ood_option_text_all")
+        if isinstance(exact_near, dict) and isinstance(all_near, dict):
+            lines.append(
+                "## Secondary Offline Sensitivity — Option-Text-Resolved Near-OOD (Non-Primary)"
+            )
+            lines.append(
+                "| Contrast | Strict (Primary) | +Exact Option Text | +All Recovered (Opt + Body) |"
+            )
+            lines.append("| :--- | :---: | :---: | :---: |")
+
+            def _fmt_ci(block: Mapping[str, Any] | None) -> str:
+                if not isinstance(block, Mapping) or "point_pp" not in block:
+                    return "—"
+                return (
+                    f"`{block['point_pp']:+.2f}` pp "
+                    f"(`[{block['ci_low_pp']:+.2f}, {block['ci_high_pp']:+.2f}]`)"
+                )
+
+            contrast_specs: list[tuple[str, tuple[str, ...]]] = [
+                ("Gate 1 (`M5(3) - M3`)", ("gate1_m5_k3_minus_m3",)),
+                ("Gate 2 (`[M5(3)-M5(1)] - [M4(3)-M4(1)]`)", ("gate2_loop_scaling_contrast",)),
+                (
+                    "↳ `M5(3) - M5(1)` (0-shot)",
+                    ("gate2_loop_scaling_contrast", "m5_k3_minus_m5_k1"),
+                ),
+                (
+                    "↳ `M4(3) - M4(1)` (3-shot)",
+                    ("gate2_loop_scaling_contrast", "m4_k3_minus_m4_k1_3shot"),
+                ),
+                ("Draft Penalty (`M5(1) - M3`)", ("companion_m5_k1_minus_m3_draft_penalty",)),
+            ]
+
+            def _nested(root: Mapping[str, Any], path: tuple[str, ...]) -> Mapping[str, Any] | None:
+                cur: Any = root
+                for part in path:
+                    if not isinstance(cur, Mapping):
+                        return None
+                    cur = cur.get(part)
+                return cur if isinstance(cur, Mapping) else None
+
+            for label, path in contrast_specs:
+                lines.append(
+                    f"| {label} | {_fmt_ci(_nested(near, path))} | "
+                    f"{_fmt_ci(_nested(exact_near, path))} | {_fmt_ci(_nested(all_near, path))} |"
+                )
+            lines.append("")
+
+        sens_rows = [
+            r
+            for r in cast(list[dict[str, Any]], sens.get("by_benchmark_run", []))
+            if (r["parse_fail_rate"] >= 0.05 and r["parse_fail_rate"] < 0.95)
+            or r["buckets"]["exact_option_text"] > 0
+        ]
+        if sens_rows:
+            lines.append("## Parse-Failure Mode Decomposition (Secondary Diagnostic)")
+            lines.append(
+                "| Benchmark | Model | Seed | Mode | k | Strict | Parsed Acc | Fail | "
+                "Trunc | SFT Leak | Exact Opt (Corr) | Fuzzy+Body (Corr) | +Exact | +All |"
+            )
+            lines.append(
+                "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | "
+                ":---: | :---: | :---: | :---: | :---: | :---: |"
+            )
+            for r in sens_rows:
+                b = r["buckets"]
+                rc = r["recovered_correct"]
+                ex_n = b["exact_option_text"]
+                ex_c = rc["exact_option_text"]
+                fb_n = b["fuzzy_option_text"] + b["body_letter_fallback"]
+                fb_c = rc["fuzzy_option_text"] + rc["body_letter_fallback"]
+                lines.append(
+                    f"| {r['benchmark']} | `{r['model_id']}` | {r['seed']} | {r['prompt_mode']} | "
+                    f"{r['loop_k']} | {_pct(r['strict_acc'])} | {_pct(r['acc_given_parsed'])} | "
+                    f"{_pct(r['parse_fail_rate'])} | {b['truncated_no_final']} | "
+                    f"{b['sft_abstention_leak']} | {ex_n} ({ex_c}) | "
+                    f"{fb_n} ({fb_c}) | {_pct(r['option_text_exact_acc'])} | "
+                    f"{_pct(r['option_text_all_acc'])} |"
+                )
+            lines.append("")
+
     return "\n".join(lines)
 
 
@@ -1255,6 +1642,15 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         required=True,
         help="Path to canonical eval_predictions.parquet",
+    )
+    parser.add_argument(
+        "--candidates-parquet",
+        type=Path,
+        default=None,
+        help=(
+            "Optional frozen stage1_candidate_items.parquet to enable secondary offline "
+            "MCQ option-text-resolved sensitivity analysis"
+        ),
     )
     parser.add_argument(
         "--output-json",
@@ -1315,8 +1711,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     pred_df = pl.read_parquet(args.predictions)
+    cand_df = pl.read_parquet(args.candidates_parquet) if args.candidates_parquet else None
     report = analyze_eval_predictions(
         pred_df,
+        candidates_df=cand_df,
         locked_only=not args.all_candidates,
         m2_id=args.m2_id,
         m3_id=args.m3_id,
