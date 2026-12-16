@@ -1,0 +1,785 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>LLM-Looping — Seed 42 Main Results Charts</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f1f5f9; color: #0f172a; margin: 0; padding: 24px; }
+  h1 { margin: 0 0 6px 0; font-size: 22px; }
+  p.lead { margin: 0 0 20px 0; color: #475569; font-size: 13.5px; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 18px; margin-bottom: 24px; box-shadow: 0 1px 3px rgba(15,23,42,.06); }
+  .card h2 { margin: 0 0 12px 0; font-size: 15px; color: #1e293b; }
+  .svg-wrap svg { width: 100%; height: auto; display: block; }
+</style></head><body>
+<h1>LLM-Looping — Seed 42 Raw Accuracy Charts</h1>
+<p class="lead">Generated directly from locked <code>eval_predictions.parquet</code> (Seed 42 only). Colour = Benchmark · Alpha = k (1–4) · Shape = Prompt (Circle 0-shot, Triangle 3-shot).</p>
+<section class="card"><h2>1. All 7 Models × All 6 Benchmarks (Combined)</h2><div class="svg-wrap"><svg xmlns="http://www.w3.org/2000/svg" width="1360" height="740" viewBox="0 0 1360 740" role="img" aria-label="Seed 42 Raw Accuracy Across All 7 Models and 6 Benchmarks">
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+  .title { font-size: 18px; font-weight: 700; fill: #0f172a; }
+  .subtitle { font-size: 12px; fill: #475569; }
+  .panel-title { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+  .panel-sub { font-size: 10.5px; fill: #64748b; }
+  .axis-title { font-size: 12px; font-weight: 600; fill: #1e293b; }
+  .tick-y { font-size: 10.5px; fill: #475569; }
+  .tick-x { font-size: 11.5px; font-weight: 700; fill: #0f172a; }
+  .tick-x-sub { font-size: 9.5px; fill: #64748b; }
+  .legend-head { font-size: 11px; font-weight: 700; fill: #0f172a; }
+  .legend-item { font-size: 10.5px; fill: #334155; }
+  .val-label { font-size: 9.2px; font-weight: 600; }
+  .group-badge { font-size: 10px; font-weight: 700; fill: #64748b; letter-spacing: 0.4px; }
+</style>
+<rect x="0" y="0" width="1360" height="740" fill="#ffffff" rx="10" />
+<text x="34" y="34" class="title">LLM-Looping (Seed 42) — Raw Accuracy Across All 7 Models and 6 Benchmarks</text>
+<text x="34" y="54" class="subtitle">Strict Final Answer parser (0–100%). Within each model column, the 6 benchmarks occupy fixed left-to-right lanes; k=1..4 steps left-to-right with increasing opacity.</text>
+<rect x="34.0" y="66.0" width="1292.0" height="74" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" rx="8" />
+<text x="48.0" y="90.0" class="legend-head">Benchmark (Colour):</text>
+<rect x="184.0" y="80.0" width="11" height="11" rx="2.5" fill="#2563eb" />
+<text x="200.0" y="89.5" class="legend-item">BoardgameQA</text>
+<rect x="371.8" y="80.0" width="11" height="11" rx="2.5" fill="#0d9488" />
+<text x="387.8" y="89.5" class="legend-item">TabFact</text>
+<rect x="559.7" y="80.0" width="11" height="11" rx="2.5" fill="#ea580c" />
+<text x="575.7" y="89.5" class="legend-item">BBH</text>
+<rect x="747.5" y="80.0" width="11" height="11" rx="2.5" fill="#dc2626" />
+<text x="763.5" y="89.5" class="legend-item">ARC-Challenge</text>
+<rect x="935.3" y="80.0" width="11" height="11" rx="2.5" fill="#7c3aed" />
+<text x="951.3" y="89.5" class="legend-item">GSM8K</text>
+<rect x="1123.2" y="80.0" width="11" height="11" rx="2.5" fill="#334155" />
+<text x="1139.2" y="89.5" class="legend-item">MMLU</text>
+<text x="48.0" y="120.0" class="legend-head">Loop Depth k (Alpha &amp; Size):</text>
+<circle cx="240.00" cy="116.00" r="5.00" fill="#1e293b" fill-opacity="0.32" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.45"></circle>
+<text x="251.0" y="120.0" class="legend-item">k=1 (32%)</text>
+<circle cx="328.00" cy="116.00" r="5.50" fill="#1e293b" fill-opacity="0.56" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="339.0" y="120.0" class="legend-item">k=2 (56%)</text>
+<circle cx="416.00" cy="116.00" r="6.00" fill="#1e293b" fill-opacity="0.78" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="427.0" y="120.0" class="legend-item">k=3 (78%)</text>
+<circle cx="504.00" cy="116.00" r="6.50" fill="#1e293b" fill-opacity="1.00" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="515.0" y="120.0" class="legend-item">k=4 (100%)</text>
+<text x="692.9" y="120.0" class="legend-head">Prompt (Shape):</text>
+<circle cx="798.92" cy="116.00" r="6.50" fill="#1e293b" fill-opacity="1.00" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="810.9" y="120.0" class="legend-item">0-shot (Circle)</text>
+<polygon points="924.92,108.53 916.79,122.35 933.04,122.35" fill="#1e293b" fill-opacity="1.00" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></polygon>
+<text x="936.9" y="120.0" class="legend-item">3-shot (Triangle; 32B uses 3-shot on BGQA)</text>
+<text x="163.4" y="672" text-anchor="middle" class="tick-x">M2</text>
+<text x="163.4" y="688" text-anchor="middle" class="tick-x-sub">1B Base (16L)</text>
+<rect x="252.9" y="152" width="178.9" height="496" fill="#f8fafc" />
+<text x="342.3" y="672" text-anchor="middle" class="tick-x">M3</text>
+<text x="342.3" y="688" text-anchor="middle" class="tick-x-sub">1B Std FT (16L)</text>
+<text x="521.1" y="672" text-anchor="middle" class="tick-x">M4</text>
+<text x="521.1" y="688" text-anchor="middle" class="tick-x-sub">1B Loop Neutral</text>
+<rect x="610.6" y="152" width="178.9" height="496" fill="#f8fafc" />
+<text x="700.0" y="672" text-anchor="middle" class="tick-x">M5</text>
+<text x="700.0" y="688" text-anchor="middle" class="tick-x-sub">1B Loop FT</text>
+<text x="878.9" y="672" text-anchor="middle" class="tick-x">7B</text>
+<text x="878.9" y="688" text-anchor="middle" class="tick-x-sub">Ref 0-shot (32L)</text>
+<rect x="968.3" y="152" width="178.9" height="496" fill="#f8fafc" />
+<text x="1057.7" y="672" text-anchor="middle" class="tick-x">13B</text>
+<text x="1057.7" y="688" text-anchor="middle" class="tick-x-sub">Ref 0-shot (40L)</text>
+<text x="1236.6" y="672" text-anchor="middle" class="tick-x">32B (M1)</text>
+<text x="1236.6" y="688" text-anchor="middle" class="tick-x-sub">Teacher (64L)</text>
+<line x1="789.4" y1="138" x2="789.4" y2="694" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5,4" />
+<text x="431.7" y="146" text-anchor="middle" class="group-badge">1B STUDENT EXPERIMENTAL MATRIX (M2–M5)</text>
+<text x="1057.7" y="146" text-anchor="middle" class="group-badge">LARGER PRETRAINED REFERENCES</text>
+<line x1="74" y1="648.0" x2="1326" y2="648.0" stroke="#cbd5e1" stroke-width="1.2" />
+<text x="64" y="652.0" text-anchor="end" class="tick-y">0%</text>
+<line x1="74" y1="598.4" x2="1326" y2="598.4" stroke="#e2e8f0" stroke-width="0.9" />
+<text x="64" y="602.4" text-anchor="end" class="tick-y">10%</text>
+<line x1="74" y1="548.8" x2="1326" y2="548.8" stroke="#e2e8f0" stroke-width="0.9" />
+<text x="64" y="552.8" text-anchor="end" class="tick-y">20%</text>
+<line x1="74" y1="499.2" x2="1326" y2="499.2" stroke="#e2e8f0" stroke-width="0.9" />
+<text x="64" y="503.2" text-anchor="end" class="tick-y">30%</text>
+<line x1="74" y1="449.6" x2="1326" y2="449.6" stroke="#e2e8f0" stroke-width="0.9" />
+<text x="64" y="453.6" text-anchor="end" class="tick-y">40%</text>
+<line x1="74" y1="400.0" x2="1326" y2="400.0" stroke="#e2e8f0" stroke-width="0.9" />
+<text x="64" y="404.0" text-anchor="end" class="tick-y">50%</text>
+<line x1="74" y1="350.4" x2="1326" y2="350.4" stroke="#e2e8f0" stroke-width="0.9" />
+<text x="64" y="354.4" text-anchor="end" class="tick-y">60%</text>
+<line x1="74" y1="300.8" x2="1326" y2="300.8" stroke="#e2e8f0" stroke-width="0.9" />
+<text x="64" y="304.8" text-anchor="end" class="tick-y">70%</text>
+<line x1="74" y1="251.2" x2="1326" y2="251.2" stroke="#e2e8f0" stroke-width="0.9" />
+<text x="64" y="255.2" text-anchor="end" class="tick-y">80%</text>
+<line x1="74" y1="201.6" x2="1326" y2="201.6" stroke="#e2e8f0" stroke-width="0.9" />
+<text x="64" y="205.6" text-anchor="end" class="tick-y">90%</text>
+<line x1="74" y1="152.0" x2="1326" y2="152.0" stroke="#e2e8f0" stroke-width="0.9" />
+<text x="64" y="156.0" text-anchor="end" class="tick-y">100%</text>
+<line x1="74" y1="152" x2="74" y2="648" stroke="#334155" stroke-width="1.2" />
+<text x="20" y="400.0" text-anchor="middle" transform="rotate(-90 20 400.0)" class="axis-title">Raw Accuracy (%)</text>
+<text x="700.0" y="724" text-anchor="middle" class="axis-title">Model (Seed 42)</text>
+<polyline points="527.02,647.58 539.74,647.15" fill="none" stroke="#dc2626" stroke-opacity="0.55" stroke-width="1.3" stroke-dasharray="3,2" />
+<polyline points="502.54,647.21 515.27,646.81" fill="none" stroke="#ea580c" stroke-opacity="0.55" stroke-width="1.3" stroke-dasharray="3,2" />
+<polyline points="453.59,646.02 466.32,647.01" fill="none" stroke="#2563eb" stroke-opacity="0.55" stroke-width="1.3" stroke-dasharray="3,2" />
+<polyline points="551.49,648.00 564.22,648.00" fill="none" stroke="#7c3aed" stroke-opacity="0.55" stroke-width="1.3" stroke-dasharray="3,2" />
+<polyline points="575.97,648.00 588.70,648.00" fill="none" stroke="#334155" stroke-opacity="0.55" stroke-width="1.3" stroke-dasharray="3,2" />
+<polyline points="478.06,648.00 490.79,647.50" fill="none" stroke="#0d9488" stroke-opacity="0.55" stroke-width="1.3" stroke-dasharray="3,2" />
+<polyline points="527.02,454.59 531.26,449.52 535.50,443.17 539.74,446.13" fill="none" stroke="#dc2626" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="502.54,461.11 506.78,455.95 511.03,453.57 515.27,459.52" fill="none" stroke="#ea580c" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="453.59,500.19 457.83,506.14 462.07,507.14 466.32,514.08" fill="none" stroke="#2563eb" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="551.49,502.10 555.74,500.97 559.98,500.22 564.22,500.59" fill="none" stroke="#7c3aed" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="575.97,531.40 580.21,518.34 584.45,528.79 588.70,528.79" fill="none" stroke="#334155" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="478.06,405.95 482.31,407.94 486.55,416.37 490.79,413.39" fill="none" stroke="#0d9488" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="705.87,510.03 710.12,507.07 714.36,508.76 718.60,505.38" fill="none" stroke="#dc2626" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="681.40,453.57 685.64,450.39 689.88,446.43 694.13,454.36" fill="none" stroke="#ea580c" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="632.45,334.53 636.69,339.49 640.93,331.55 645.17,330.56" fill="none" stroke="#2563eb" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="730.35,500.59 734.59,502.10 738.84,493.82 743.08,498.34" fill="none" stroke="#7c3aed" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="754.83,507.03 759.07,519.21 763.31,495.72 767.55,499.20" fill="none" stroke="#334155" stroke-opacity="0.55" stroke-width="1.3" />
+<polyline points="656.92,339.49 661.16,346.43 665.41,349.90 669.65,338.50" fill="none" stroke="#0d9488" stroke-opacity="0.55" stroke-width="1.3" />
+<circle cx="1248.81" cy="188.82" r="4.60" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | ARC-Challenge | 0shot | k=1: 92.58% (n=1172)</title></circle>
+<circle cx="1224.33" cy="256.76" r="4.60" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | BBH | 0shot | k=1: 78.88% (n=1250)</title></circle>
+<circle cx="1273.29" cy="189.60" r="4.60" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | GSM8K | 0shot | k=1: 92.42% (n=1319)</title></circle>
+<circle cx="1297.76" cy="275.56" r="4.60" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | MMLU | 0shot | k=1: 75.09% (n=570)</title></circle>
+<circle cx="1199.86" cy="239.30" r="4.60" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | TabFact | 0shot | k=1: 82.40% (n=1000)</title></circle>
+<polygon points="1175.38,348.09 1169.63,357.87 1181.13,357.87" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | BoardgameQA | 3shot | k=1: 59.40% (n=500)</title></polygon>
+<circle cx="1069.95" cy="224.79" r="4.60" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | ARC-Challenge | 0shot | k=1: 85.32% (n=1172)</title></circle>
+<circle cx="1045.48" cy="302.39" r="4.60" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | BBH | 0shot | k=1: 69.68% (n=1250)</title></circle>
+<circle cx="996.52" cy="420.83" r="4.60" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | BoardgameQA | 0shot | k=1: 45.80% (n=500)</title></circle>
+<circle cx="1094.43" cy="204.65" r="4.60" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | GSM8K | 0shot | k=1: 89.39% (n=1319)</title></circle>
+<circle cx="1118.90" cy="325.16" r="4.60" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | MMLU | 0shot | k=1: 65.09% (n=570)</title></circle>
+<circle cx="1021.00" cy="280.96" r="4.60" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | TabFact | 0shot | k=1: 74.00% (n=1000)</title></circle>
+<circle cx="891.10" cy="263.30" r="4.60" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | ARC-Challenge | 0shot | k=1: 77.56% (n=1172)</title></circle>
+<circle cx="866.62" cy="347.23" r="4.60" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | BBH | 0shot | k=1: 60.64% (n=1250)</title></circle>
+<circle cx="817.67" cy="442.66" r="4.60" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | BoardgameQA | 0shot | k=1: 41.40% (n=500)</title></circle>
+<circle cx="915.57" cy="220.44" r="4.60" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | GSM8K | 0shot | k=1: 86.20% (n=1319)</title></circle>
+<circle cx="940.05" cy="348.66" r="4.60" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | MMLU | 0shot | k=1: 60.35% (n=570)</title></circle>
+<circle cx="842.14" cy="338.50" r="4.60" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | TabFact | 0shot | k=1: 62.40% (n=1000)</title></circle>
+<circle cx="175.67" cy="648.00" r="4.60" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | ARC-Challenge | 0shot | k=1: 0.00% (n=1172)</title></circle>
+<circle cx="151.19" cy="648.00" r="4.60" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BBH | 0shot | k=1: 0.00% (n=1250)</title></circle>
+<circle cx="102.24" cy="648.00" r="4.60" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BoardgameQA | 0shot | k=1: 0.00% (n=500)</title></circle>
+<circle cx="200.14" cy="648.00" r="4.60" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | GSM8K | 0shot | k=1: 0.00% (n=1319)</title></circle>
+<circle cx="224.62" cy="648.00" r="4.60" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | MMLU | 0shot | k=1: 0.00% (n=570)</title></circle>
+<circle cx="126.71" cy="648.00" r="4.60" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | TabFact | 0shot | k=1: 0.00% (n=1000)</title></circle>
+<polygon points="175.67,443.80 169.92,453.59 181.42,453.59" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | ARC-Challenge | 3shot | k=1: 40.10% (n=1172)</title></polygon>
+<polygon points="151.19,439.95 145.44,449.73 156.94,449.73" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BBH | 3shot | k=1: 40.88% (n=1250)</title></polygon>
+<polygon points="102.24,477.05 96.49,486.83 107.99,486.83" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BoardgameQA | 3shot | k=1: 33.40% (n=500)</title></polygon>
+<polygon points="200.14,510.34 194.39,520.13 205.89,520.13" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | GSM8K | 3shot | k=1: 26.69% (n=1319)</title></polygon>
+<polygon points="224.62,541.77 218.87,551.56 230.37,551.56" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | MMLU | 3shot | k=1: 20.35% (n=570)</title></polygon>
+<polygon points="126.71,422.49 120.96,432.27 132.46,432.27" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | TabFact | 3shot | k=1: 44.40% (n=1000)</title></polygon>
+<circle cx="354.52" cy="512.57" r="4.60" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | ARC-Challenge | 0shot | k=1: 27.30% (n=1172)</title></circle>
+<circle cx="330.05" cy="461.11" r="4.60" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | BBH | 0shot | k=1: 37.68% (n=1250)</title></circle>
+<circle cx="281.10" cy="334.53" r="4.60" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | BoardgameQA | 0shot | k=1: 63.20% (n=500)</title></circle>
+<circle cx="379.00" cy="499.09" r="4.60" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | GSM8K | 0shot | k=1: 30.02% (n=1319)</title></circle>
+<circle cx="403.48" cy="504.42" r="4.60" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | MMLU | 0shot | k=1: 28.95% (n=570)</title></circle>
+<circle cx="305.57" cy="348.91" r="4.60" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | TabFact | 0shot | k=1: 60.30% (n=1000)</title></circle>
+<circle cx="527.02" cy="647.58" r="4.60" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | ARC-Challenge | 0shot | k=1: 0.09% (n=1172)</title></circle>
+<circle cx="539.74" cy="647.15" r="5.52" fill="#dc2626" fill-opacity="0.78" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 0shot | k=3: 0.17% (n=1172)</title></circle>
+<circle cx="502.54" cy="647.21" r="4.60" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BBH | 0shot | k=1: 0.16% (n=1250)</title></circle>
+<circle cx="515.27" cy="646.81" r="5.52" fill="#ea580c" fill-opacity="0.78" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 0shot | k=3: 0.24% (n=1250)</title></circle>
+<circle cx="453.59" cy="646.02" r="4.60" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BoardgameQA | 0shot | k=1: 0.40% (n=500)</title></circle>
+<circle cx="466.32" cy="647.01" r="5.52" fill="#2563eb" fill-opacity="0.78" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 0shot | k=3: 0.20% (n=500)</title></circle>
+<circle cx="551.49" cy="648.00" r="4.60" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | GSM8K | 0shot | k=1: 0.00% (n=1319)</title></circle>
+<circle cx="564.22" cy="648.00" r="5.52" fill="#7c3aed" fill-opacity="0.78" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 0shot | k=3: 0.00% (n=1319)</title></circle>
+<circle cx="575.97" cy="648.00" r="4.60" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | MMLU | 0shot | k=1: 0.00% (n=570)</title></circle>
+<circle cx="588.70" cy="648.00" r="5.52" fill="#334155" fill-opacity="0.78" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 0shot | k=3: 0.00% (n=570)</title></circle>
+<circle cx="478.06" cy="648.00" r="4.60" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | TabFact | 0shot | k=1: 0.00% (n=1000)</title></circle>
+<circle cx="490.79" cy="647.50" r="5.52" fill="#0d9488" fill-opacity="0.78" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 0shot | k=3: 0.10% (n=1000)</title></circle>
+<polygon points="527.02,449.30 521.27,459.09 532.77,459.09" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | ARC-Challenge | 3shot | k=1: 38.99% (n=1172)</title></polygon>
+<polygon points="531.26,443.70 524.93,454.46 537.58,454.46" fill="#dc2626" fill-opacity="0.56" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 3shot | k=2: 40.02% (n=1172)</title></polygon>
+<polygon points="535.50,436.82 528.60,448.56 542.40,448.56" fill="#dc2626" fill-opacity="0.78" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 3shot | k=3: 41.30% (n=1172)</title></polygon>
+<polygon points="539.74,439.25 532.27,451.98 547.22,451.98" fill="#dc2626" fill-opacity="1.00" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 3shot | k=4: 40.70% (n=1172)</title></polygon>
+<polygon points="502.54,455.82 496.79,465.60 508.29,465.60" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BBH | 3shot | k=1: 37.68% (n=1250)</title></polygon>
+<polygon points="506.78,450.13 500.46,460.89 513.11,460.89" fill="#ea580c" fill-opacity="0.56" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 3shot | k=2: 38.72% (n=1250)</title></polygon>
+<polygon points="511.03,447.22 504.13,458.96 517.93,458.96" fill="#ea580c" fill-opacity="0.78" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 3shot | k=3: 39.20% (n=1250)</title></polygon>
+<polygon points="515.27,452.64 507.79,465.37 522.74,465.37" fill="#ea580c" fill-opacity="1.00" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 3shot | k=4: 38.00% (n=1250)</title></polygon>
+<polygon points="453.59,494.90 447.84,504.69 459.34,504.69" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BoardgameQA | 3shot | k=1: 29.80% (n=500)</title></polygon>
+<polygon points="457.83,500.32 451.51,511.09 464.16,511.09" fill="#2563eb" fill-opacity="0.56" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 3shot | k=2: 28.60% (n=500)</title></polygon>
+<polygon points="462.07,500.79 455.17,512.53 468.97,512.53" fill="#2563eb" fill-opacity="0.78" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 3shot | k=3: 28.40% (n=500)</title></polygon>
+<polygon points="466.32,507.20 458.84,519.93 473.79,519.93" fill="#2563eb" fill-opacity="1.00" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 3shot | k=4: 27.00% (n=500)</title></polygon>
+<polygon points="551.49,496.81 545.74,506.59 557.24,506.59" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | GSM8K | 3shot | k=1: 29.42% (n=1319)</title></polygon>
+<polygon points="555.74,495.15 549.41,505.91 562.06,505.91" fill="#7c3aed" fill-opacity="0.56" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 3shot | k=2: 29.64% (n=1319)</title></polygon>
+<polygon points="559.98,493.87 553.08,505.61 566.88,505.61" fill="#7c3aed" fill-opacity="0.78" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 3shot | k=3: 29.80% (n=1319)</title></polygon>
+<polygon points="564.22,493.71 556.75,506.44 571.70,506.44" fill="#7c3aed" fill-opacity="1.00" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 3shot | k=4: 29.72% (n=1319)</title></polygon>
+<polygon points="575.97,526.11 570.22,535.89 581.72,535.89" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | MMLU | 3shot | k=1: 23.51% (n=570)</title></polygon>
+<polygon points="580.21,512.52 573.89,523.29 586.54,523.29" fill="#334155" fill-opacity="0.56" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 3shot | k=2: 26.14% (n=570)</title></polygon>
+<polygon points="584.45,522.44 577.55,534.18 591.35,534.18" fill="#334155" fill-opacity="0.78" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 3shot | k=3: 24.04% (n=570)</title></polygon>
+<polygon points="588.70,521.91 581.22,534.63 596.17,534.63" fill="#334155" fill-opacity="1.00" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 3shot | k=4: 24.04% (n=570)</title></polygon>
+<polygon points="478.06,400.66 472.31,410.45 483.81,410.45" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | TabFact | 3shot | k=1: 48.80% (n=1000)</title></polygon>
+<polygon points="482.31,402.12 475.98,412.88 488.63,412.88" fill="#0d9488" fill-opacity="0.56" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 3shot | k=2: 48.40% (n=1000)</title></polygon>
+<polygon points="486.55,410.02 479.65,421.76 493.45,421.76" fill="#0d9488" fill-opacity="0.78" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 3shot | k=3: 46.70% (n=1000)</title></polygon>
+<polygon points="490.79,406.51 483.32,419.24 498.27,419.24" fill="#0d9488" fill-opacity="1.00" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 3shot | k=4: 47.30% (n=1000)</title></polygon>
+<circle cx="705.87" cy="510.03" r="4.60" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | ARC-Challenge | 0shot | k=1: 27.82% (n=1172)</title></circle>
+<circle cx="710.12" cy="507.07" r="5.06" fill="#dc2626" fill-opacity="0.56" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | ARC-Challenge | 0shot | k=2: 28.41% (n=1172)</title></circle>
+<circle cx="714.36" cy="508.76" r="5.52" fill="#dc2626" fill-opacity="0.78" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | ARC-Challenge | 0shot | k=3: 28.07% (n=1172)</title></circle>
+<circle cx="718.60" cy="505.38" r="5.98" fill="#dc2626" fill-opacity="1.00" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | ARC-Challenge | 0shot | k=4: 28.75% (n=1172)</title></circle>
+<circle cx="681.40" cy="453.57" r="4.60" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | BBH | 0shot | k=1: 39.20% (n=1250)</title></circle>
+<circle cx="685.64" cy="450.39" r="5.06" fill="#ea580c" fill-opacity="0.56" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BBH | 0shot | k=2: 39.84% (n=1250)</title></circle>
+<circle cx="689.88" cy="446.43" r="5.52" fill="#ea580c" fill-opacity="0.78" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BBH | 0shot | k=3: 40.64% (n=1250)</title></circle>
+<circle cx="694.13" cy="454.36" r="5.98" fill="#ea580c" fill-opacity="1.00" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BBH | 0shot | k=4: 39.04% (n=1250)</title></circle>
+<circle cx="632.45" cy="334.53" r="4.60" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | BoardgameQA | 0shot | k=1: 63.20% (n=500)</title></circle>
+<circle cx="636.69" cy="339.49" r="5.06" fill="#2563eb" fill-opacity="0.56" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BoardgameQA | 0shot | k=2: 62.20% (n=500)</title></circle>
+<circle cx="640.93" cy="331.55" r="5.52" fill="#2563eb" fill-opacity="0.78" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BoardgameQA | 0shot | k=3: 63.80% (n=500)</title></circle>
+<circle cx="645.17" cy="330.56" r="5.98" fill="#2563eb" fill-opacity="1.00" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BoardgameQA | 0shot | k=4: 64.00% (n=500)</title></circle>
+<circle cx="730.35" cy="500.59" r="4.60" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | GSM8K | 0shot | k=1: 29.72% (n=1319)</title></circle>
+<circle cx="734.59" cy="502.10" r="5.06" fill="#7c3aed" fill-opacity="0.56" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | GSM8K | 0shot | k=2: 29.42% (n=1319)</title></circle>
+<circle cx="738.84" cy="493.82" r="5.52" fill="#7c3aed" fill-opacity="0.78" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | GSM8K | 0shot | k=3: 31.08% (n=1319)</title></circle>
+<circle cx="743.08" cy="498.34" r="5.98" fill="#7c3aed" fill-opacity="1.00" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | GSM8K | 0shot | k=4: 30.17% (n=1319)</title></circle>
+<circle cx="754.83" cy="507.03" r="4.60" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | MMLU | 0shot | k=1: 28.42% (n=570)</title></circle>
+<circle cx="759.07" cy="519.21" r="5.06" fill="#334155" fill-opacity="0.56" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | MMLU | 0shot | k=2: 25.96% (n=570)</title></circle>
+<circle cx="763.31" cy="495.72" r="5.52" fill="#334155" fill-opacity="0.78" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | MMLU | 0shot | k=3: 30.70% (n=570)</title></circle>
+<circle cx="767.55" cy="499.20" r="5.98" fill="#334155" fill-opacity="1.00" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | MMLU | 0shot | k=4: 30.00% (n=570)</title></circle>
+<circle cx="656.92" cy="339.49" r="4.60" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | TabFact | 0shot | k=1: 62.20% (n=1000)</title></circle>
+<circle cx="661.16" cy="346.43" r="5.06" fill="#0d9488" fill-opacity="0.56" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | TabFact | 0shot | k=2: 60.80% (n=1000)</title></circle>
+<circle cx="665.41" cy="349.90" r="5.52" fill="#0d9488" fill-opacity="0.78" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | TabFact | 0shot | k=3: 60.10% (n=1000)</title></circle>
+<circle cx="669.65" cy="338.50" r="5.98" fill="#0d9488" fill-opacity="1.00" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | TabFact | 0shot | k=4: 62.40% (n=1000)</title></circle>
+<text x="163.4" y="632.1" text-anchor="middle" class="tick-x-sub">M2 0-shot: 0.0% (all 6)</text>
+<text x="521.1" y="632.1" text-anchor="middle" class="tick-x-sub">M4 0-shot (k=1,3): 0.0–0.4%</text>
+</svg>
+</div></section>
+<section class="card"><h2>2. Small-Multiples Grid by Benchmark (All 7 Models)</h2><div class="svg-wrap"><svg xmlns="http://www.w3.org/2000/svg" width="1380" height="860" viewBox="0 0 1380 860" role="img" aria-label="Seed 42 Raw Accuracy Faceted by Benchmark">
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+  .title { font-size: 18px; font-weight: 700; fill: #0f172a; }
+  .subtitle { font-size: 12px; fill: #475569; }
+  .panel-title { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+  .panel-sub { font-size: 10.5px; fill: #64748b; }
+  .axis-title { font-size: 12px; font-weight: 600; fill: #1e293b; }
+  .tick-y { font-size: 10.5px; fill: #475569; }
+  .tick-x { font-size: 11.5px; font-weight: 700; fill: #0f172a; }
+  .tick-x-sub { font-size: 9.5px; fill: #64748b; }
+  .legend-head { font-size: 11px; font-weight: 700; fill: #0f172a; }
+  .legend-item { font-size: 10.5px; fill: #334155; }
+  .val-label { font-size: 9.2px; font-weight: 600; }
+  .group-badge { font-size: 10px; font-weight: 700; fill: #64748b; letter-spacing: 0.4px; }
+</style>
+<rect x="0" y="0" width="1380" height="860" fill="#ffffff" rx="10" />
+<text x="34" y="34" class="title">LLM-Looping (Seed 42) — Raw Accuracy by Benchmark (All 7 Models)</text>
+<text x="34" y="54" class="subtitle">Each panel isolates one benchmark (Y = 0–100%, X = Model). Alpha encodes k=1..4; Circle = 0-shot, Triangle = 3-shot.</text>
+<rect x="34.0" y="66.0" width="1312.0" height="46" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" rx="8" />
+<text x="48.0" y="93.0" class="legend-head">Loop Depth k (Alpha &amp; Size):</text>
+<circle cx="240.00" cy="89.00" r="5.00" fill="#1e293b" fill-opacity="0.32" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.45"></circle>
+<text x="251.0" y="93.0" class="legend-item">k=1 (32%)</text>
+<circle cx="328.00" cy="89.00" r="5.50" fill="#1e293b" fill-opacity="0.56" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="339.0" y="93.0" class="legend-item">k=2 (56%)</text>
+<circle cx="416.00" cy="89.00" r="6.00" fill="#1e293b" fill-opacity="0.78" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="427.0" y="93.0" class="legend-item">k=3 (78%)</text>
+<circle cx="504.00" cy="89.00" r="6.50" fill="#1e293b" fill-opacity="1.00" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="515.0" y="93.0" class="legend-item">k=4 (100%)</text>
+<text x="703.1" y="93.0" class="legend-head">Prompt (Shape):</text>
+<circle cx="809.12" cy="89.00" r="6.50" fill="#1e293b" fill-opacity="1.00" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="821.1" y="93.0" class="legend-item">0-shot (Circle)</text>
+<polygon points="935.12,81.53 927.00,95.35 943.25,95.35" fill="#1e293b" fill-opacity="1.00" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></polygon>
+<text x="947.1" y="93.0" class="legend-item">3-shot (Triangle; 32B uses 3-shot on BGQA)</text>
+<rect x="34.0" y="126.0" width="416.0" height="322.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="8" />
+<rect x="46.0" y="138.0" width="4" height="16" rx="2" fill="#2563eb" />
+<text x="56.0" y="151.0" class="panel-title">BoardgameQA</text>
+<text x="438.0" y="150.0" text-anchor="end" class="panel-sub">In-Domain (n=500)</text>
+<line x1="78.0" y1="414.0" x2="436.0" y2="414.0" stroke="#cbd5e1" stroke-width="1" />
+<text x="72.0" y="417.5" text-anchor="end" class="tick-y">0%</text>
+<line x1="78.0" y1="364.8" x2="436.0" y2="364.8" stroke="#f1f5f9" stroke-width="1" />
+<text x="72.0" y="368.3" text-anchor="end" class="tick-y">20%</text>
+<line x1="78.0" y1="315.6" x2="436.0" y2="315.6" stroke="#f1f5f9" stroke-width="1" />
+<text x="72.0" y="319.1" text-anchor="end" class="tick-y">40%</text>
+<line x1="78.0" y1="266.4" x2="436.0" y2="266.4" stroke="#f1f5f9" stroke-width="1" />
+<text x="72.0" y="269.9" text-anchor="end" class="tick-y">60%</text>
+<line x1="78.0" y1="217.2" x2="436.0" y2="217.2" stroke="#f1f5f9" stroke-width="1" />
+<text x="72.0" y="220.7" text-anchor="end" class="tick-y">80%</text>
+<line x1="78.0" y1="168.0" x2="436.0" y2="168.0" stroke="#f1f5f9" stroke-width="1" />
+<text x="72.0" y="171.5" text-anchor="end" class="tick-y">100%</text>
+<line x1="282.6" y1="168.0" x2="282.6" y2="414.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3" />
+<text x="103.6" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M2</text>
+<text x="154.7" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M3</text>
+<text x="205.9" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M4</text>
+<text x="257.0" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M5</text>
+<text x="308.1" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">7B</text>
+<text x="359.3" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">13B</text>
+<text x="410.4" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">32B</text>
+<polyline points="194.86,413.02 216.86,413.51" fill="none" stroke="#2563eb" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="194.86,340.69 202.19,343.64 209.52,344.14 216.86,347.58" fill="none" stroke="#2563eb" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="246.00,258.53 253.33,260.99 260.67,257.05 268.00,256.56" fill="none" stroke="#2563eb" stroke-opacity="0.6" stroke-width="1.5" />
+<polygon points="410.43,262.41 404.49,272.52 416.37,272.52" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | BoardgameQA | 3shot | k=1: 59.40%</title></polygon>
+<text x="410.4" y="257.4" text-anchor="middle" class="val-label" fill="#2563eb">59.4%</text>
+<circle cx="359.29" cy="301.33" r="4.75" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | BoardgameQA | 0shot | k=1: 45.80%</title></circle>
+<text x="359.3" y="290.8" text-anchor="middle" class="val-label" fill="#2563eb">45.8%</text>
+<circle cx="308.14" cy="312.16" r="4.75" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | BoardgameQA | 0shot | k=1: 41.40%</title></circle>
+<text x="308.1" y="301.7" text-anchor="middle" class="val-label" fill="#2563eb">41.4%</text>
+<circle cx="103.57" cy="414.00" r="4.75" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BoardgameQA | 0shot | k=1: 0.00%</title></circle>
+<polygon points="103.57,326.37 97.63,336.48 109.51,336.48" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BoardgameQA | 3shot | k=1: 33.40%</title></polygon>
+<text x="103.6" y="321.3" text-anchor="middle" class="val-label" fill="#2563eb">33.4%</text>
+<circle cx="154.71" cy="258.53" r="4.75" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | BoardgameQA | 0shot | k=1: 63.20%</title></circle>
+<text x="154.7" y="248.0" text-anchor="middle" class="val-label" fill="#2563eb">63.2%</text>
+<circle cx="194.86" cy="413.02" r="4.75" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BoardgameQA | 0shot | k=1: 0.40%</title></circle>
+<circle cx="216.86" cy="413.51" r="5.70" fill="#2563eb" fill-opacity="0.78" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 0shot | k=3: 0.20%</title></circle>
+<polygon points="194.86,335.23 188.92,345.34 200.79,345.34" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BoardgameQA | 3shot | k=1: 29.80%</title></polygon>
+<polygon points="202.19,337.64 195.66,348.75 208.72,348.75" fill="#2563eb" fill-opacity="0.56" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 3shot | k=2: 28.60%</title></polygon>
+<polygon points="209.52,337.58 202.40,349.71 216.65,349.71" fill="#2563eb" fill-opacity="0.78" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 3shot | k=3: 28.40%</title></polygon>
+<polygon points="216.86,340.48 209.14,353.62 224.58,353.62" fill="#2563eb" fill-opacity="1.00" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 3shot | k=4: 27.00%</title></polygon>
+<text x="205.9" y="330.2" text-anchor="middle" class="val-label" fill="#2563eb">28.4%</text>
+<circle cx="246.00" cy="258.53" r="4.75" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | BoardgameQA | 0shot | k=1: 63.20%</title></circle>
+<circle cx="253.33" cy="260.99" r="5.22" fill="#2563eb" fill-opacity="0.56" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BoardgameQA | 0shot | k=2: 62.20%</title></circle>
+<circle cx="260.67" cy="257.05" r="5.70" fill="#2563eb" fill-opacity="0.78" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BoardgameQA | 0shot | k=3: 63.80%</title></circle>
+<circle cx="268.00" cy="256.56" r="6.17" fill="#2563eb" fill-opacity="1.00" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BoardgameQA | 0shot | k=4: 64.00%</title></circle>
+<text x="257.0" y="246.1" text-anchor="middle" class="val-label" fill="#2563eb">63.8%</text>
+<rect x="482.0" y="126.0" width="416.0" height="322.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="8" />
+<rect x="494.0" y="138.0" width="4" height="16" rx="2" fill="#0d9488" />
+<text x="504.0" y="151.0" class="panel-title">TabFact</text>
+<text x="886.0" y="150.0" text-anchor="end" class="panel-sub">In-Domain (n=1,000)</text>
+<line x1="526.0" y1="414.0" x2="884.0" y2="414.0" stroke="#cbd5e1" stroke-width="1" />
+<text x="520.0" y="417.5" text-anchor="end" class="tick-y">0%</text>
+<line x1="526.0" y1="364.8" x2="884.0" y2="364.8" stroke="#f1f5f9" stroke-width="1" />
+<text x="520.0" y="368.3" text-anchor="end" class="tick-y">20%</text>
+<line x1="526.0" y1="315.6" x2="884.0" y2="315.6" stroke="#f1f5f9" stroke-width="1" />
+<text x="520.0" y="319.1" text-anchor="end" class="tick-y">40%</text>
+<line x1="526.0" y1="266.4" x2="884.0" y2="266.4" stroke="#f1f5f9" stroke-width="1" />
+<text x="520.0" y="269.9" text-anchor="end" class="tick-y">60%</text>
+<line x1="526.0" y1="217.2" x2="884.0" y2="217.2" stroke="#f1f5f9" stroke-width="1" />
+<text x="520.0" y="220.7" text-anchor="end" class="tick-y">80%</text>
+<line x1="526.0" y1="168.0" x2="884.0" y2="168.0" stroke="#f1f5f9" stroke-width="1" />
+<text x="520.0" y="171.5" text-anchor="end" class="tick-y">100%</text>
+<line x1="730.6" y1="168.0" x2="730.6" y2="414.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3" />
+<text x="551.6" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M2</text>
+<text x="602.7" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M3</text>
+<text x="653.9" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M4</text>
+<text x="705.0" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M5</text>
+<text x="756.1" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">7B</text>
+<text x="807.3" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">13B</text>
+<text x="858.4" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">32B</text>
+<polyline points="642.86,414.00 664.86,413.75" fill="none" stroke="#0d9488" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="642.86,293.95 650.19,294.94 657.52,299.12 664.86,297.64" fill="none" stroke="#0d9488" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="694.00,260.99 701.33,264.43 708.67,266.15 716.00,260.50" fill="none" stroke="#0d9488" stroke-opacity="0.6" stroke-width="1.5" />
+<circle cx="858.43" cy="211.30" r="4.75" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | TabFact | 0shot | k=1: 82.40%</title></circle>
+<text x="858.4" y="200.8" text-anchor="middle" class="val-label" fill="#0d9488">82.4%</text>
+<circle cx="807.29" cy="231.96" r="4.75" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | TabFact | 0shot | k=1: 74.00%</title></circle>
+<text x="807.3" y="221.5" text-anchor="middle" class="val-label" fill="#0d9488">74.0%</text>
+<circle cx="756.14" cy="260.50" r="4.75" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | TabFact | 0shot | k=1: 62.40%</title></circle>
+<text x="756.1" y="250.0" text-anchor="middle" class="val-label" fill="#0d9488">62.4%</text>
+<circle cx="551.57" cy="414.00" r="4.75" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | TabFact | 0shot | k=1: 0.00%</title></circle>
+<polygon points="551.57,299.31 545.63,309.42 557.51,309.42" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | TabFact | 3shot | k=1: 44.40%</title></polygon>
+<text x="551.6" y="294.3" text-anchor="middle" class="val-label" fill="#0d9488">44.4%</text>
+<circle cx="602.71" cy="265.66" r="4.75" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | TabFact | 0shot | k=1: 60.30%</title></circle>
+<text x="602.7" y="255.2" text-anchor="middle" class="val-label" fill="#0d9488">60.3%</text>
+<circle cx="642.86" cy="414.00" r="4.75" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | TabFact | 0shot | k=1: 0.00%</title></circle>
+<circle cx="664.86" cy="413.75" r="5.70" fill="#0d9488" fill-opacity="0.78" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 0shot | k=3: 0.10%</title></circle>
+<polygon points="642.86,288.49 636.92,298.60 648.79,298.60" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | TabFact | 3shot | k=1: 48.80%</title></polygon>
+<polygon points="650.19,288.93 643.66,300.04 656.72,300.04" fill="#0d9488" fill-opacity="0.56" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 3shot | k=2: 48.40%</title></polygon>
+<polygon points="657.52,292.56 650.40,304.69 664.65,304.69" fill="#0d9488" fill-opacity="0.78" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 3shot | k=3: 46.70%</title></polygon>
+<polygon points="664.86,290.54 657.14,303.68 672.58,303.68" fill="#0d9488" fill-opacity="1.00" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 3shot | k=4: 47.30%</title></polygon>
+<text x="653.9" y="283.5" text-anchor="middle" class="val-label" fill="#0d9488">46.7%</text>
+<circle cx="694.00" cy="260.99" r="4.75" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | TabFact | 0shot | k=1: 62.20%</title></circle>
+<circle cx="701.33" cy="264.43" r="5.22" fill="#0d9488" fill-opacity="0.56" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | TabFact | 0shot | k=2: 60.80%</title></circle>
+<circle cx="708.67" cy="266.15" r="5.70" fill="#0d9488" fill-opacity="0.78" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | TabFact | 0shot | k=3: 60.10%</title></circle>
+<circle cx="716.00" cy="260.50" r="6.17" fill="#0d9488" fill-opacity="1.00" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | TabFact | 0shot | k=4: 62.40%</title></circle>
+<text x="705.0" y="250.0" text-anchor="middle" class="val-label" fill="#0d9488">60.1%</text>
+<rect x="930.0" y="126.0" width="416.0" height="322.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="8" />
+<rect x="942.0" y="138.0" width="4" height="16" rx="2" fill="#ea580c" />
+<text x="952.0" y="151.0" class="panel-title">BBH</text>
+<text x="1334.0" y="150.0" text-anchor="end" class="panel-sub">Near-OOD (n=1,250)</text>
+<line x1="974.0" y1="414.0" x2="1332.0" y2="414.0" stroke="#cbd5e1" stroke-width="1" />
+<text x="968.0" y="417.5" text-anchor="end" class="tick-y">0%</text>
+<line x1="974.0" y1="364.8" x2="1332.0" y2="364.8" stroke="#f1f5f9" stroke-width="1" />
+<text x="968.0" y="368.3" text-anchor="end" class="tick-y">20%</text>
+<line x1="974.0" y1="315.6" x2="1332.0" y2="315.6" stroke="#f1f5f9" stroke-width="1" />
+<text x="968.0" y="319.1" text-anchor="end" class="tick-y">40%</text>
+<line x1="974.0" y1="266.4" x2="1332.0" y2="266.4" stroke="#f1f5f9" stroke-width="1" />
+<text x="968.0" y="269.9" text-anchor="end" class="tick-y">60%</text>
+<line x1="974.0" y1="217.2" x2="1332.0" y2="217.2" stroke="#f1f5f9" stroke-width="1" />
+<text x="968.0" y="220.7" text-anchor="end" class="tick-y">80%</text>
+<line x1="974.0" y1="168.0" x2="1332.0" y2="168.0" stroke="#f1f5f9" stroke-width="1" />
+<text x="968.0" y="171.5" text-anchor="end" class="tick-y">100%</text>
+<line x1="1178.6" y1="168.0" x2="1178.6" y2="414.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3" />
+<text x="999.6" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M2</text>
+<text x="1050.7" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M3</text>
+<text x="1101.9" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M4</text>
+<text x="1153.0" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M5</text>
+<text x="1204.1" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">7B</text>
+<text x="1255.3" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">13B</text>
+<text x="1306.4" y="430.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">32B</text>
+<polyline points="1090.86,413.61 1112.86,413.41" fill="none" stroke="#ea580c" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="1090.86,321.31 1098.19,318.75 1105.52,317.57 1112.86,320.52" fill="none" stroke="#ea580c" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="1142.00,317.57 1149.33,315.99 1156.67,314.03 1164.00,317.96" fill="none" stroke="#ea580c" stroke-opacity="0.6" stroke-width="1.5" />
+<circle cx="1306.43" cy="219.96" r="4.75" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | BBH | 0shot | k=1: 78.88%</title></circle>
+<text x="1306.4" y="209.5" text-anchor="middle" class="val-label" fill="#ea580c">78.9%</text>
+<circle cx="1255.29" cy="242.59" r="4.75" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | BBH | 0shot | k=1: 69.68%</title></circle>
+<text x="1255.3" y="232.1" text-anchor="middle" class="val-label" fill="#ea580c">69.7%</text>
+<circle cx="1204.14" cy="264.83" r="4.75" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | BBH | 0shot | k=1: 60.64%</title></circle>
+<text x="1204.1" y="254.3" text-anchor="middle" class="val-label" fill="#ea580c">60.6%</text>
+<circle cx="999.57" cy="414.00" r="4.75" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BBH | 0shot | k=1: 0.00%</title></circle>
+<polygon points="999.57,307.97 993.63,318.08 1005.51,318.08" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BBH | 3shot | k=1: 40.88%</title></polygon>
+<text x="999.6" y="302.9" text-anchor="middle" class="val-label" fill="#ea580c">40.9%</text>
+<circle cx="1050.71" cy="321.31" r="4.75" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | BBH | 0shot | k=1: 37.68%</title></circle>
+<text x="1050.7" y="310.8" text-anchor="middle" class="val-label" fill="#ea580c">37.7%</text>
+<circle cx="1090.86" cy="413.61" r="4.75" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BBH | 0shot | k=1: 0.16%</title></circle>
+<circle cx="1112.86" cy="413.41" r="5.70" fill="#ea580c" fill-opacity="0.78" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 0shot | k=3: 0.24%</title></circle>
+<polygon points="1090.86,315.84 1084.92,325.95 1096.79,325.95" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BBH | 3shot | k=1: 37.68%</title></polygon>
+<polygon points="1098.19,312.74 1091.66,323.86 1104.72,323.86" fill="#ea580c" fill-opacity="0.56" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 3shot | k=2: 38.72%</title></polygon>
+<polygon points="1105.52,311.01 1098.40,323.14 1112.65,323.14" fill="#ea580c" fill-opacity="0.78" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 3shot | k=3: 39.20%</title></polygon>
+<polygon points="1112.86,313.42 1105.14,326.56 1120.58,326.56" fill="#ea580c" fill-opacity="1.00" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 3shot | k=4: 38.00%</title></polygon>
+<text x="1101.9" y="307.1" text-anchor="middle" class="val-label" fill="#ea580c">39.2%</text>
+<circle cx="1142.00" cy="317.57" r="4.75" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | BBH | 0shot | k=1: 39.20%</title></circle>
+<circle cx="1149.33" cy="315.99" r="5.22" fill="#ea580c" fill-opacity="0.56" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BBH | 0shot | k=2: 39.84%</title></circle>
+<circle cx="1156.67" cy="314.03" r="5.70" fill="#ea580c" fill-opacity="0.78" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BBH | 0shot | k=3: 40.64%</title></circle>
+<circle cx="1164.00" cy="317.96" r="6.17" fill="#ea580c" fill-opacity="1.00" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BBH | 0shot | k=4: 39.04%</title></circle>
+<text x="1153.0" y="303.5" text-anchor="middle" class="val-label" fill="#ea580c">40.6%</text>
+<rect x="34.0" y="490.0" width="416.0" height="322.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="8" />
+<rect x="46.0" y="502.0" width="4" height="16" rx="2" fill="#dc2626" />
+<text x="56.0" y="515.0" class="panel-title">ARC-Challenge</text>
+<text x="438.0" y="514.0" text-anchor="end" class="panel-sub">Near-OOD (n=1,172)</text>
+<line x1="78.0" y1="778.0" x2="436.0" y2="778.0" stroke="#cbd5e1" stroke-width="1" />
+<text x="72.0" y="781.5" text-anchor="end" class="tick-y">0%</text>
+<line x1="78.0" y1="728.8" x2="436.0" y2="728.8" stroke="#f1f5f9" stroke-width="1" />
+<text x="72.0" y="732.3" text-anchor="end" class="tick-y">20%</text>
+<line x1="78.0" y1="679.6" x2="436.0" y2="679.6" stroke="#f1f5f9" stroke-width="1" />
+<text x="72.0" y="683.1" text-anchor="end" class="tick-y">40%</text>
+<line x1="78.0" y1="630.4" x2="436.0" y2="630.4" stroke="#f1f5f9" stroke-width="1" />
+<text x="72.0" y="633.9" text-anchor="end" class="tick-y">60%</text>
+<line x1="78.0" y1="581.2" x2="436.0" y2="581.2" stroke="#f1f5f9" stroke-width="1" />
+<text x="72.0" y="584.7" text-anchor="end" class="tick-y">80%</text>
+<line x1="78.0" y1="532.0" x2="436.0" y2="532.0" stroke="#f1f5f9" stroke-width="1" />
+<text x="72.0" y="535.5" text-anchor="end" class="tick-y">100%</text>
+<line x1="282.6" y1="532.0" x2="282.6" y2="778.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3" />
+<text x="103.6" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M2</text>
+<text x="154.7" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M3</text>
+<text x="205.9" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M4</text>
+<text x="257.0" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M5</text>
+<text x="308.1" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">7B</text>
+<text x="359.3" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">13B</text>
+<text x="410.4" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">32B</text>
+<polyline points="194.86,777.79 216.86,777.58" fill="none" stroke="#dc2626" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="194.86,682.08 202.19,679.56 209.52,676.41 216.86,677.88" fill="none" stroke="#dc2626" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="246.00,709.57 253.33,708.10 260.67,708.94 268.00,707.26" fill="none" stroke="#dc2626" stroke-opacity="0.6" stroke-width="1.5" />
+<circle cx="410.43" cy="550.26" r="4.75" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | ARC-Challenge | 0shot | k=1: 92.58%</title></circle>
+<text x="410.4" y="566.8" text-anchor="middle" class="val-label" fill="#dc2626">92.6%</text>
+<circle cx="359.29" cy="568.10" r="4.75" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | ARC-Challenge | 0shot | k=1: 85.32%</title></circle>
+<text x="359.3" y="557.6" text-anchor="middle" class="val-label" fill="#dc2626">85.3%</text>
+<circle cx="308.14" cy="587.20" r="4.75" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | ARC-Challenge | 0shot | k=1: 77.56%</title></circle>
+<text x="308.1" y="576.7" text-anchor="middle" class="val-label" fill="#dc2626">77.6%</text>
+<circle cx="103.57" cy="778.00" r="4.75" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | ARC-Challenge | 0shot | k=1: 0.00%</title></circle>
+<polygon points="103.57,673.89 97.63,683.99 109.51,683.99" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | ARC-Challenge | 3shot | k=1: 40.10%</title></polygon>
+<text x="103.6" y="668.8" text-anchor="middle" class="val-label" fill="#dc2626">40.1%</text>
+<circle cx="154.71" cy="710.83" r="4.75" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | ARC-Challenge | 0shot | k=1: 27.30%</title></circle>
+<text x="154.7" y="700.3" text-anchor="middle" class="val-label" fill="#dc2626">27.3%</text>
+<circle cx="194.86" cy="777.79" r="4.75" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | ARC-Challenge | 0shot | k=1: 0.09%</title></circle>
+<circle cx="216.86" cy="777.58" r="5.70" fill="#dc2626" fill-opacity="0.78" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 0shot | k=3: 0.17%</title></circle>
+<polygon points="194.86,676.61 188.92,686.72 200.79,686.72" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | ARC-Challenge | 3shot | k=1: 38.99%</title></polygon>
+<polygon points="202.19,673.55 195.66,684.67 208.72,684.67" fill="#dc2626" fill-opacity="0.56" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 3shot | k=2: 40.02%</title></polygon>
+<polygon points="209.52,669.85 202.40,681.98 216.65,681.98" fill="#dc2626" fill-opacity="0.78" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 3shot | k=3: 41.30%</title></polygon>
+<polygon points="216.86,670.78 209.14,683.91 224.58,683.91" fill="#dc2626" fill-opacity="1.00" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 3shot | k=4: 40.70%</title></polygon>
+<text x="205.9" y="665.9" text-anchor="middle" class="val-label" fill="#dc2626">41.3%</text>
+<circle cx="246.00" cy="709.57" r="4.75" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | ARC-Challenge | 0shot | k=1: 27.82%</title></circle>
+<circle cx="253.33" cy="708.10" r="5.22" fill="#dc2626" fill-opacity="0.56" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | ARC-Challenge | 0shot | k=2: 28.41%</title></circle>
+<circle cx="260.67" cy="708.94" r="5.70" fill="#dc2626" fill-opacity="0.78" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | ARC-Challenge | 0shot | k=3: 28.07%</title></circle>
+<circle cx="268.00" cy="707.26" r="6.17" fill="#dc2626" fill-opacity="1.00" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | ARC-Challenge | 0shot | k=4: 28.75%</title></circle>
+<text x="257.0" y="696.8" text-anchor="middle" class="val-label" fill="#dc2626">28.1%</text>
+<rect x="482.0" y="490.0" width="416.0" height="322.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="8" />
+<rect x="494.0" y="502.0" width="4" height="16" rx="2" fill="#7c3aed" />
+<text x="504.0" y="515.0" class="panel-title">GSM8K</text>
+<text x="886.0" y="514.0" text-anchor="end" class="panel-sub">Far-OOD (n=1,319)</text>
+<line x1="526.0" y1="778.0" x2="884.0" y2="778.0" stroke="#cbd5e1" stroke-width="1" />
+<text x="520.0" y="781.5" text-anchor="end" class="tick-y">0%</text>
+<line x1="526.0" y1="728.8" x2="884.0" y2="728.8" stroke="#f1f5f9" stroke-width="1" />
+<text x="520.0" y="732.3" text-anchor="end" class="tick-y">20%</text>
+<line x1="526.0" y1="679.6" x2="884.0" y2="679.6" stroke="#f1f5f9" stroke-width="1" />
+<text x="520.0" y="683.1" text-anchor="end" class="tick-y">40%</text>
+<line x1="526.0" y1="630.4" x2="884.0" y2="630.4" stroke="#f1f5f9" stroke-width="1" />
+<text x="520.0" y="633.9" text-anchor="end" class="tick-y">60%</text>
+<line x1="526.0" y1="581.2" x2="884.0" y2="581.2" stroke="#f1f5f9" stroke-width="1" />
+<text x="520.0" y="584.7" text-anchor="end" class="tick-y">80%</text>
+<line x1="526.0" y1="532.0" x2="884.0" y2="532.0" stroke="#f1f5f9" stroke-width="1" />
+<text x="520.0" y="535.5" text-anchor="end" class="tick-y">100%</text>
+<line x1="730.6" y1="532.0" x2="730.6" y2="778.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3" />
+<text x="551.6" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M2</text>
+<text x="602.7" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M3</text>
+<text x="653.9" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M4</text>
+<text x="705.0" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M5</text>
+<text x="756.1" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">7B</text>
+<text x="807.3" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">13B</text>
+<text x="858.4" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">32B</text>
+<polyline points="642.86,778.00 664.86,778.00" fill="none" stroke="#7c3aed" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="642.86,705.64 650.19,705.08 657.52,704.70 664.86,704.89" fill="none" stroke="#7c3aed" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="694.00,704.89 701.33,705.64 708.67,701.53 716.00,703.77" fill="none" stroke="#7c3aed" stroke-opacity="0.6" stroke-width="1.5" />
+<circle cx="858.43" cy="550.65" r="4.75" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | GSM8K | 0shot | k=1: 92.42%</title></circle>
+<text x="858.4" y="567.2" text-anchor="middle" class="val-label" fill="#7c3aed">92.4%</text>
+<circle cx="807.29" cy="558.11" r="4.75" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | GSM8K | 0shot | k=1: 89.39%</title></circle>
+<text x="807.3" y="574.6" text-anchor="middle" class="val-label" fill="#7c3aed">89.4%</text>
+<circle cx="756.14" cy="565.94" r="4.75" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | GSM8K | 0shot | k=1: 86.20%</title></circle>
+<text x="756.1" y="555.4" text-anchor="middle" class="val-label" fill="#7c3aed">86.2%</text>
+<circle cx="551.57" cy="778.00" r="4.75" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | GSM8K | 0shot | k=1: 0.00%</title></circle>
+<polygon points="551.57,706.89 545.63,716.99 557.51,716.99" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | GSM8K | 3shot | k=1: 26.69%</title></polygon>
+<text x="551.6" y="701.9" text-anchor="middle" class="val-label" fill="#7c3aed">26.7%</text>
+<circle cx="602.71" cy="704.14" r="4.75" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | GSM8K | 0shot | k=1: 30.02%</title></circle>
+<text x="602.7" y="693.6" text-anchor="middle" class="val-label" fill="#7c3aed">30.0%</text>
+<circle cx="642.86" cy="778.00" r="4.75" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | GSM8K | 0shot | k=1: 0.00%</title></circle>
+<circle cx="664.86" cy="778.00" r="5.70" fill="#7c3aed" fill-opacity="0.78" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 0shot | k=3: 0.00%</title></circle>
+<polygon points="642.86,700.17 636.92,710.28 648.79,710.28" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | GSM8K | 3shot | k=1: 29.42%</title></polygon>
+<polygon points="650.19,699.07 643.66,710.18 656.72,710.18" fill="#7c3aed" fill-opacity="0.56" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 3shot | k=2: 29.64%</title></polygon>
+<polygon points="657.52,698.15 650.40,710.28 664.65,710.28" fill="#7c3aed" fill-opacity="0.78" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 3shot | k=3: 29.80%</title></polygon>
+<polygon points="664.86,697.79 657.14,710.93 672.58,710.93" fill="#7c3aed" fill-opacity="1.00" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 3shot | k=4: 29.72%</title></polygon>
+<text x="653.9" y="694.2" text-anchor="middle" class="val-label" fill="#7c3aed">29.8%</text>
+<circle cx="694.00" cy="704.89" r="4.75" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | GSM8K | 0shot | k=1: 29.72%</title></circle>
+<circle cx="701.33" cy="705.64" r="5.22" fill="#7c3aed" fill-opacity="0.56" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | GSM8K | 0shot | k=2: 29.42%</title></circle>
+<circle cx="708.67" cy="701.53" r="5.70" fill="#7c3aed" fill-opacity="0.78" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | GSM8K | 0shot | k=3: 31.08%</title></circle>
+<circle cx="716.00" cy="703.77" r="6.17" fill="#7c3aed" fill-opacity="1.00" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | GSM8K | 0shot | k=4: 30.17%</title></circle>
+<text x="705.0" y="691.0" text-anchor="middle" class="val-label" fill="#7c3aed">31.1%</text>
+<rect x="930.0" y="490.0" width="416.0" height="322.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="8" />
+<rect x="942.0" y="502.0" width="4" height="16" rx="2" fill="#334155" />
+<text x="952.0" y="515.0" class="panel-title">MMLU</text>
+<text x="1334.0" y="514.0" text-anchor="end" class="panel-sub">Control (n=570)</text>
+<line x1="974.0" y1="778.0" x2="1332.0" y2="778.0" stroke="#cbd5e1" stroke-width="1" />
+<text x="968.0" y="781.5" text-anchor="end" class="tick-y">0%</text>
+<line x1="974.0" y1="728.8" x2="1332.0" y2="728.8" stroke="#f1f5f9" stroke-width="1" />
+<text x="968.0" y="732.3" text-anchor="end" class="tick-y">20%</text>
+<line x1="974.0" y1="679.6" x2="1332.0" y2="679.6" stroke="#f1f5f9" stroke-width="1" />
+<text x="968.0" y="683.1" text-anchor="end" class="tick-y">40%</text>
+<line x1="974.0" y1="630.4" x2="1332.0" y2="630.4" stroke="#f1f5f9" stroke-width="1" />
+<text x="968.0" y="633.9" text-anchor="end" class="tick-y">60%</text>
+<line x1="974.0" y1="581.2" x2="1332.0" y2="581.2" stroke="#f1f5f9" stroke-width="1" />
+<text x="968.0" y="584.7" text-anchor="end" class="tick-y">80%</text>
+<line x1="974.0" y1="532.0" x2="1332.0" y2="532.0" stroke="#f1f5f9" stroke-width="1" />
+<text x="968.0" y="535.5" text-anchor="end" class="tick-y">100%</text>
+<line x1="1178.6" y1="532.0" x2="1178.6" y2="778.0" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3" />
+<text x="999.6" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M2</text>
+<text x="1050.7" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M3</text>
+<text x="1101.9" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M4</text>
+<text x="1153.0" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">M5</text>
+<text x="1204.1" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">7B</text>
+<text x="1255.3" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">13B</text>
+<text x="1306.4" y="794.0" text-anchor="middle" class="tick-x" style="font-size: 10px;">32B</text>
+<polyline points="1090.86,778.00 1112.86,778.00" fill="none" stroke="#334155" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="1090.86,720.17 1098.19,713.69 1105.52,718.87 1112.86,718.87" fill="none" stroke="#334155" stroke-opacity="0.6" stroke-width="1.5" />
+<polyline points="1142.00,708.08 1149.33,714.13 1156.67,702.47 1164.00,704.20" fill="none" stroke="#334155" stroke-opacity="0.6" stroke-width="1.5" />
+<circle cx="1306.43" cy="593.28" r="4.75" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-0325-32B-Instruct | MMLU | 0shot | k=1: 75.09%</title></circle>
+<text x="1306.4" y="582.8" text-anchor="middle" class="val-label" fill="#334155">75.1%</text>
+<circle cx="1255.29" cy="617.88" r="4.75" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-13B-Instruct | MMLU | 0shot | k=1: 65.09%</title></circle>
+<text x="1255.3" y="607.4" text-anchor="middle" class="val-label" fill="#334155">65.1%</text>
+<circle cx="1204.14" cy="629.54" r="4.75" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>allenai/OLMo-2-1124-7B-Instruct | MMLU | 0shot | k=1: 60.35%</title></circle>
+<text x="1204.1" y="619.0" text-anchor="middle" class="val-label" fill="#334155">60.4%</text>
+<circle cx="999.57" cy="778.00" r="4.75" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | MMLU | 0shot | k=1: 0.00%</title></circle>
+<polygon points="999.57,722.47 993.63,732.58 1005.51,732.58" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | MMLU | 3shot | k=1: 20.35%</title></polygon>
+<text x="999.6" y="717.4" text-anchor="middle" class="val-label" fill="#334155">20.4%</text>
+<circle cx="1050.71" cy="706.79" r="4.75" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | MMLU | 0shot | k=1: 28.95%</title></circle>
+<text x="1050.7" y="696.3" text-anchor="middle" class="val-label" fill="#334155">28.9%</text>
+<circle cx="1090.86" cy="778.00" r="4.75" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | MMLU | 0shot | k=1: 0.00%</title></circle>
+<circle cx="1112.86" cy="778.00" r="5.70" fill="#334155" fill-opacity="0.78" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 0shot | k=3: 0.00%</title></circle>
+<polygon points="1090.86,714.71 1084.92,724.81 1096.79,724.81" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | MMLU | 3shot | k=1: 23.51%</title></polygon>
+<polygon points="1098.19,707.69 1091.66,718.80 1104.72,718.80" fill="#334155" fill-opacity="0.56" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 3shot | k=2: 26.14%</title></polygon>
+<polygon points="1105.52,712.32 1098.40,724.45 1112.65,724.45" fill="#334155" fill-opacity="0.78" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 3shot | k=3: 24.04%</title></polygon>
+<polygon points="1112.86,711.77 1105.14,724.91 1120.58,724.91" fill="#334155" fill-opacity="1.00" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 3shot | k=4: 24.04%</title></polygon>
+<text x="1101.9" y="703.2" text-anchor="middle" class="val-label" fill="#334155">24.0%</text>
+<circle cx="1142.00" cy="708.08" r="4.75" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | MMLU | 0shot | k=1: 28.42%</title></circle>
+<circle cx="1149.33" cy="714.13" r="5.22" fill="#334155" fill-opacity="0.56" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | MMLU | 0shot | k=2: 25.96%</title></circle>
+<circle cx="1156.67" cy="702.47" r="5.70" fill="#334155" fill-opacity="0.78" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | MMLU | 0shot | k=3: 30.70%</title></circle>
+<circle cx="1164.00" cy="704.20" r="6.17" fill="#334155" fill-opacity="1.00" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | MMLU | 0shot | k=4: 30.00%</title></circle>
+<text x="1153.0" y="692.0" text-anchor="middle" class="val-label" fill="#334155">30.7%</text>
+<text x="690.0" y="846" text-anchor="middle" class="axis-title">Model (Seed 42; labels show k=3 for M4/M5 and k=1 for single-pass models)</text>
+</svg>
+</div></section>
+<section class="card"><h2>3. 1B Experimental Matrix Zoom (M2–M5, k=1→3 labels)</h2><div class="svg-wrap"><svg xmlns="http://www.w3.org/2000/svg" width="1440" height="740" viewBox="0 0 1440 740" role="img" aria-label="Seed 42 1B Experimental Arms Zoom (M2, M3, M4, M5)">
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+  .title { font-size: 18px; font-weight: 700; fill: #0f172a; }
+  .subtitle { font-size: 12px; fill: #475569; }
+  .panel-title { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+  .panel-sub { font-size: 10.5px; fill: #64748b; }
+  .axis-title { font-size: 12px; font-weight: 600; fill: #1e293b; }
+  .tick-y { font-size: 10.5px; fill: #475569; }
+  .tick-x { font-size: 11.5px; font-weight: 700; fill: #0f172a; }
+  .tick-x-sub { font-size: 9.5px; fill: #64748b; }
+  .legend-head { font-size: 11px; font-weight: 700; fill: #0f172a; }
+  .legend-item { font-size: 10.5px; fill: #334155; }
+  .val-label { font-size: 9.2px; font-weight: 600; }
+  .group-badge { font-size: 10px; font-weight: 700; fill: #64748b; letter-spacing: 0.4px; }
+</style>
+<rect x="0" y="0" width="1440" height="740" fill="#ffffff" rx="10" />
+<text x="34" y="34" class="title">LLM-Looping (Seed 42) — 1B Experimental Matrix Zoom (M2–M5, 0–75%)</text>
+<text x="34" y="54" class="subtitle">Focused view of the 2×2 student arms with connected k=1..4 loop trajectories and exact value labels (primary strict parser).</text>
+<rect x="34.0" y="66.0" width="1372.0" height="74" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" rx="8" />
+<text x="48.0" y="90.0" class="legend-head">Benchmark (Colour):</text>
+<rect x="184.0" y="80.0" width="11" height="11" rx="2.5" fill="#2563eb" />
+<text x="200.0" y="89.5" class="legend-item">BoardgameQA</text>
+<rect x="385.2" y="80.0" width="11" height="11" rx="2.5" fill="#0d9488" />
+<text x="401.2" y="89.5" class="legend-item">TabFact</text>
+<rect x="586.3" y="80.0" width="11" height="11" rx="2.5" fill="#ea580c" />
+<text x="602.3" y="89.5" class="legend-item">BBH</text>
+<rect x="787.5" y="80.0" width="11" height="11" rx="2.5" fill="#dc2626" />
+<text x="803.5" y="89.5" class="legend-item">ARC-Challenge</text>
+<rect x="988.7" y="80.0" width="11" height="11" rx="2.5" fill="#7c3aed" />
+<text x="1004.7" y="89.5" class="legend-item">GSM8K</text>
+<rect x="1189.8" y="80.0" width="11" height="11" rx="2.5" fill="#334155" />
+<text x="1205.8" y="89.5" class="legend-item">MMLU</text>
+<text x="48.0" y="120.0" class="legend-head">Loop Depth k (Alpha &amp; Size):</text>
+<circle cx="240.00" cy="116.00" r="5.00" fill="#1e293b" fill-opacity="0.32" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.45"></circle>
+<text x="251.0" y="120.0" class="legend-item">k=1 (32%)</text>
+<circle cx="328.00" cy="116.00" r="5.50" fill="#1e293b" fill-opacity="0.56" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="339.0" y="120.0" class="legend-item">k=2 (56%)</text>
+<circle cx="416.00" cy="116.00" r="6.00" fill="#1e293b" fill-opacity="0.78" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="427.0" y="120.0" class="legend-item">k=3 (78%)</text>
+<circle cx="504.00" cy="116.00" r="6.50" fill="#1e293b" fill-opacity="1.00" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="515.0" y="120.0" class="legend-item">k=4 (100%)</text>
+<text x="733.7" y="120.0" class="legend-head">Prompt (Shape):</text>
+<circle cx="839.72" cy="116.00" r="6.50" fill="#1e293b" fill-opacity="1.00" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></circle>
+<text x="851.7" y="120.0" class="legend-item">0-shot (Circle)</text>
+<polygon points="965.72,108.53 957.60,122.35 973.85,122.35" fill="#1e293b" fill-opacity="1.00" stroke="#1e293b" stroke-opacity="0.95" stroke-width="1.25"></polygon>
+<text x="977.7" y="120.0" class="legend-item">3-shot (Triangle; 32B uses 3-shot on BGQA)</text>
+<text x="240.5" y="676" text-anchor="middle" class="tick-x">M2</text>
+<text x="240.5" y="692" text-anchor="middle" class="tick-x-sub">1B Base (16L)</text>
+<rect x="407.0" y="154" width="333.0" height="498" fill="#f8fafc" />
+<text x="573.5" y="676" text-anchor="middle" class="tick-x">M3</text>
+<text x="573.5" y="692" text-anchor="middle" class="tick-x-sub">1B Std FT (16L)</text>
+<text x="906.5" y="676" text-anchor="middle" class="tick-x">M4</text>
+<text x="906.5" y="692" text-anchor="middle" class="tick-x-sub">1B Loop Neutral</text>
+<rect x="1073.0" y="154" width="333.0" height="498" fill="#f8fafc" />
+<text x="1239.5" y="676" text-anchor="middle" class="tick-x">M5</text>
+<text x="1239.5" y="692" text-anchor="middle" class="tick-x-sub">1B Loop FT</text>
+<line x1="74" y1="652.0" x2="1406" y2="652.0" stroke="#cbd5e1" stroke-width="1" />
+<text x="64" y="656.0" text-anchor="end" class="tick-y">0%</text>
+<line x1="74" y1="585.6" x2="1406" y2="585.6" stroke="#e2e8f0" stroke-width="1" />
+<text x="64" y="589.6" text-anchor="end" class="tick-y">10%</text>
+<line x1="74" y1="519.2" x2="1406" y2="519.2" stroke="#e2e8f0" stroke-width="1" />
+<text x="64" y="523.2" text-anchor="end" class="tick-y">20%</text>
+<line x1="74" y1="452.8" x2="1406" y2="452.8" stroke="#e2e8f0" stroke-width="1" />
+<text x="64" y="456.8" text-anchor="end" class="tick-y">30%</text>
+<line x1="74" y1="386.4" x2="1406" y2="386.4" stroke="#e2e8f0" stroke-width="1" />
+<text x="64" y="390.4" text-anchor="end" class="tick-y">40%</text>
+<line x1="74" y1="320.0" x2="1406" y2="320.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="64" y="324.0" text-anchor="end" class="tick-y">50%</text>
+<line x1="74" y1="253.6" x2="1406" y2="253.6" stroke="#e2e8f0" stroke-width="1" />
+<text x="64" y="257.6" text-anchor="end" class="tick-y">60%</text>
+<line x1="74" y1="187.2" x2="1406" y2="187.2" stroke="#e2e8f0" stroke-width="1" />
+<text x="64" y="191.2" text-anchor="end" class="tick-y">70%</text>
+<line x1="74" y1="154" x2="74" y2="652" stroke="#334155" stroke-width="1.2" />
+<text x="20" y="403.0" text-anchor="middle" transform="rotate(-90 20 403.0)" class="axis-title">Raw Accuracy (%)</text>
+<text x="740.0" y="726" text-anchor="middle" class="axis-title">1B Model Arm (Seed 42)</text>
+<text x="118.4" y="148" text-anchor="middle" class="val-label" fill="#2563eb">BGQA</text>
+<text x="167.2" y="148" text-anchor="middle" class="val-label" fill="#0d9488">TabF</text>
+<text x="216.1" y="148" text-anchor="middle" class="val-label" fill="#ea580c">BBH</text>
+<text x="264.9" y="148" text-anchor="middle" class="val-label" fill="#dc2626">ARC</text>
+<text x="313.8" y="148" text-anchor="middle" class="val-label" fill="#7c3aed">GSM</text>
+<text x="362.6" y="148" text-anchor="middle" class="val-label" fill="#334155">MMLU</text>
+<text x="451.4" y="148" text-anchor="middle" class="val-label" fill="#2563eb">BGQA</text>
+<text x="500.2" y="148" text-anchor="middle" class="val-label" fill="#0d9488">TabF</text>
+<text x="549.1" y="148" text-anchor="middle" class="val-label" fill="#ea580c">BBH</text>
+<text x="597.9" y="148" text-anchor="middle" class="val-label" fill="#dc2626">ARC</text>
+<text x="646.8" y="148" text-anchor="middle" class="val-label" fill="#7c3aed">GSM</text>
+<text x="695.6" y="148" text-anchor="middle" class="val-label" fill="#334155">MMLU</text>
+<text x="784.4" y="148" text-anchor="middle" class="val-label" fill="#2563eb">BGQA</text>
+<text x="833.2" y="148" text-anchor="middle" class="val-label" fill="#0d9488">TabF</text>
+<text x="882.1" y="148" text-anchor="middle" class="val-label" fill="#ea580c">BBH</text>
+<text x="930.9" y="148" text-anchor="middle" class="val-label" fill="#dc2626">ARC</text>
+<text x="979.8" y="148" text-anchor="middle" class="val-label" fill="#7c3aed">GSM</text>
+<text x="1028.6" y="148" text-anchor="middle" class="val-label" fill="#334155">MMLU</text>
+<text x="1117.4" y="148" text-anchor="middle" class="val-label" fill="#2563eb">BGQA</text>
+<text x="1166.2" y="148" text-anchor="middle" class="val-label" fill="#0d9488">TabF</text>
+<text x="1215.1" y="148" text-anchor="middle" class="val-label" fill="#ea580c">BBH</text>
+<text x="1263.9" y="148" text-anchor="middle" class="val-label" fill="#dc2626">ARC</text>
+<text x="1312.8" y="148" text-anchor="middle" class="val-label" fill="#7c3aed">GSM</text>
+<text x="1361.6" y="148" text-anchor="middle" class="val-label" fill="#334155">MMLU</text>
+<polyline points="918.92,651.43 942.92,650.87" fill="none" stroke="#dc2626" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="870.08,650.94 894.08,650.41" fill="none" stroke="#ea580c" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="772.42,649.34 796.42,650.67" fill="none" stroke="#2563eb" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="967.75,652.00 991.75,652.00" fill="none" stroke="#7c3aed" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="1016.58,652.00 1040.58,652.00" fill="none" stroke="#334155" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="821.25,652.00 845.25,651.34" fill="none" stroke="#0d9488" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="918.92,393.09 926.92,386.29 934.92,377.79 942.92,381.75" fill="none" stroke="#dc2626" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="870.08,401.80 878.08,394.90 886.08,391.71 894.08,399.68" fill="none" stroke="#ea580c" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="772.42,454.13 780.42,462.10 788.42,463.42 796.42,472.72" fill="none" stroke="#2563eb" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="967.75,456.68 975.75,455.17 983.75,454.16 991.75,454.66" fill="none" stroke="#7c3aed" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="1016.58,495.90 1024.58,478.43 1032.58,492.41 1040.58,492.41" fill="none" stroke="#334155" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="821.25,327.97 829.25,330.62 837.25,341.91 845.25,337.93" fill="none" stroke="#0d9488" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="1251.92,467.30 1259.92,463.34 1267.92,465.60 1275.92,461.07" fill="none" stroke="#dc2626" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="1203.08,391.71 1211.08,387.46 1219.08,382.15 1227.08,392.77" fill="none" stroke="#ea580c" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="1105.42,232.35 1113.42,238.99 1121.42,228.37 1129.42,227.04" fill="none" stroke="#2563eb" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="1300.75,454.66 1308.75,456.68 1316.75,445.60 1324.75,451.64" fill="none" stroke="#7c3aed" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="1349.58,463.28 1357.58,479.59 1365.58,448.14 1373.58,452.80" fill="none" stroke="#334155" stroke-opacity="0.65" stroke-width="1.6" />
+<polyline points="1154.25,238.99 1162.25,248.29 1170.25,252.94 1178.25,237.66" fill="none" stroke="#0d9488" stroke-opacity="0.65" stroke-width="1.6" />
+<circle cx="264.92" cy="652.00" r="5.25" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | ARC-Challenge | 0shot | k=1: 0.00%</title></circle>
+<circle cx="216.08" cy="652.00" r="5.25" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BBH | 0shot | k=1: 0.00%</title></circle>
+<circle cx="118.42" cy="652.00" r="5.25" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BoardgameQA | 0shot | k=1: 0.00%</title></circle>
+<circle cx="313.75" cy="652.00" r="5.25" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | GSM8K | 0shot | k=1: 0.00%</title></circle>
+<circle cx="362.58" cy="652.00" r="5.25" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | MMLU | 0shot | k=1: 0.00%</title></circle>
+<circle cx="167.25" cy="652.00" r="5.25" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | TabFact | 0shot | k=1: 0.00%</title></circle>
+<polygon points="264.92,379.68 258.35,390.85 271.48,390.85" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | ARC-Challenge | 3shot | k=1: 40.10%</title></polygon>
+<polygon points="216.08,374.52 209.52,385.69 222.65,385.69" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BBH | 3shot | k=1: 40.88%</title></polygon>
+<polygon points="118.42,424.19 111.85,435.36 124.98,435.36" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | BoardgameQA | 3shot | k=1: 33.40%</title></polygon>
+<polygon points="313.75,468.76 307.19,479.93 320.31,479.93" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | GSM8K | 3shot | k=1: 26.69%</title></polygon>
+<polygon points="362.58,510.83 356.02,522.00 369.15,522.00" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | MMLU | 3shot | k=1: 20.35%</title></polygon>
+<polygon points="167.25,351.15 160.69,362.32 173.81,362.32" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m2 | TabFact | 3shot | k=1: 44.40%</title></polygon>
+<circle cx="597.92" cy="470.70" r="5.25" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | ARC-Challenge | 0shot | k=1: 27.30%</title></circle>
+<circle cx="549.08" cy="401.80" r="5.25" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | BBH | 0shot | k=1: 37.68%</title></circle>
+<circle cx="451.42" cy="232.35" r="5.25" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | BoardgameQA | 0shot | k=1: 63.20%</title></circle>
+<circle cx="646.75" cy="452.65" r="5.25" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | GSM8K | 0shot | k=1: 30.02%</title></circle>
+<circle cx="695.58" cy="459.79" r="5.25" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | MMLU | 0shot | k=1: 28.95%</title></circle>
+<circle cx="500.25" cy="251.61" r="5.25" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m3 | TabFact | 0shot | k=1: 60.30%</title></circle>
+<circle cx="918.92" cy="651.43" r="5.25" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | ARC-Challenge | 0shot | k=1: 0.09%</title></circle>
+<circle cx="942.92" cy="650.87" r="6.30" fill="#dc2626" fill-opacity="0.78" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 0shot | k=3: 0.17%</title></circle>
+<circle cx="870.08" cy="650.94" r="5.25" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BBH | 0shot | k=1: 0.16%</title></circle>
+<circle cx="894.08" cy="650.41" r="6.30" fill="#ea580c" fill-opacity="0.78" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 0shot | k=3: 0.24%</title></circle>
+<circle cx="772.42" cy="649.34" r="5.25" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BoardgameQA | 0shot | k=1: 0.40%</title></circle>
+<circle cx="796.42" cy="650.67" r="6.30" fill="#2563eb" fill-opacity="0.78" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 0shot | k=3: 0.20%</title></circle>
+<circle cx="967.75" cy="652.00" r="5.25" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | GSM8K | 0shot | k=1: 0.00%</title></circle>
+<circle cx="991.75" cy="652.00" r="6.30" fill="#7c3aed" fill-opacity="0.78" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 0shot | k=3: 0.00%</title></circle>
+<circle cx="1016.58" cy="652.00" r="5.25" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | MMLU | 0shot | k=1: 0.00%</title></circle>
+<circle cx="1040.58" cy="652.00" r="6.30" fill="#334155" fill-opacity="0.78" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 0shot | k=3: 0.00%</title></circle>
+<circle cx="821.25" cy="652.00" r="5.25" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | TabFact | 0shot | k=1: 0.00%</title></circle>
+<circle cx="845.25" cy="651.34" r="6.30" fill="#0d9488" fill-opacity="0.78" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 0shot | k=3: 0.10%</title></circle>
+<polygon points="918.92,387.05 912.35,398.22 925.48,398.22" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | ARC-Challenge | 3shot | k=1: 38.99%</title></polygon>
+<polygon points="926.92,379.65 919.70,391.93 934.14,391.93" fill="#dc2626" fill-opacity="0.56" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 3shot | k=2: 40.02%</title></polygon>
+<polygon points="934.92,370.54 927.04,383.95 942.79,383.95" fill="#dc2626" fill-opacity="0.78" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 3shot | k=3: 41.30%</title></polygon>
+<polygon points="942.92,373.91 934.39,388.43 951.45,388.43" fill="#dc2626" fill-opacity="1.00" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | ARC-Challenge | 3shot | k=4: 40.70%</title></polygon>
+<polygon points="870.08,395.77 863.52,406.94 876.65,406.94" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BBH | 3shot | k=1: 37.68%</title></polygon>
+<polygon points="878.08,388.26 870.86,400.54 885.30,400.54" fill="#ea580c" fill-opacity="0.56" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 3shot | k=2: 38.72%</title></polygon>
+<polygon points="886.08,384.47 878.21,397.87 893.96,397.87" fill="#ea580c" fill-opacity="0.78" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 3shot | k=3: 39.20%</title></polygon>
+<polygon points="894.08,391.83 885.55,406.35 902.61,406.35" fill="#ea580c" fill-opacity="1.00" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BBH | 3shot | k=4: 38.00%</title></polygon>
+<polygon points="772.42,448.09 765.85,459.26 778.98,459.26" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | BoardgameQA | 3shot | k=1: 29.80%</title></polygon>
+<polygon points="780.42,455.45 773.20,467.74 787.64,467.74" fill="#2563eb" fill-opacity="0.56" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 3shot | k=2: 28.60%</title></polygon>
+<polygon points="788.42,456.18 780.54,469.58 796.29,469.58" fill="#2563eb" fill-opacity="0.78" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 3shot | k=3: 28.40%</title></polygon>
+<polygon points="796.42,464.87 787.89,479.39 804.95,479.39" fill="#2563eb" fill-opacity="1.00" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | BoardgameQA | 3shot | k=4: 27.00%</title></polygon>
+<polygon points="967.75,450.64 961.19,461.81 974.31,461.81" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | GSM8K | 3shot | k=1: 29.42%</title></polygon>
+<polygon points="975.75,448.52 968.53,460.81 982.97,460.81" fill="#7c3aed" fill-opacity="0.56" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 3shot | k=2: 29.64%</title></polygon>
+<polygon points="983.75,446.91 975.88,460.32 991.62,460.32" fill="#7c3aed" fill-opacity="0.78" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 3shot | k=3: 29.80%</title></polygon>
+<polygon points="991.75,446.81 983.22,461.33 1000.28,461.33" fill="#7c3aed" fill-opacity="1.00" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | GSM8K | 3shot | k=4: 29.72%</title></polygon>
+<polygon points="1016.58,489.86 1010.02,501.03 1023.15,501.03" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | MMLU | 3shot | k=1: 23.51%</title></polygon>
+<polygon points="1024.58,471.79 1017.36,484.07 1031.80,484.07" fill="#334155" fill-opacity="0.56" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 3shot | k=2: 26.14%</title></polygon>
+<polygon points="1032.58,485.16 1024.71,498.57 1040.46,498.57" fill="#334155" fill-opacity="0.78" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 3shot | k=3: 24.04%</title></polygon>
+<polygon points="1040.58,484.56 1032.05,499.08 1049.11,499.08" fill="#334155" fill-opacity="1.00" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | MMLU | 3shot | k=4: 24.04%</title></polygon>
+<polygon points="821.25,321.93 814.69,333.10 827.81,333.10" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m4 | TabFact | 3shot | k=1: 48.80%</title></polygon>
+<polygon points="829.25,323.98 822.03,336.27 836.47,336.27" fill="#0d9488" fill-opacity="0.56" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 3shot | k=2: 48.40%</title></polygon>
+<polygon points="837.25,334.67 829.38,348.07 845.12,348.07" fill="#0d9488" fill-opacity="0.78" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 3shot | k=3: 46.70%</title></polygon>
+<polygon points="845.25,330.08 836.72,344.60 853.78,344.60" fill="#0d9488" fill-opacity="1.00" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m4 | TabFact | 3shot | k=4: 47.30%</title></polygon>
+<circle cx="1251.92" cy="467.30" r="5.25" fill="#dc2626" fill-opacity="0.32" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | ARC-Challenge | 0shot | k=1: 27.82%</title></circle>
+<circle cx="1259.92" cy="463.34" r="5.78" fill="#dc2626" fill-opacity="0.56" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | ARC-Challenge | 0shot | k=2: 28.41%</title></circle>
+<circle cx="1267.92" cy="465.60" r="6.30" fill="#dc2626" fill-opacity="0.78" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | ARC-Challenge | 0shot | k=3: 28.07%</title></circle>
+<circle cx="1275.92" cy="461.07" r="6.83" fill="#dc2626" fill-opacity="1.00" stroke="#dc2626" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | ARC-Challenge | 0shot | k=4: 28.75%</title></circle>
+<circle cx="1203.08" cy="391.71" r="5.25" fill="#ea580c" fill-opacity="0.32" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | BBH | 0shot | k=1: 39.20%</title></circle>
+<circle cx="1211.08" cy="387.46" r="5.78" fill="#ea580c" fill-opacity="0.56" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BBH | 0shot | k=2: 39.84%</title></circle>
+<circle cx="1219.08" cy="382.15" r="6.30" fill="#ea580c" fill-opacity="0.78" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BBH | 0shot | k=3: 40.64%</title></circle>
+<circle cx="1227.08" cy="392.77" r="6.83" fill="#ea580c" fill-opacity="1.00" stroke="#ea580c" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BBH | 0shot | k=4: 39.04%</title></circle>
+<circle cx="1105.42" cy="232.35" r="5.25" fill="#2563eb" fill-opacity="0.32" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | BoardgameQA | 0shot | k=1: 63.20%</title></circle>
+<circle cx="1113.42" cy="238.99" r="5.78" fill="#2563eb" fill-opacity="0.56" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BoardgameQA | 0shot | k=2: 62.20%</title></circle>
+<circle cx="1121.42" cy="228.37" r="6.30" fill="#2563eb" fill-opacity="0.78" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BoardgameQA | 0shot | k=3: 63.80%</title></circle>
+<circle cx="1129.42" cy="227.04" r="6.83" fill="#2563eb" fill-opacity="1.00" stroke="#2563eb" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | BoardgameQA | 0shot | k=4: 64.00%</title></circle>
+<circle cx="1300.75" cy="454.66" r="5.25" fill="#7c3aed" fill-opacity="0.32" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | GSM8K | 0shot | k=1: 29.72%</title></circle>
+<circle cx="1308.75" cy="456.68" r="5.78" fill="#7c3aed" fill-opacity="0.56" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | GSM8K | 0shot | k=2: 29.42%</title></circle>
+<circle cx="1316.75" cy="445.60" r="6.30" fill="#7c3aed" fill-opacity="0.78" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | GSM8K | 0shot | k=3: 31.08%</title></circle>
+<circle cx="1324.75" cy="451.64" r="6.83" fill="#7c3aed" fill-opacity="1.00" stroke="#7c3aed" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | GSM8K | 0shot | k=4: 30.17%</title></circle>
+<circle cx="1349.58" cy="463.28" r="5.25" fill="#334155" fill-opacity="0.32" stroke="#334155" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | MMLU | 0shot | k=1: 28.42%</title></circle>
+<circle cx="1357.58" cy="479.59" r="5.78" fill="#334155" fill-opacity="0.56" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | MMLU | 0shot | k=2: 25.96%</title></circle>
+<circle cx="1365.58" cy="448.14" r="6.30" fill="#334155" fill-opacity="0.78" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | MMLU | 0shot | k=3: 30.70%</title></circle>
+<circle cx="1373.58" cy="452.80" r="6.83" fill="#334155" fill-opacity="1.00" stroke="#334155" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | MMLU | 0shot | k=4: 30.00%</title></circle>
+<circle cx="1154.25" cy="238.99" r="5.25" fill="#0d9488" fill-opacity="0.32" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.45"><title>m5 | TabFact | 0shot | k=1: 62.20%</title></circle>
+<circle cx="1162.25" cy="248.29" r="5.78" fill="#0d9488" fill-opacity="0.56" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | TabFact | 0shot | k=2: 60.80%</title></circle>
+<circle cx="1170.25" cy="252.94" r="6.30" fill="#0d9488" fill-opacity="0.78" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | TabFact | 0shot | k=3: 60.10%</title></circle>
+<circle cx="1178.25" cy="237.66" r="6.83" fill="#0d9488" fill-opacity="1.00" stroke="#0d9488" stroke-opacity="0.95" stroke-width="1.25"><title>m5 | TabFact | 0shot | k=4: 62.40%</title></circle>
+<text x="118.4" y="418.7" text-anchor="middle" class="val-label" fill="#2563eb">33.4%</text>
+<text x="167.2" y="345.7" text-anchor="middle" class="val-label" fill="#0d9488">44.4%</text>
+<text x="216.1" y="369.1" text-anchor="middle" class="val-label" fill="#ea580c">40.9%</text>
+<text x="264.9" y="404.7" text-anchor="middle" class="val-label" fill="#dc2626">40.1%</text>
+<text x="313.8" y="463.3" text-anchor="middle" class="val-label" fill="#7c3aed">26.7%</text>
+<text x="362.6" y="505.4" text-anchor="middle" class="val-label" fill="#334155">20.4%</text>
+<text x="451.4" y="220.9" text-anchor="middle" class="val-label" fill="#2563eb">63.2%</text>
+<text x="500.2" y="240.1" text-anchor="middle" class="val-label" fill="#0d9488">60.3%</text>
+<text x="549.1" y="390.3" text-anchor="middle" class="val-label" fill="#ea580c">37.7%</text>
+<text x="597.9" y="459.2" text-anchor="middle" class="val-label" fill="#dc2626">27.3%</text>
+<text x="646.8" y="441.1" text-anchor="middle" class="val-label" fill="#7c3aed">30.0%</text>
+<text x="695.6" y="478.8" text-anchor="middle" class="val-label" fill="#334155">28.9%</text>
+<text x="784.4" y="442.6" text-anchor="middle" class="val-label" fill="#2563eb">29.8→28.4</text>
+<text x="833.2" y="316.5" text-anchor="middle" class="val-label" fill="#0d9488">48.8→46.7</text>
+<text x="882.1" y="380.2" text-anchor="middle" class="val-label" fill="#ea580c">37.7→39.2</text>
+<text x="930.9" y="412.1" text-anchor="middle" class="val-label" fill="#dc2626">39.0→41.3</text>
+<text x="979.8" y="442.7" text-anchor="middle" class="val-label" fill="#7c3aed">29.4→29.8</text>
+<text x="1028.6" y="466.9" text-anchor="middle" class="val-label" fill="#334155">23.5→24.0</text>
+<text x="1117.4" y="215.5" text-anchor="middle" class="val-label" fill="#2563eb">63.2→63.8</text>
+<text x="1166.2" y="271.9" text-anchor="middle" class="val-label" fill="#0d9488">62.2→60.1</text>
+<text x="1215.1" y="370.7" text-anchor="middle" class="val-label" fill="#ea580c">39.2→40.6</text>
+<text x="1263.9" y="449.6" text-anchor="middle" class="val-label" fill="#dc2626">27.8→28.1</text>
+<text x="1312.8" y="475.7" text-anchor="middle" class="val-label" fill="#7c3aed">29.7→31.1</text>
+<text x="1361.6" y="436.6" text-anchor="middle" class="val-label" fill="#334155">28.4→30.7</text>
+<text x="240.5" y="635.4" text-anchor="middle" class="tick-x-sub">M2 0-shot: 0.0% across all 6 benchmarks</text>
+<text x="906.5" y="635.4" text-anchor="middle" class="tick-x-sub">M4 0-shot (k=1, 3): 0.0–0.4%</text>
+</svg>
+</div></section>
+</body></html>

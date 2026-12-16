@@ -13,6 +13,7 @@ For locked scientific specifications, see [`docs/decisions.md`](../docs/decision
 | [`03_parse_failures_and_lenient.md`](./03_parse_failures_and_lenient.md) | Strict parse-failure rates (`%`), `1024`-token cutoff & repetition-loop anatomy, paired non-truncated check, and the separate offline lenient re-scoring sensitivity comparison across all 19 runs. |
 | [`04_training_and_probes.md`](./04_training_and_probes.md) | Milestone 3.5 pilot stability metrics, Stage 4 epoch-by-epoch training logs for all 5 runs (`val_loss` by `k`, `Dev EM`, learned `|α|`, `|β|`, `step_emb`), and Stage 5 mechanistic activation probe trajectories. |
 | [`05_stage1_and_stage2_summary.md`](./05_stage1_and_stage2_summary.md) | Stage 1 prompt-length audit & locked test suite (`6,561 → 5,811` items), Stage 2 CoT & `FineWeb-Edu` neutral token-parity counts (`splitlint` audit), and Stage 5 `M2` two-tier `vLLM`/HF parity verification. |
+| [`figures/index.html`](./figures/index.html) | Offline gallery of all three Seed-42 raw accuracy SVG charts (`seed42_all_benchmarks_combined.svg`, `seed42_faceted_by_benchmark.svg`, `seed42_1b_students_zoom.svg`; X = Model, Y = Raw Accuracy `%`, Colour = Benchmark, Alpha = `k`, Shape = Prompt). |
 
 ## Models, Benchmarks, and Prompt Modes
 
