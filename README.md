@@ -2,7 +2,7 @@
 
 Retrofitting a 1B pretrained transformer (`allenai/OLMo-2-0425-1B`, 16 layers) into a **looped (recurrent-depth) transformer** (`4 Prelude → 8 Core × k → 4 Coda`) and training it with offline `32B` chain-of-thought (CoT) distillation to test whether recurrent depth amplifies reasoning transfer over standard fine-tuning under a matched `7.85M`-token budget.
 
-**[Full Technical Report (`docs/report.md`)](./docs/report.md)** · **[Complete Results & Figures (`results/README.md`)](./results/README.md)** · **[Locked V1 Spec (`docs/decisions.md`)](./docs/decisions.md)** · **[Pipeline Flowchart (`docs/project-flowchart.html`)](./docs/project-flowchart.html)**
+**[Full Technical Report](./docs/report.md)** · **[Complete Results & Figures](./results/README.md)** · **[Locked V1 Spec](./docs/decisions.md)** · **[Pipeline Flowchart](./docs/project-flowchart.html)**
 
 ---
 
