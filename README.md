@@ -122,3 +122,13 @@ The `llm-looping` CLI orchestrates every stage end to end (run `llm-looping --he
 | **Stage 6** | Paired-bootstrap IUT statistics, lenient sensitivity re-scoring, & SVG figure generation | [`scripts/analyze_evals.py`](./scripts/analyze_evals.py), [`scripts/rescore_lenient_sensitivity.py`](./scripts/rescore_lenient_sensitivity.py), [`scripts/plot_results.py`](./scripts/plot_results.py), [`scripts/plot_seed42_results.py`](./scripts/plot_seed42_results.py) | Local CPU |
 
 Exact Stage 6 regeneration commands are documented in the collapsible footer of [`docs/report.md`](./docs/report.md).
+
+---
+
+## License & Attribution
+
+Code and documentation in this repository are released under the [MIT License](./LICENSE).
+
+No upstream model weights, dataset rows, or generated CoT traces are redistributed in this repository; all external models and benchmarks are loaded at runtime under their respective upstream licenses:
+- **Models:** AllenAI OLMo-2 (`allenai/OLMo-2-0425-1B`, `7B`, `13B`, `32B-Instruct`) — Apache-2.0
+- **Datasets:** `BoardgameQA` (CC-BY 4.0), `TabFact` (CC-BY 4.0), `FineWeb-Edu` (ODC-By 1.0), `ARC-Challenge` (CC-BY-SA 4.0), `BBH` (MIT), `GSM8K` (MIT), `MMLU` (MIT)
