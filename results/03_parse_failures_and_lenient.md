@@ -28,13 +28,13 @@ A parse failure occurs when a model output does not contain a valid canonical an
 | `M5` | 137 | `0shot` | 1 | 3.00% | 0.90% | 3.04% | 21.59% | 19.48% | 13.51% | 11.17% |
 | `M5` | 137 | `0shot` | 3 | 3.20% | 1.20% | 3.92% | 18.26% | 17.59% | 14.04% | 10.38% |
 
-## Section 2: `1024`-Token Cutoff Rates & Repetition-Loop Diagnostic
+## Section 2: Truncated Parse Failures and Repetition at the `1,024`-Token Limit
 
-We do **not** drop `1024`-token cutoffs from accuracy because `84–92%` of truncated outputs are degenerate repetition loops (`>30%` repeated 6-grams) concentrated on hard items (such as `BoardgameQA` Depth 3). Dropping them creates survivorship bias favoring more-degenerate models.
+Primary accuracy includes every output. A **truncated parse failure** is an output that reached `1,024` generated tokens without a valid answer under the strict parser. In the `1B` runs listed below, `84–94%` of these failures had more than `30%` repeated 6-grams.
 
-### Table 2A: `1024`-Token Truncated Failure Rate (`%`) and Repetition Share
+### Table 2A: Truncated Parse Failure Rate (`%`) and Repetition Share
 
-| Model | Seed | Prompt | `k` | `BGQA` | `TabFact` | `BBH` | `ARC-C` | `GSM8K` | `MMLU` | Total Cutoffs (`%` / `n`) | Share with `>30%` Repeated 6-Grams |
+| Model | Seed | Prompt | `k` | `BGQA` | `TabFact` | `BBH` | `ARC-C` | `GSM8K` | `MMLU` | Truncated Parse Failures (`%` / `n`) | Share of Those Failures with `>30%` Repeated 6-Grams |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `32B` (`M1`) | 42 | `canon` | 1 | 0.00% | 0.10% | 0.16% | 0.00% | 0.08% | 0.35% | 0.10% (`6`) | 16.7% |
 | `13B` | 42 | `0shot` | 1 | 0.20% | 0.10% | 0.08% | 0.00% | 0.08% | 0.88% | 0.15% (`9`) | 11.1% |
@@ -53,16 +53,18 @@ We do **not** drop `1024`-token cutoffs from accuracy because `84–92%` of trun
 | `M5` | 137 | `0shot` | 1 | 3.00% | 0.90% | 1.52% | 3.41% | 0.91% | 4.04% | 2.03% (`118`) | 94.1% |
 | `M5` | 137 | `0shot` | 3 | 3.20% | 1.20% | 1.76% | 1.88% | 1.21% | 2.81% | 1.79% (`104`) | 88.5% |
 
-### Table 2B: Paired Non-Truncated Diagnostic on Pooled `Near-OOD` (`N = 2,422`)
+### Table 2B: Paired Diagnostic Excluding Truncated Parse Failures on Pooled `Near-OOD` (`N = 2,422`)
 
-Restricting each pair to items where **both** compared models finished under `1,024` tokens separates fewer repetition cutoffs from reasoning gains on finished outputs:
+To test sensitivity to truncated parse failures, each comparison excludes an item if either output reached the token limit and failed strict parsing. The diagnostic retains shorter parse failures and outputs with a valid extracted answer at the limit. BBH and ARC-Challenge each retain `50%` weight.
 
-| `Near-OOD` Comparison | Strict (All `2,422`) | Paired Non-Truncated Only | Items Kept |
+| `Near-OOD` Comparison | Strict (All `2,422`) | Excl. Truncated Parse Failures | Items Kept |
 | :--- | :---: | :---: | :---: |
-| `M5(3) − M3` (Seed 42) | `+1.86 pp` | `+1.59 pp` | `2349 / 2,422` |
-| `M5(3) − M3` (Seed 137) | `+1.89 pp` | `+1.95 pp` | `2346 / 2,422` |
-| `M5(3) − M5(1)` (Seed 42) | `+0.85 pp` | `+0.92 pp` | `2355 / 2,422` |
-| `M4(3) − M4(1)` (`3shot`, Seed 42) | `+1.91 pp` | `+1.44 pp` | `2302 / 2,422` |
+| `M5(3) − M3` (Seed 42) | `+1.86 pp` | `+1.59 pp` | `2,349 / 2,422` |
+| `M5(3) − M3` (Seed 137) | `+1.89 pp` | `+1.95 pp` | `2,346 / 2,422` |
+| `M5(3) − M5(1)` (Seed 42) | `+0.85 pp` | `+0.92 pp` | `2,355 / 2,422` |
+| `M4(3) − M4(1)` (`3shot`, Seed 42) | `+1.91 pp` | `+1.44 pp` | `2,302 / 2,422` |
+
+**Why retain parsed outputs at the limit?** On `M4` `3shot` Near-OOD, the strict parser extracted a valid answer from `93.2%` (`1,127 / 1,209` at `k = 1`) and `95.0%` (`1,256 / 1,322` at `k = 3`) of outputs that reached the limit. Among these parsed outputs, the [strict parser](../src/llm_looping/data/parsing.py) recognized multiple `Final Answer:` delimiters in `174` and `202` cases, respectively, and used the last one. Excluding every pair in which either output reached the limit would remove `63%` of Near-OOD, leaving `903` pairs (`584` BBH and `319` ARC-Challenge) and a `+0.76 pp` difference.
 
 ## Section 3: Secondary Offline Lenient Re-Scoring (Method & All 19 Runs)
 

@@ -2,7 +2,7 @@
 
 This folder holds all verified raw percentages, benchmark breakdowns, training logs, activation probe trajectories, and sensitivity analyses for the V1 **LLM-Looping** study. Every number is generated directly from the locked Stage 1–6 artifacts (`110,409` evaluation rows across `19` runs × `5,811` held-out questions, `1,800` activation probe rows, and `5` completed `1,059`-step training logs).
 
-For locked scientific specifications, see [`docs/decisions.md`](../docs/decisions.md).
+For locked scientific specifications, see [`docs/decisions.md`](../docs/decisions.md). For the full technical write-up, see [`docs/report.md`](../docs/report.md).
 
 ## Result Files
 
@@ -13,7 +13,7 @@ For locked scientific specifications, see [`docs/decisions.md`](../docs/decision
 | [`03_parse_failures_and_lenient.md`](./03_parse_failures_and_lenient.md) | Strict parse-failure rates (`%`), `1024`-token cutoff & repetition-loop anatomy, paired non-truncated check, and the separate offline lenient re-scoring sensitivity comparison across all 19 runs. |
 | [`04_training_and_probes.md`](./04_training_and_probes.md) | Milestone 3.5 pilot stability metrics, Stage 4 epoch-by-epoch training logs for all 5 runs (`val_loss` by `k`, `Dev EM`, learned `|α|`, `|β|`, `step_emb`), and Stage 5 mechanistic activation probe trajectories. |
 | [`05_stage1_and_stage2_summary.md`](./05_stage1_and_stage2_summary.md) | Stage 1 prompt-length audit & locked test suite (`6,561 → 5,811` items), Stage 2 CoT & `FineWeb-Edu` neutral token-parity counts (`splitlint` audit), and Stage 5 `M2` two-tier `vLLM`/HF parity verification. |
-| [`figures/index.html`](./figures/index.html) | Offline gallery of all three Seed-42 raw accuracy SVG charts (`seed42_all_benchmarks_combined.svg`, `seed42_faceted_by_benchmark.svg`, `seed42_1b_students_zoom.svg`; X = Model, Y = Raw Accuracy `%`, Colour = Benchmark, Alpha = `k`, Shape = Prompt). |
+| [`figures/`](./figures/) | Seed-42 raw accuracy SVG charts (`seed42_all_benchmarks_combined.svg`, `seed42_faceted_by_benchmark.svg`, `seed42_1b_students_zoom.svg` + [`index.html`](./figures/index.html)) and Stage 6 analysis SVGs (`accuracy_vs_k.svg`, `accuracy_vs_flops.svg`, `boardgameqa_by_depth.svg`, `loop_probes_trajectories.svg`). |
 
 ## Models, Benchmarks, and Prompt Modes
 
@@ -39,7 +39,7 @@ For locked scientific specifications, see [`docs/decisions.md`](../docs/decision
 
 - **Pre-registered synergy verdict (`Near-OOD` IUT at `k = 3`, SESOI = `3.0 pp`):** **`False`**.
   - **Gate 1 (`M5(3) − M3`, `0shot`):** **`+1.88 pp`** (`95% CI [+0.43, +3.32] pp`, `p = 0.0042`, passed on both seeds: Seed 42 `+1.86 pp`, Seed 137 `+1.89 pp`).
-  - **Gate 2 (`[M5(3) − M5(1)] − [M4(3) − M4(1)]`):** **`-1.79 pp`** (`95% CI [-3.80, +0.24] pp`, `p = 0.957`, **`bounded_null`** — rules out `≥ 3 pp` synergy).
-- **Why Gate 1 passed while Gate 2 failed (`M5` acts as `k = 1` regularization):** `93%` of `M5(3)`'s `Near-OOD` advantage over `M3` already exists at `k = 1` (`M5(1) − M3 = +1.75 pp`, `95% CI [+0.32, +3.22] pp`, at identical 16-layer cost). Adding test loops barely moves `M5` (`+0.12 pp` across seeds), whereas neutral-trained `M4` (`3shot`) gains **`+1.91 pp`** from `k = 1` (`38.34%`) to `k = 3` (`40.25%`).
+  - **Gate 2 (`[M5(3) − M5(1)] − [M4(3) − M4(1)]`):** **`-1.79 pp`** (`95% CI [-3.80, +0.24] pp`, `p = 0.957`, **`bounded_null`**). Both `M5` seeds use `M4` Seed 42 as the control because the triggered second `M4` run was waived.
+- **Pass-1 advantage:** `93%` of `M5(3)`'s `Near-OOD` advantage over `M3` already exists at `k = 1` (`M5(1) − M3 = +1.75 pp`, `95% CI [+0.32, +3.22] pp`, at identical 16-layer cost). Extra passes add `+0.12 pp` for `M5` across seeds and `+1.91 pp` for `M4` (`3shot`, Seed 42). One possible explanation is that training with variable depth regularizes the first pass.
 - **In-domain mastery vs. OOD format leakage:** Fine-tuning lifts `M3` and `M5` from `33.40%` (`M2 3shot`) to `63–64%` on `BoardgameQA` (beating the `32B` teacher's `59.40%`), but causes `18–24%` `ARC-Challenge` parse failures (mostly `Final Answer: unknown` abstentions and option-text outputs).
-- **Sensitivity stability:** Separate offline lenient re-scoring (see [`03_parse_failures_and_lenient.md`](./03_parse_failures_and_lenient.md)) lifts `M2`/`M4` `0shot` from `~0%` to `23.6–24.8%` overall and lifts `M3`/`M5` by `+2.1–4.0 pp` on `ARC-Challenge`, while leaving every main scientific conclusion unchanged (Gate 1 `+1.45 pp`, Gate 2 `-1.95 pp`, `M5(3) − M5(1) = +0.04 pp`).
+- **Parser sensitivity:** [Lenient scoring](./03_parse_failures_and_lenient.md) raises `M2`/`M4` `0shot` accuracy from `~0%` to `23.6–24.8%` overall. The primary synergy verdict holds (Gate 1 `+1.45 pp`, Gate 2 `-1.95 pp`). Pass 1 accounts for `97%` of the estimated advantage, though the `M5(1) − M3` interval now includes zero (`+1.41 pp`, `95% CI [-0.04, +2.84] pp`).

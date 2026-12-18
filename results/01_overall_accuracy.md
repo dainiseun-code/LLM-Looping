@@ -45,7 +45,7 @@ All values in this file use the locked deterministic `Final Answer:` strict pars
 | Tier & Contrast | Point Diff | 95% Bootstrap CI | One-Sided `p (≤ 0)` | Per-Seed Point (`pp`) | Outcome / Note |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Near-OOD Gate 1:** `M5(3) − M3` (`0shot`) | `+1.88 pp` | `[+0.43, +3.32] pp` | `0.0042` | s42: `+1.86`, s137: `+1.89` | `positive` |
-| **Near-OOD Gate 2:** `[M5(3)−M5(1)] − [M4(3)−M4(1)]` | `-1.79 pp` | `[-3.80, +0.24] pp` | `0.9566` | s42: `-1.06`, s137: `-2.51` | `bounded_null` |
+| **Near-OOD Gate 2:** `[M5(3)−M5(1)] − [M4(3)−M4(1)]` | `-1.79 pp` | `[-3.80, +0.24] pp` | `0.9566` | s42: `-1.06`, s137: `-2.51*` | `bounded_null` |
 | Near-OOD `M5(3) − M5(1)` (`0shot`) | `+0.12 pp` | `[-1.27, +1.52] pp` | `0.4389` | — | flat |
 | Near-OOD `M4(3) − M4(1)` (`3shot`, Seed 42) | `+1.91 pp` | `[+0.39, +3.49] pp` | `0.0071` | — | triggered `M4` s137 |
 | Near-OOD Draft: `M5(1) − M3` (`0shot`) | `+1.75 pp` | `[+0.32, +3.22] pp` | `0.0093` | — | 93% of Gate 1 at `k=1` |
@@ -53,9 +53,11 @@ All values in this file use the locked deterministic `Final Answer:` strict pars
 | In-Domain (`BGQA`+`TabFact`): `M5(3) − M3` | `+0.50 pp` | `[-1.18, +2.15] pp` | `0.2847` | s42: `+0.20`, s137: `+0.80` | — |
 | In-Domain Draft: `M5(1) − M3` | `+0.70 pp` | `[-0.90, +2.30] pp` | `0.1950` | — | — |
 | Far-OOD (`GSM8K`): `M5(3) − M3` | `-0.49 pp` | `[-2.16, +1.14] pp` | `0.7332` | s42: `+1.06`, s137: `-2.05` | — |
-| Far-OOD (`GSM8K`) Gate 2 | `-0.08 pp` | `[-2.24, +2.12] pp` | `0.5340` | s42: `+0.99`, s137: `-1.14` | — |
+| Far-OOD (`GSM8K`) Gate 2 | `-0.08 pp` | `[-2.24, +2.12] pp` | `0.5340` | s42: `+0.99`, s137: `-1.14*` | — |
 | Control (`MMLU`): `M5(3) − M3` | `+0.61 pp` | `[-2.19, +3.42] pp` | `0.3479` | s42: `+1.75`, s137: `-0.53` | — |
-| Control (`MMLU`) Gate 2 | `-0.26 pp` | `[-3.95, +3.51] pp` | `0.5636` | s42: `+1.75`, s137: `-2.28` | — |
+| Control (`MMLU`) Gate 2 | `-0.26 pp` | `[-3.95, +3.51] pp` | `0.5636` | s42: `+1.75`, s137: `-2.28*` | — |
+
+*\*Seed-137 Gate 2 entries pair `M5` Seed 137 against single-seed `M4` Seed 42 because the triggered `M4` Seed-137 run was intentionally waived.*
 
 ## Table 4: Exact McNemar Quadrant Flips on Pooled Near-OOD (`N = 2,422`)
 

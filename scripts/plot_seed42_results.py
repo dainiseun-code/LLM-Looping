@@ -122,19 +122,23 @@ def _svg_header(width: int, height: int, title: str) -> list[str]:
         "<style>",
         "  text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', "
         "Helvetica, Arial, sans-serif; }",
-        "  .title { font-size: 18px; font-weight: 700; fill: #0f172a; }",
-        "  .subtitle { font-size: 12px; fill: #475569; }",
-        "  .panel-title { font-size: 13.5px; font-weight: 700; fill: #0f172a; }",
+        "  .title { font-size: 18px; font-weight: 700; fill: #0f172a; letter-spacing: -0.015em; }",
+        "  .subtitle { font-size: 11.5px; fill: #475569; }",
+        "  .panel-title { font-size: 13.5px; font-weight: 700; fill: #0f172a; "
+        "letter-spacing: -0.01em; }",
         "  .panel-sub { font-size: 10.5px; fill: #64748b; }",
-        "  .axis-title { font-size: 12px; font-weight: 600; fill: #1e293b; }",
-        "  .tick-y { font-size: 10.5px; fill: #475569; }",
+        "  .axis-title { font-size: 11.5px; font-weight: 600; fill: #334155; }",
+        "  .tick-y { font-size: 10.5px; fill: #475569; font-variant-numeric: tabular-nums; }",
         "  .tick-x { font-size: 11.5px; font-weight: 700; fill: #0f172a; }",
         "  .tick-x-sub { font-size: 9.5px; fill: #64748b; }",
-        "  .legend-head { font-size: 11px; font-weight: 700; fill: #0f172a; }",
-        "  .legend-item { font-size: 10.5px; fill: #334155; }",
-        "  .val-label { font-size: 9.2px; font-weight: 600; }",
+        "  .legend-head { font-size: 10.5px; font-weight: 700; fill: #0f172a; }",
+        "  .legend-item { font-size: 10.5px; fill: #334155; font-weight: 500; }",
+        "  .val-label { font-size: 9.5px; font-weight: 600; font-variant-numeric: tabular-nums; "
+        "paint-order: stroke; stroke: #ffffff; stroke-width: 3px; stroke-linejoin: round; }",
         "  .group-badge { font-size: 10px; font-weight: 700; "
-        "fill: #64748b; letter-spacing: 0.4px; }",
+        "fill: #475569; letter-spacing: 0.06em; }",
+        "  .micro-badge { font-size: 8.5px; font-weight: 700; "
+        "fill: #64748b; letter-spacing: 0.05em; }",
         "</style>",
         f'<rect x="0" y="0" width="{width}" height="{height}" fill="#ffffff" rx="10" />',
     ]
@@ -184,25 +188,25 @@ def _draw_three_part_legend(
     width: float,
     *,
     include_benchmarks: bool = True,
+    show_32b_note: bool = True,
 ) -> list[str]:
-    """Render a crisp 3-channel legend box: Colour (Benchmarks), Alpha (k), Shape (Prompt)."""
-    h = 74 if include_benchmarks else 46
+    """Render a crisp 3-channel legend box: Color (Benchmarks), Alpha (k), Shape (Prompt)."""
+    h = 74 if include_benchmarks else 44
     out: list[str] = [
         f'<rect x="{x:.1f}" y="{y:.1f}" width="{width:.1f}" height="{h}" '
         f'fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" rx="8" />'
     ]
 
     if include_benchmarks:
-        # Row 1: 6 Benchmark colours
+        # Row 1: 6 Benchmark colors
         out.append(
-            f'<text x="{x + 14:.1f}" y="{y + 24:.1f}" '
-            f'class="legend-head">Benchmark (Colour):</text>'
+            f'<text x="{x + 16:.1f}" y="{y + 24:.1f}" class="legend-head">Benchmark (Color):</text>'
         )
         bx = x + 150.0
-        step = (width - 165.0) / len(BENCHMARKS)
+        step = (width - 172.0) / len(BENCHMARKS)
         for _, label, _, color in BENCHMARKS:
             out.append(
-                f'<rect x="{bx:.1f}" y="{y + 14:.1f}" width="11" height="11" '
+                f'<rect x="{bx:.1f}" y="{y + 14.5:.1f}" width="10.5" height="10.5" '
                 f'rx="2.5" fill="{color}" />'
             )
             out.append(
@@ -211,44 +215,44 @@ def _draw_three_part_legend(
             )
             bx += step
 
-    row2_y = y + (54.0 if include_benchmarks else 27.0)
+    row2_y = y + (54.0 if include_benchmarks else 26.0)
     # Row 2 left: Alpha (k-value)
     out.append(
-        f'<text x="{x + 14:.1f}" y="{row2_y:.1f}" '
-        f'class="legend-head">Loop Depth k (Alpha &amp; Size):</text>'
+        f'<text x="{x + 16:.1f}" y="{row2_y:.1f}" '
+        f'class="legend-head">Loop Depth k (Opacity &amp; Size):</text>'
     )
-    kx = x + 206.0
+    kx = x + 218.0
     for k_val in (1, 2, 3, 4):
         out.append(
-            _draw_marker(kx, row2_y - 4.0, prompt_mode="0shot", color="#1e293b", loop_k=k_val)
+            _draw_marker(kx, row2_y - 3.5, prompt_mode="0shot", color="#1e293b", loop_k=k_val)
         )
         out.append(
             f'<text x="{kx + 11:.1f}" y="{row2_y:.1f}" class="legend-item">'
             f"k={k_val} ({int(ALPHA_BY_K[k_val] * 100)}%)</text>"
         )
-        kx += 88.0
+        kx += 90.0
 
     # Row 2 right: Shape (Prompt type)
-    px = x + width * 0.51
+    px = x + width * 0.54
     out.append(f'<text x="{px:.1f}" y="{row2_y:.1f}" class="legend-head">Prompt (Shape):</text>')
     sx = px + 106.0
-    out.append(_draw_marker(sx, row2_y - 4.0, prompt_mode="0shot", color="#1e293b", loop_k=4))
+    out.append(_draw_marker(sx, row2_y - 3.5, prompt_mode="0shot", color="#1e293b", loop_k=4))
     out.append(
         f'<text x="{sx + 12:.1f}" y="{row2_y:.1f}" class="legend-item">0-shot (Circle)</text>'
     )
     sx += 126.0
-    out.append(_draw_marker(sx, row2_y - 4.0, prompt_mode="3shot", color="#1e293b", loop_k=4))
-    out.append(
-        f'<text x="{sx + 12:.1f}" y="{row2_y:.1f}" class="legend-item">'
-        f"3-shot (Triangle; 32B uses 3-shot on BGQA)</text>"
+    out.append(_draw_marker(sx, row2_y - 3.5, prompt_mode="3shot", color="#1e293b", loop_k=4))
+    tri_label = (
+        "3-shot (Triangle; 32B uses 3-shot on BGQA)" if show_32b_note else "3-shot (Triangle)"
     )
+    out.append(f'<text x="{sx + 12:.1f}" y="{row2_y:.1f}" class="legend-item">{tri_label}</text>')
     return out
 
 
 def build_combined_chart(points: Sequence[PointRow]) -> str:
     """Chart 1: All 6 benchmarks across all 7 Seed-42 models on a single axes."""
-    width, height = 1360, 740
-    left, right, top, bottom = 74, 34, 152, 92
+    width, height = 1360, 760
+    left, right, top, bottom = 74, 34, 174, 90
     plot_w = width - left - right
     plot_h = height - top - bottom
 
@@ -260,7 +264,7 @@ def build_combined_chart(points: Sequence[PointRow]) -> str:
     out.append(
         '<text x="34" y="54" class="subtitle">'
         "Strict Final Answer parser (0–100%). Within each model column, the 6 benchmarks occupy "
-        "fixed left-to-right lanes; k=1..4 steps left-to-right with increasing opacity.</text>"
+        "fixed left-to-right lanes; k = 1–4 steps left-to-right with increasing opacity.</text>"
     )
     out.extend(_draw_three_part_legend(34, 66, width - 68, include_benchmarks=True))
 
@@ -290,29 +294,34 @@ def build_combined_chart(points: Sequence[PointRow]) -> str:
     # Divider between 1B students (0..3) and larger zero-shot references (4..6)
     div_x = left + 4 * band_w
     out.append(
-        f'<line x1="{div_x:.1f}" y1="{top - 14}" x2="{div_x:.1f}" y2="{top + plot_h + 46}" '
-        f'stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5,4" />'
+        f'<line x1="{div_x:.1f}" y1="{top - 22}" x2="{div_x:.1f}" y2="{top + plot_h + 46}" '
+        f'stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="5,4" />'
     )
     out.append(
-        f'<text x="{left + 2 * band_w:.1f}" y="{top - 6}" text-anchor="middle" class="group-badge">'
-        f"1B STUDENT EXPERIMENTAL MATRIX (M2–M5)</text>"
+        f'<text x="{left + 2 * band_w:.1f}" y="{top - 12}" text-anchor="middle" '
+        f'class="group-badge">1B STUDENT EXPERIMENTAL MATRIX (M2–M5)</text>'
     )
     out.append(
-        f'<text x="{left + 5.5 * band_w:.1f}" y="{top - 6}" text-anchor="middle" '
+        f'<text x="{left + 5.5 * band_w:.1f}" y="{top - 12}" text-anchor="middle" '
         f'class="group-badge">LARGER PRETRAINED REFERENCES</text>'
     )
 
     # Horizontal grid lines & Y ticks
     for yv in range(0, 101, 10):
         yp = y_px(float(yv))
-        stroke = "#cbd5e1" if yv == 0 else "#e2e8f0"
+        stroke = "#334155" if yv == 0 else "#e8eef5"
         sw = 1.2 if yv == 0 else 0.9
         out.append(
             f'<line x1="{left}" y1="{yp:.1f}" x2="{left + plot_w}" y2="{yp:.1f}" '
             f'stroke="{stroke}" stroke-width="{sw}" />'
         )
         out.append(
-            f'<text x="{left - 10}" y="{yp + 4:.1f}" text-anchor="end" class="tick-y">{yv}%</text>'
+            f'<line x1="{left - 4}" y1="{yp:.1f}" x2="{left}" y2="{yp:.1f}" '
+            f'stroke="#334155" stroke-width="1" />'
+        )
+        out.append(
+            f'<text x="{left - 10}" y="{yp + 3.5:.1f}" text-anchor="end" '
+            f'class="tick-y">{yv}%</text>'
         )
 
     # Axes labels
@@ -399,12 +408,12 @@ def build_combined_chart(points: Sequence[PointRow]) -> str:
     m2_cx = left + 0.5 * band_w
     m4_cx = left + 2.5 * band_w
     out.append(
-        f'<text x="{m2_cx:.1f}" y="{y_px(3.2):.1f}" text-anchor="middle" '
+        f'<text x="{m2_cx:.1f}" y="{y_px(4.2):.1f}" text-anchor="middle" '
         f'class="tick-x-sub">M2 0-shot: 0.0% (all 6)</text>'
     )
     out.append(
-        f'<text x="{m4_cx:.1f}" y="{y_px(3.2):.1f}" text-anchor="middle" '
-        f'class="tick-x-sub">M4 0-shot (k=1,3): 0.0–0.4%</text>'
+        f'<text x="{m4_cx:.1f}" y="{y_px(4.2):.1f}" text-anchor="middle" '
+        f'class="tick-x-sub">M4 0-shot (k=1, 3): 0.0–0.4%</text>'
     )
 
     out.append("</svg>")
@@ -451,20 +460,21 @@ def build_faceted_chart(points: Sequence[PointRow]) -> str:
             f'<rect x="{px:.1f}" y="{py:.1f}" width="{panel_w:.1f}" height="{panel_h:.1f}" '
             f'fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="8" />'
         )
-        # Colored accent bar + title
+        # Benchmark color swatch + title
         out.append(
-            f'<rect x="{px + 12:.1f}" y="{py + 12:.1f}" width="4" height="16" '
-            f'rx="2" fill="{b_color}" />'
+            f'<rect x="{px + 14:.1f}" y="{py + 15:.1f}" width="10" height="10" '
+            f'rx="2.5" fill="{b_color}" />'
         )
         out.append(
-            f'<text x="{px + 22:.1f}" y="{py + 25:.1f}" class="panel-title">{_esc(b_label)}</text>'
+            f'<text x="{px + 30:.1f}" y="{py + 24.5:.1f}" class="panel-title">'
+            f"{_esc(b_label)}</text>"
         )
         out.append(
-            f'<text x="{px + panel_w - 12:.1f}" y="{py + 24:.1f}" text-anchor="end" '
+            f'<text x="{px + panel_w - 14:.1f}" y="{py + 24:.1f}" text-anchor="end" '
             f'class="panel-sub">{_esc(b_sub)}</text>'
         )
 
-        in_l, in_r, in_t, in_b = px + 44, px + panel_w - 14, py + 42, py + panel_h - 34
+        in_l, in_r, in_t, in_b = px + 46, px + panel_w - 14, py + 48, py + panel_h - 32
         in_w = in_r - in_l
         in_h = in_b - in_t
 
@@ -474,28 +484,41 @@ def build_faceted_chart(points: Sequence[PointRow]) -> str:
         # Y grid & ticks
         for yv in (0, 20, 40, 60, 80, 100):
             yp = y_map(float(yv))
-            stroke = "#cbd5e1" if yv == 0 else "#f1f5f9"
+            stroke = "#334155" if yv == 0 else "#edf2f7"
+            sw = 1.1 if yv == 0 else 0.9
             out.append(
                 f'<line x1="{in_l:.1f}" y1="{yp:.1f}" x2="{in_r:.1f}" y2="{yp:.1f}" '
-                f'stroke="{stroke}" stroke-width="1" />'
+                f'stroke="{stroke}" stroke-width="{sw}" />'
             )
             out.append(
-                f'<text x="{in_l - 6:.1f}" y="{yp + 3.5:.1f}" text-anchor="end" '
+                f'<text x="{in_l - 7:.1f}" y="{yp + 3.5:.1f}" text-anchor="end" '
                 f'class="tick-y">{yv}%</text>'
             )
+        out.append(
+            f'<line x1="{in_l:.1f}" y1="{in_t:.1f}" x2="{in_l:.1f}" y2="{in_b:.1f}" '
+            f'stroke="#334155" stroke-width="1.1" />'
+        )
 
         # X slots + divider between 1B and 7B/13B/32B
         slot_w = in_w / len(MODELS_ALL)
         div_x = in_l + 4 * slot_w
         out.append(
-            f'<line x1="{div_x:.1f}" y1="{in_t:.1f}" x2="{div_x:.1f}" y2="{in_b:.1f}" '
+            f'<line x1="{div_x:.1f}" y1="{in_t - 6:.1f}" x2="{div_x:.1f}" y2="{in_b:.1f}" '
             f'stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3" />'
+        )
+        out.append(
+            f'<text x="{in_l + 2 * slot_w:.1f}" y="{in_t - 4:.1f}" text-anchor="middle" '
+            f'class="micro-badge">1B MATRIX</text>'
+        )
+        out.append(
+            f'<text x="{in_l + 5.5 * slot_w:.1f}" y="{in_t - 4:.1f}" text-anchor="middle" '
+            f'class="micro-badge">REFS</text>'
         )
         for m_i, lbl in enumerate(short_x):
             cx = in_l + (m_i + 0.5) * slot_w
             out.append(
                 f'<text x="{cx:.1f}" y="{in_b + 16:.1f}" text-anchor="middle" '
-                f'class="tick-x" style="font-size: 10px;">{_esc(lbl)}</text>'
+                f'class="tick-x" style="font-size: 10.5px;">{_esc(lbl)}</text>'
             )
 
         # Group points within benchmark by (model_id, prompt_mode)
@@ -554,7 +577,7 @@ def build_faceted_chart(points: Sequence[PointRow]) -> str:
             lo_pt = min(grp_s, key=lambda p: p.acc_pct)
             rx = in_l + (model_idx[m_id] + 0.5) * slot_w
             label_y = (
-                y_map(hi_pt.acc_pct) - 10.5 if hi_pt.acc_pct < 89.0 else y_map(lo_pt.acc_pct) + 16.5
+                y_map(hi_pt.acc_pct) - 11.5 if hi_pt.acc_pct < 87.5 else y_map(lo_pt.acc_pct) + 17.5
             )
             out.append(
                 f'<text x="{rx:.1f}" y="{label_y:.1f}" text-anchor="middle" '
@@ -570,24 +593,26 @@ def build_faceted_chart(points: Sequence[PointRow]) -> str:
 
 
 def build_1b_zoom_chart(points: Sequence[PointRow]) -> str:
-    """Chart 3: Zoomed view on the 4 experimental 1B arms (M2, M3, M4, M5; Y = 0–75%)."""
-    width, height = 1440, 740
-    left, right, top, bottom = 74, 34, 154, 88
+    """Chart 3: Zoomed view on the 4 experimental 1B arms (M2, M3, M4, M5; Y = 0–70%)."""
+    width, height = 1440, 760
+    left, right, top, bottom = 74, 34, 174, 88
     plot_w = width - left - right
     plot_h = height - top - bottom
-    y_max = 75.0
+    y_max = 70.0
 
     out = _svg_header(width, height, "Seed 42 1B Experimental Arms Zoom (M2, M3, M4, M5)")
     out.append(
         '<text x="34" y="34" class="title">'
-        "LLM-Looping (Seed 42) — 1B Experimental Matrix Zoom (M2–M5, 0–75%)</text>"
+        "LLM-Looping (Seed 42) — 1B Experimental Matrix Zoom (M2–M5, 0–70%)</text>"
     )
     out.append(
         '<text x="34" y="54" class="subtitle">'
-        "Focused view of the 2×2 student arms with connected k=1..4 loop trajectories and exact "
-        "value labels (primary strict parser).</text>"
+        "Focused view of the 2×2 student arms with connected k = 1–4 loop trajectories and exact "
+        "k = 1 → 3 callouts (strict parser).</text>"
     )
-    out.extend(_draw_three_part_legend(34, 66, width - 68, include_benchmarks=True))
+    out.extend(
+        _draw_three_part_legend(34, 66, width - 68, include_benchmarks=True, show_32b_note=False)
+    )
 
     def y_px(val: float) -> float:
         return top + plot_h * (1.0 - val / y_max)
@@ -601,6 +626,11 @@ def build_1b_zoom_chart(points: Sequence[PointRow]) -> str:
                 f'<rect x="{bx:.1f}" y="{top}" width="{band_w:.1f}" height="{plot_h}" '
                 f'fill="#f8fafc" />'
             )
+        if idx > 0:
+            out.append(
+                f'<line x1="{bx:.1f}" y1="{top - 20}" x2="{bx:.1f}" y2="{top + plot_h}" '
+                f'stroke="#e2e8f0" stroke-width="1" />'
+            )
         cx = bx + band_w / 2.0
         out.append(
             f'<text x="{cx:.1f}" y="{top + plot_h + 24}" text-anchor="middle" class="tick-x">'
@@ -611,15 +641,21 @@ def build_1b_zoom_chart(points: Sequence[PointRow]) -> str:
             f"{_esc(sublabel)}</text>"
         )
 
-    for yv in range(0, 76, 10):
+    for yv in range(0, 71, 10):
         yp = y_px(float(yv))
-        stroke = "#cbd5e1" if yv == 0 else "#e2e8f0"
+        stroke = "#334155" if yv == 0 else "#e8eef5"
+        sw = 1.2 if yv == 0 else 0.9
         out.append(
             f'<line x1="{left}" y1="{yp:.1f}" x2="{left + plot_w}" y2="{yp:.1f}" '
-            f'stroke="{stroke}" stroke-width="1" />'
+            f'stroke="{stroke}" stroke-width="{sw}" />'
         )
         out.append(
-            f'<text x="{left - 10}" y="{yp + 4:.1f}" text-anchor="end" class="tick-y">{yv}%</text>'
+            f'<line x1="{left - 4}" y1="{yp:.1f}" x2="{left}" y2="{yp:.1f}" '
+            f'stroke="#334155" stroke-width="1" />'
+        )
+        out.append(
+            f'<text x="{left - 10}" y="{yp + 3.5:.1f}" text-anchor="end" '
+            f'class="tick-y">{yv}%</text>'
         )
 
     out.append(
@@ -667,7 +703,7 @@ def build_1b_zoom_chart(points: Sequence[PointRow]) -> str:
         for b_i, b_short in enumerate(short_b):
             bc = m_left + (b_i + 0.5) * lane_step
             out.append(
-                f'<text x="{bc:.1f}" y="{top - 6}" text-anchor="middle" '
+                f'<text x="{bc:.1f}" y="{top - 10}" text-anchor="middle" '
                 f'class="val-label" fill="{BENCHMARKS[b_i][3]}">{b_short}</text>'
             )
 
@@ -724,11 +760,11 @@ def build_1b_zoom_chart(points: Sequence[PointRow]) -> str:
         items.sort(key=lambda t: t[0])
         placed_y: list[float] = []
         for idx_i, (_, lx, y_hi, y_lo, color, txt) in enumerate(items):
-            cand_y = y_hi - 11.5
-            # If the immediately preceding lane placed a label within 18 px vertically,
+            cand_y = y_hi - 13.5
+            # If the immediately preceding lane placed a label within 20 px vertically,
             # place this lane cleanly below its lowest marker instead.
-            if idx_i > 0 and abs(cand_y - placed_y[-1]) < 18.0:
-                cand_y = y_lo + 19.0
+            if idx_i > 0 and abs(cand_y - placed_y[-1]) < 20.0:
+                cand_y = y_lo + 21.5
             placed_y.append(cand_y)
             out.append(
                 f'<text x="{lx:.1f}" y="{cand_y:.1f}" text-anchor="middle" '
@@ -736,11 +772,11 @@ def build_1b_zoom_chart(points: Sequence[PointRow]) -> str:
             )
 
     out.append(
-        f'<text x="{left + 0.5 * band_w:.1f}" y="{y_px(2.5):.1f}" text-anchor="middle" '
+        f'<text x="{left + 0.5 * band_w:.1f}" y="{y_px(3.2):.1f}" text-anchor="middle" '
         f'class="tick-x-sub">M2 0-shot: 0.0% across all 6 benchmarks</text>'
     )
     out.append(
-        f'<text x="{left + 2.5 * band_w:.1f}" y="{y_px(2.5):.1f}" text-anchor="middle" '
+        f'<text x="{left + 2.5 * band_w:.1f}" y="{y_px(3.2):.1f}" text-anchor="middle" '
         f'class="tick-x-sub">M4 0-shot (k=1, 3): 0.0–0.4%</text>'
     )
     out.append("</svg>")
@@ -778,8 +814,8 @@ def build_gallery_html(svg_map: Mapping[str, str]) -> str:
             "</style></head><body>",
             "<h1>LLM-Looping — Seed 42 Raw Accuracy Charts</h1>",
             '<p class="lead">Generated directly from locked <code>eval_predictions.parquet</code> '
-            "(Seed 42 only). Colour = Benchmark · Alpha = k (1–4) · Shape = Prompt (Circle 0-shot, "
-            "Triangle 3-shot).</p>",
+            "(Seed 42 only). Color = Benchmark · Opacity = k (1–4) · Shape = Prompt "
+            "(Circle 0-shot, Triangle 3-shot).</p>",
             *sections,
             "</body></html>",
             "",

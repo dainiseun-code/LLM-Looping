@@ -1,8 +1,8 @@
 # Plan Review — LLM-Looping (`docs/`)
 
-**Files reviewed:** [decisions.md](file:///Users/dainiseun/Downloads/coding/LLM-Looping/docs/decisions.md), [implementation-plan.md](file:///Users/dainiseun/Downloads/coding/LLM-Looping/docs/implementation-plan.md), [project-flowchart.html](file:///Users/dainiseun/Downloads/coding/LLM-Looping/docs/project-flowchart.html).
+**Files reviewed:** [decisions.md](./decisions.md), [implementation-plan.md](./implementation-plan.md), [project-flowchart.html](./project-flowchart.html).
 
-**Status:** Revision 3 — **Applied.** All agreed specifications below (plus Section 9 notes) have been synced across [decisions.md](file:///Users/dainiseun/Downloads/coding/LLM-Looping/docs/decisions.md), [implementation-plan.md](file:///Users/dainiseun/Downloads/coding/LLM-Looping/docs/implementation-plan.md), [project-flowchart.html](file:///Users/dainiseun/Downloads/coding/LLM-Looping/docs/project-flowchart.html), and [AGENTS.md](file:///Users/dainiseun/Downloads/coding/LLM-Looping/AGENTS.md).
+**Status:** Revision 3 — **Applied.** All agreed specifications below (plus Section 9 notes) have been synced across [decisions.md](./decisions.md), [implementation-plan.md](./implementation-plan.md), [project-flowchart.html](./project-flowchart.html), and [AGENTS.md](../AGENTS.md).
 
 > [!NOTE]
 > Approved line-by-line diff applied to `decisions.md`, `implementation-plan.md`, `project-flowchart.html`, and `AGENTS.md`.
@@ -80,7 +80,7 @@
 
 | # | Fix |
 |---|---|
-| 8.1 | **FLOPs claim:** In [implementation-plan.md §3C](file:///Users/dainiseun/Downloads/coding/LLM-Looping/docs/implementation-plan.md#L135), change "identical FLOPs" to "equal tokens, examples, and optimizer steps". Looped training costs about 2× the FLOPs of M3. Keep Accuracy-vs-FLOPs as a main figure. |
+| 8.1 | **FLOPs claim:** In [implementation-plan.md §3C](./implementation-plan.md#L135), change "identical FLOPs" to "equal tokens, examples, and optimizer steps". Looped training costs about 2× the FLOPs of M3. Keep Accuracy-vs-FLOPs as a main figure. |
 | 8.2 | **Base-model claims:** Describe GSM8K as "Far-OOD relative to the training data". Do not call the base floor "clean": Dolmino contains math and FLAN-style data. Verify the Dolmino components. |
 | 8.3 | **Compute budget:** Add a budget table. The estimate is 120–170 of 200 credits before reruns. The retries, the pilot, and the second seeds add to that total. |
 | 8.4 | **Context length:** Measure 3-shot prompt lengths in Milestone 1. Allow a different shot count per benchmark. |
