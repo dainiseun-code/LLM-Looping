@@ -2,7 +2,7 @@
 
 All values in this file use the locked deterministic `Final Answer:` strict parser (`max_new_tokens = 1024`, greedy decoding, unified PyTorch backend for all 1B models). Every parse failure counts as wrong (`0%`).
 
-## Table 1: Raw Accuracy (`%`) Across All 19 Runs and All 6 Benchmarks
+## Table 1: Raw Accuracy (`%`) Across All 22 Runs and All 6 Benchmarks
 
 - `In-Domain` averages `BoardgameQA` and `TabFact` equally (`50%` each).
 - `Near-OOD` averages `BBH` and `ARC-Challenge` equally (`50%` each).
@@ -23,6 +23,9 @@ All values in this file use the locked deterministic `Final Answer:` strict pars
 | `M4` | 42 | `3shot` | 2 | 24 | 3.63 | 28.60% | 48.40% | 38.72% | 40.02% | 29.64% | 26.14% | 38.50% | 39.37% | 36.48% |
 | `M4` | 42 | `3shot` | 3 | 32 | 4.71 | 28.40% | 46.70% | 39.20% | 41.30% | 29.80% | 24.04% | 37.55% | 40.25% | 36.36% |
 | `M4` | 42 | `3shot` | 4 | 40 | 5.78 | 27.00% | 47.30% | 38.00% | 40.70% | 29.72% | 24.04% | 37.15% | 39.35% | 35.95% |
+| `M4` | 137 | `0shot` | 3 | 32 | 4.71 | 0.20% | 0.30% | 0.08% | 0.00% | 0.00% | 0.00% | 0.25% | 0.04% | 0.09% |
+| `M4` | 137 | `3shot` | 1 | 16 | 2.56 | 30.60% | 48.60% | 40.08% | 40.53% | 30.10% | 24.74% | 39.60% | 40.30% | 37.05% |
+| `M4` | 137 | `3shot` | 3 | 32 | 4.71 | 30.00% | 48.40% | 40.80% | 41.13% | 29.49% | 25.44% | 39.20% | 40.96% | 37.17% |
 | `M5` | 42 | `0shot` | 1 | 16 | 2.56 | 63.20% | 62.20% | 39.20% | 27.82% | 29.72% | 28.42% | 62.70% | 33.51% | 39.72% |
 | `M5` | 42 | `0shot` | 2 | 24 | 3.63 | 62.20% | 60.80% | 39.84% | 28.41% | 29.42% | 25.96% | 61.50% | 34.13% | 39.34% |
 | `M5` | 42 | `0shot` | 3 | 32 | 4.71 | 63.80% | 60.10% | 40.64% | 28.07% | 31.08% | 30.70% | 61.95% | 34.36% | 40.30% |
@@ -32,32 +35,34 @@ All values in this file use the locked deterministic `Final Answer:` strict pars
 
 ## Table 2: Two-Seed Average Raw Accuracy (`%`, Seeds `42` & `137`)
 
-| Setting (`0shot`) | `BoardgameQA` | `TabFact` | `BBH` | `ARC-Challenge` | `GSM8K` | `MMLU` | `In-Domain` | `Near-OOD` | `All 5,811` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `M3` (`k = 1`) | 63.10% | 61.70% | 37.32% | 26.79% | 30.86% | 27.81% | 62.40% | 32.06% | 39.21% |
-| `M5` (`k = 1`) | 63.70% | 62.50% | 39.76% | 27.86% | 30.06% | 28.16% | 63.10% | 33.81% | 39.99% |
-| `M5` (`k = 3`) | 64.00% | 61.80% | 39.24% | 28.63% | 30.36% | 28.42% | 62.90% | 33.93% | 40.04% |
+| Setting | Prompt | `BoardgameQA` | `TabFact` | `BBH` | `ARC-Challenge` | `GSM8K` | `MMLU` | `In-Domain` | `Near-OOD` | `All 5,811` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `M3` (`k = 1`) | `0shot` | 63.10% | 61.70% | 37.32% | 26.79% | 30.86% | 27.81% | 62.40% | 32.06% | 39.21% |
+| `M4` (`k = 1`) | `3shot` | 30.20% | 48.70% | 38.88% | 39.76% | 29.76% | 24.12% | 39.45% | 39.32% | 36.48% |
+| `M4` (`k = 3`) | `3shot` | 29.20% | 47.55% | 40.00% | 41.21% | 29.64% | 24.74% | 38.38% | 40.61% | 36.77% |
+| `M4` (`k = 3`) | `0shot` | 0.20% | 0.20% | 0.16% | 0.09% | 0.00% | 0.00% | 0.20% | 0.12% | 0.10% |
+| `M5` (`k = 1`) | `0shot` | 63.70% | 62.50% | 39.76% | 27.86% | 30.06% | 28.16% | 63.10% | 33.81% | 39.99% |
+| `M5` (`k = 3`) | `0shot` | 64.00% | 61.80% | 39.24% | 28.63% | 30.36% | 28.42% | 62.90% | 33.93% | 40.04% |
 
 ## Table 3: Pre-Registered Stratified Paired-Bootstrap Contrasts (`10,000` Resamples)
 
-- **Final IUT Synergy Verdict (Pooled Near-OOD, SESOI = `3.0 pp`):** **`False`** (`gate1_passed = True`, `gate2_passed = False`, `multi_seed_complete = False` due to intentionally omitted `M4` Seed 137).
+- **Final IUT Synergy Verdict (Pooled Near-OOD, SESOI = `3.0 pp`):** **`False`** (`gate1_passed = True`, `gate2_passed = False`, `m4_seed137_required = True`, `m4_seed137_present = True`, `multi_seed_complete = True`, `all_benchmarks_present = True`).
 
 | Tier & Contrast | Point Diff | 95% Bootstrap CI | One-Sided `p (≤ 0)` | Per-Seed Point (`pp`) | Outcome / Note |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Near-OOD Gate 1:** `M5(3) − M3` (`0shot`) | `+1.88 pp` | `[+0.43, +3.32] pp` | `0.0042` | s42: `+1.86`, s137: `+1.89` | `positive` |
-| **Near-OOD Gate 2:** `[M5(3)−M5(1)] − [M4(3)−M4(1)]` | `-1.79 pp` | `[-3.80, +0.24] pp` | `0.9566` | s42: `-1.06`, s137: `-2.51*` | `bounded_null` |
-| Near-OOD `M5(3) − M5(1)` (`0shot`) | `+0.12 pp` | `[-1.27, +1.52] pp` | `0.4389` | — | flat |
-| Near-OOD `M4(3) − M4(1)` (`3shot`, Seed 42) | `+1.91 pp` | `[+0.39, +3.49] pp` | `0.0071` | — | triggered `M4` s137 |
-| Near-OOD Draft: `M5(1) − M3` (`0shot`) | `+1.75 pp` | `[+0.32, +3.22] pp` | `0.0093` | — | 93% of Gate 1 at `k=1` |
-| Near-OOD 0-Shot 2×2: `(M5(3)−M4(3)) − (M3−M2)` | `+1.67 pp` | `[+0.22, +3.12] pp` | `0.0117` | — | secondary 0-shot |
+| **Near-OOD Gate 2:** `[M5(3)−M5(1)] − [M4(3)−M4(1)]` | `-1.16 pp` | `[-2.89, +0.59] pp` | `0.8987` | s42: `-1.06`, s137: `-1.26` | `bounded_null` |
+| Near-OOD `M5(3) − M5(1)` (`0shot`) | `+0.12 pp` | `[-1.27, +1.52] pp` | `0.4389` | s42: `+0.85`, s137: `-0.60` | flat |
+| Near-OOD `M4(3) − M4(1)` (`3shot`, 2-seed) | `+1.29 pp` | `[+0.19, +2.42] pp` | `0.0123` | s42: `+1.91`, s137: `+0.66` | s42 triggered `M4` s137 |
+| Near-OOD Draft: `M5(1) − M3` (`0shot`) | `+1.75 pp` | `[+0.32, +3.22] pp` | `0.0093` | s42: `+1.02`, s137: `+2.49` | 93% of Gate 1 at `k=1` |
+| Near-OOD 0-Shot 2×2: `(M5(3)−M4(3)) − (M3−M2)` | `+1.75 pp` | `[+0.31, +3.19] pp` | `0.0083` | — | secondary 0-shot (2-seed `M4`) |
 | In-Domain (`BGQA`+`TabFact`): `M5(3) − M3` | `+0.50 pp` | `[-1.18, +2.15] pp` | `0.2847` | s42: `+0.20`, s137: `+0.80` | — |
+| In-Domain (`BGQA`+`TabFact`) Gate 2 | `+0.88 pp` | `[-1.38, +3.18] pp` | `0.2234` | s42: `+1.00`, s137: `+0.75` | — |
 | In-Domain Draft: `M5(1) − M3` | `+0.70 pp` | `[-0.90, +2.30] pp` | `0.1950` | — | — |
 | Far-OOD (`GSM8K`): `M5(3) − M3` | `-0.49 pp` | `[-2.16, +1.14] pp` | `0.7332` | s42: `+1.06`, s137: `-2.05` | — |
-| Far-OOD (`GSM8K`) Gate 2 | `-0.08 pp` | `[-2.24, +2.12] pp` | `0.5340` | s42: `+0.99`, s137: `-1.14*` | — |
+| Far-OOD (`GSM8K`) Gate 2 | `+0.42 pp` | `[-1.44, +2.31] pp` | `0.3377` | s42: `+0.99`, s137: `-0.15` | — |
 | Control (`MMLU`): `M5(3) − M3` | `+0.61 pp` | `[-2.19, +3.42] pp` | `0.3479` | s42: `+1.75`, s137: `-0.53` | — |
-| Control (`MMLU`) Gate 2 | `-0.26 pp` | `[-3.95, +3.51] pp` | `0.5636` | s42: `+1.75`, s137: `-2.28*` | — |
-
-*\*Seed-137 Gate 2 entries pair `M5` Seed 137 against single-seed `M4` Seed 42 because the triggered `M4` Seed-137 run was intentionally waived.*
+| Control (`MMLU`) Gate 2 | `-0.35 pp` | `[-3.51, +2.98] pp` | `0.5876` | s42: `+1.75`, s137: `-2.46` | — |
 
 ## Table 4: Exact McNemar Quadrant Flips on Pooled Near-OOD (`N = 2,422`)
 
@@ -67,3 +72,5 @@ All values in this file use the locked deterministic `Final Answer:` strict pars
 | `M5(3)` vs `M3` (`0shot`) | 137 | 478 | 1315 | +337 | -292 | +45 | `0.0793` |
 | `M5(3)` vs `M5(1)` (`0shot`) | 42 | 521 | 1290 | +316 | -295 | +21 | `0.4185` |
 | `M5(3)` vs `M5(1)` (`0shot`) | 137 | 527 | 1303 | +288 | -304 | -16 | `0.5376` |
+| `M4(3)` vs `M4(1)` (`3shot`) | 42 | 770 | 1290 | +204 | -158 | +46 | `0.0179` |
+| `M4(3)` vs `M4(1)` (`3shot`) | 137 | 816 | 1270 | +176 | -160 | +16 | `0.4132` |

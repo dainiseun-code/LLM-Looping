@@ -17,7 +17,7 @@
 </style>
 <rect x="0" y="0" width="1140" height="520" fill="#ffffff" rx="10" />
 <text x="36" y="34" class="title">Pooled Near-OOD Accuracy vs. Forward Compute (FLOPs)</text>
-<text x="36" y="54" class="subtitle">Left: Active linear forward compute (GFLOPs/token). Right: Mean total compute (TFLOPs/problem, incl. CoT length). Looped runs use matched 7.85M supervised tokens.</text>
+<text x="36" y="54" class="subtitle">Left: GFLOPs/token. Right: TFLOPs/problem (incl. CoT length). Full k = 1–4 curves show Seed 42; M3 is 2-seed averaged.</text>
 <text x="76.0" y="86.0" class="panel-title">Near-OOD vs. Per-Token Compute</text>
 <line x1="72.0" y1="408.0" x2="76.0" y2="408.0" stroke="#334155" stroke-width="1" />
 <text x="68.0" y="411.5" text-anchor="end" class="tick">0%</text>

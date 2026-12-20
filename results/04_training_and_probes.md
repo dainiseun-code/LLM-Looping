@@ -6,10 +6,10 @@
 - **Stability Gates:** **`all_gates_passed = True`** (`max_grad_norm = 7.00` vs. spike limit `10.33`, `no_grad_norm_spikes = True`, `mean|α| = 0.0503`, `max|α| = 0.0830`, `frac_active_channels = 100.0%`).
 - **Reported Non-Gating Diagnostics:** `val_loss(k=1) = 0.3000`, `val_loss(k=3) = 0.2991` (`k1 − k3 = +0.0009`), `alpha_path_efficiency = 0.466`, `mean|β| = 0.0065`, `step_emb_norm_ratio = 0.0235`.
 
-## Section 2: Stage 4 Full Training Logs (All 5 Completed Arms, `1,059` Steps / `3.0` Epochs)
+## Section 2: Stage 4 Full Training Logs (All 6 Completed Arms, `1,059` Steps / `3.0` Epochs)
 
-- **Execution Provenance:** `M5` Seeds `42`/`137` trained end-to-end on Modal L4 (`scripts/modal_stage4_train.py`, streamed to Drive via `03E_import_M5_from_modal_colab.ipynb`); `M3` Seeds `42`/`137` ran steps `1..500` on Modal L4 and finished steps `501..1,059` on Colab L4 (`03D_resume_M3_colab.ipynb`); `M4` Seed `42` ran end-to-end on Colab L4 (`03B_train_M4.ipynb`). Modal Stage 4 metered cost: `$14.24` (`$0.00` billed after Starter credits).
-- All 5 runs trained for `1,059` optimizer steps (`7,852,575` supervised tokens, `effective_batch_size = 32`, `max_seq_len = 1536`, zero non-finites). Conditional `M4` Seed `137` was omitted after Seed-42 Gate 2 locked `bounded_null`.
+- **Execution Provenance:** `M5` Seeds `42`/`137` trained end-to-end on Modal L4 (`scripts/modal_stage4_train.py`, streamed to Drive via `03E_import_M5_from_modal_colab.ipynb`); `M3` Seeds `42`/`137` ran steps `1..500` on Modal L4 and finished steps `501..1,059` on Colab L4 (`03D_resume_M3_colab.ipynb`); `M4` Seed `42` ran end-to-end on Colab L4 (`03B_train_M4.ipynb`), and triggered `M4` Seed `137` ran end-to-end on Colab L4 (`google-colab-cli`, `NVIDIA L4`, `PyTorch 2.14.1+cu130`). Modal Stage 4 metered cost: `$14.24` (`$0.00` billed after Starter credits).
+- All 6 runs (Seeds `42` & `137` across `M3`, `M4`, `M5`) trained for `1,059` optimizer steps (`7,852,575` supervised tokens, `effective_batch_size = 32`, `max_seq_len = 1536`, zero non-finites).
 
 | Run | Epoch | Step | `Val Loss` | `Val (k=1)` | `Val (k=2)` | `Val (k=3)` | `Dev EM` (100 items) | `Mean |α|` | `Max |α|` | `Mean |β|` | `‖step_emb‖/‖h‖` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -22,6 +22,9 @@
 | `M4` s42 | 1 | 353 | 2.3991 | 2.3997 | 2.3987 | 2.3990 | — | 0.0422 | 0.0800 | 0.0068 | 0.0314 |
 | `M4` s42 | 2 | 706 | 2.4637 | 2.4649 | 2.4634 | 2.4627 | — | 0.0305 | 0.0851 | 0.0092 | 0.0342 |
 | `M4` s42 | 3 | 1059 | 2.6094 | 2.6110 | 2.6090 | 2.6082 | — | 0.0255 | 0.0818 | 0.0099 | 0.0345 |
+| `M4` s137 | 1 | 353 | 2.3997 | 2.4003 | 2.3993 | 2.3996 | — | 0.0421 | 0.0783 | 0.0068 | 0.0323 |
+| `M4` s137 | 2 | 706 | 2.4621 | 2.4634 | 2.4617 | 2.4612 | — | 0.0302 | 0.0762 | 0.0093 | 0.0345 |
+| `M4` s137 | 3 | 1059 | 2.6036 | 2.6053 | 2.6034 | 2.6020 | — | 0.0254 | 0.0756 | 0.0099 | 0.0347 |
 | `M5` s42 | 1 | 353 | 0.2962 | 0.2967 | 0.2960 | 0.2958 | 65% | 0.0505 | 0.0876 | 0.0071 | 0.0255 |
 | `M5` s42 | 2 | 706 | 0.2840 | 0.2847 | 0.2838 | 0.2835 | 68% | 0.0456 | 0.1027 | 0.0089 | 0.0315 |
 | `M5` s42 | 3 | 1059 | 0.3223 | 0.3231 | 0.3221 | 0.3218 | 74% | 0.0431 | 0.1033 | 0.0092 | 0.0322 |

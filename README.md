@@ -8,14 +8,14 @@ Retrofitting a 1B pretrained transformer (`allenai/OLMo-2-0425-1B`, 16 layers) i
 
 ## Key Findings
 
-Across `5,811` held-out questions spanning four evaluation tiers (`19` completed runs, `110,409` scored predictions):
+Across `5,811` held-out questions spanning four evaluation tiers (`22` completed runs, `127,842` scored predictions):
 
-- **No loop–distillation synergy at `k = 3`:** On the pre-registered primary endpoint (**pooled Near-OOD**: `50% BBH + 50% ARC-Challenge`), looped CoT (`M5(3)`) outperforms standard fine-tuning (`M3`) by **`+1.88 pp`** (`95% CI [+0.43, +3.32] pp`, positive on both seeds), but extra loops (`k = 1 → 3`) help `M5` less than neutral-trained `M4` (`[M5(3) − M5(1)] − [M4(3) − M4(1)] = -1.79 pp`, `95% CI [-3.80, +0.24] pp`), ruling out synergy ≥ `3.0 pp`.
+- **No loop–distillation synergy at `k = 3`:** On the pre-registered primary endpoint (**pooled Near-OOD**: `50% BBH + 50% ARC-Challenge`), looped CoT (`M5(3)`) outperforms standard fine-tuning (`M3`) by **`+1.88 pp`** (`95% CI [+0.43, +3.32] pp`, positive on both seeds), but extra loops (`k = 1 → 3`) help `M5` less than neutral-trained `M4` (`[M5(3) − M5(1)] − [M4(3) − M4(1)] = -1.16 pp`, `95% CI [-2.89, +0.59] pp`, negative on both matched seeds: `-1.06` / `-1.26 pp`), ruling out synergy ≥ `3.0 pp`.
 - **93% of `M5`'s gain happens on Pass 1:** `M5(1)` already beats `M3` by **`+1.75 pp`** (`[+0.32, +3.22] pp`) at identical 16-layer compute, while additional loops `k = 1 → 3` leave `M5` flat (`+0.12 pp`, `[-1.27, +1.52] pp`).
-- **Neutral-trained `M4` loops to recover a `k = 1` dip:** Training a looped model on token-matched `FineWeb-Edu` drops `k = 1` Near-OOD accuracy (`38.34%` vs. base `M2`'s `40.49%`), after which `k = 3` recovers **`+1.91 pp`** (`40.25%`).
+- **Neutral-trained `M4` shows modest loop gains across both seeds:** Across Seeds 42 and 137, training a looped model on token-matched `FineWeb-Edu` drops `k = 1` Near-OOD accuracy modestly (`39.32%` vs. base `M2`'s `40.49%`; `-2.15 pp` on Seed 42, `-0.19 pp` on Seed 137), after which `k = 3` adds **`+1.29 pp`** (`40.61%`, `95% CI [+0.19, +2.42] pp`).
 - **Proposed mechanism & sensitivity:** Tiny `k = 1 → 3` validation-loss drops (`0.0014–0.0023` nats), small learned residual gates (`|α| = 0.043`), and high cosine similarity between successive hidden states ($\ge 0.9995$) point to a Pass-1 shortcut where uniform $k \in \{1, 2, 3\}$ SFT regularizes Pass 1 rather than learning multi-step latent refinement. The primary synergy verdict holds under offline lenient re-scoring.
 
-![Test-time loop scaling across all four benchmark tiers](results/figures/accuracy_vs_k.svg)
+![Test-time loop scaling across all four benchmark tiers (Seed-42 full k = 1–4 sweeps and 2-seed M3)](results/figures/accuracy_vs_k.svg)
 
 ---
 
@@ -49,12 +49,12 @@ Three instruction-tuned models from the same family anchor scale and depth: **`3
 | `7B` | `0shot` | 1 | `51.9%` | `69.1%` | `86.2%` | `60.4%` |
 | `M2` | `3shot` | 1 | `38.9%` | `40.5%` | `26.7%` | `20.4%` |
 | `M3` *(2-seed)* | `0shot` | 1 | `62.4%` | `32.1%` | `30.9%` | `27.8%` |
-| `M4` *(s42)* | `3shot` | 1 | `39.3%` | `38.3%` | `29.4%` | `23.5%` |
-| `M4` *(s42)* | `3shot` | 3 | `37.6%` | `40.3%` | `29.8%` | `24.0%` |
+| `M4` *(2-seed)* | `3shot` | 1 | `39.5%` | `39.3%` | `29.8%` | `24.1%` |
+| `M4` *(2-seed)* | `3shot` | 3 | `38.4%` | `40.6%` | `29.6%` | `24.7%` |
 | `M5` *(2-seed)* | `0shot` | 1 | `63.1%` | `33.8%` | `30.1%` | `28.2%` |
 | `M5` *(2-seed)* | `0shot` | 3 | `62.9%` | `33.9%` | `30.4%` | `28.4%` |
 
-See [`docs/report.md`](./docs/report.md) for full statistical tables, mechanistic activation probes, and parser-sensitivity analysis, and [`results/`](./results/README.md) for all 19 runs and SVG figures.
+See [`docs/report.md`](./docs/report.md) for full statistical tables, mechanistic activation probes, and parser-sensitivity analysis, and [`results/`](./results/README.md) for all 22 runs and SVG figures.
 
 ---
 

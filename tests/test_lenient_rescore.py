@@ -273,3 +273,81 @@ def test_cli_main_writes_summary_markdown_and_parquet(tmp_path: Path) -> None:
     assert (out_dir / "lenient_sensitivity_summary.json").is_file()
     assert (out_dir / "lenient_sensitivity_report.md").is_file()
     assert (out_dir / "lenient_predictions.parquet").is_file()
+
+
+def test_multi_seed_m4_averaged_in_gate2_and_0shot_interaction_and_dynamic_headers() -> None:
+    """Ensure multi-seed M4 (Seeds 42 & 137) is averaged in Gate 2, 0-shot 2x2, and headings."""
+    candidates_df = pl.DataFrame(
+        {
+            "item_id": ["bbh_1", "arc_1"],
+            "answer_type": ["bool_tf", "mcq_letter"],
+            "valid_choices": ["", "A,B,C,D"],
+            "question_body": [
+                "Evaluate True and True.",
+                "Which is renewable?\n(A) Oil\n(B) Coal\n(C) Trees\n(D) Gas",
+            ],
+        }
+    )
+
+    rows: list[dict[str, object]] = []
+
+    def _add(model_id: str, seed: int, mode: str, k: int, bbh_ok: int, arc_ok: int) -> None:
+        for item_id, bench, y_true, ok in (
+            ("bbh_1", "bbh", "True", bbh_ok),
+            ("arc_1", "arc_challenge", "C", arc_ok),
+        ):
+            is_base_0shot = mode == "0shot" and model_id in ("m2", "m4")
+            ans = y_true if ok else ("False" if bench == "bbh" else "A")
+            raw = f"The answer is {ans}." if is_base_0shot else f"Final Answer: {ans}"
+            strict_ext = "" if is_base_0shot else ans
+            rows.append(
+                {
+                    "item_id": item_id,
+                    "tier": "near_ood",
+                    "benchmark": bench,
+                    "subtask": bench,
+                    "model_id": model_id,
+                    "seed": seed,
+                    "prompt_mode": mode,
+                    "loop_k": k,
+                    "y_true": y_true,
+                    "pred_raw": raw,
+                    "pred_extracted": strict_ext,
+                    "is_correct": 0 if strict_ext == "" else ok,
+                    "gen_tokens": 12,
+                }
+            )
+
+    _add("m2", 42, "0shot", 1, 0, 0)
+    for s in (42, 137):
+        _add("m3", s, "0shot", 1, 1, 0)
+        _add("m5", s, "0shot", 1, 1, 0)
+        _add("m5", s, "0shot", 3, 1, 1)
+    # M4 3shot: s42 has +50pp loop gain (0/2 -> 1/2), s137 has 0pp (1/2 -> 1/2) -> mean +25pp
+    _add("m4", 42, "3shot", 1, 0, 0)
+    _add("m4", 42, "3shot", 3, 1, 0)
+    _add("m4", 137, "3shot", 1, 1, 0)
+    _add("m4", 137, "3shot", 3, 1, 0)
+    # M4 0shot k=3: Seed 42 recovers 1/2 (50%), Seed 137 recovers 0/2 (0%) -> lenient mean 25%
+    _add("m4", 42, "0shot", 3, 1, 0)
+    _add("m4", 137, "0shot", 3, 0, 0)
+
+    eval_df = pl.DataFrame(rows)
+    _, summary = rescore.rescore_predictions_lenient(
+        eval_df,
+        candidates_df,
+        locked_only=False,
+        n_resamples=200,
+    )
+    lenient_c = summary["near_ood_contrasts"]["lenient"]
+    assert lenient_c["m4_k3_minus_m4_k1_3shot"]["point_pp"] == 25.0
+    assert lenient_c["gate2_loop_scaling_contrast"]["point_pp"] == 25.0
+    assert lenient_c["secondary_0shot_2x2_interaction"]["m4_0shot_seeds"] == [42, 137]
+    # (M5(3)=100% - M4_0shot(3)=25%) - (M3=50% - M2_0shot=0%) = 75% - 50% = +25 pp
+    assert lenient_c["secondary_0shot_2x2_interaction"]["point_pp"] == 25.0
+
+    md = rescore.format_lenient_report_markdown(summary)
+    assert "(All 13 Runs)" in md
+    assert "`26`-row `eval_predictions.parquet`" in md
+    assert "All 19 Runs" not in md
+    assert "110,409" not in md

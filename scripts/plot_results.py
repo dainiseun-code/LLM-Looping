@@ -331,8 +331,8 @@ def render_accuracy_vs_k_svg(
     )
     parts.append(
         '<text x="36" y="54" class="subtitle">'
-        "Seed-averaged strict accuracy (%) across k = 1–4 for looped models (M5 0-shot, M4 3-shot "
-        "&amp; 0-shot) against fixed-depth references.</text>"
+        "Strict accuracy (%) across k = 1–4: full sweeps use seeds present at all k "
+        "(Seed 42 for M4/M5; 2-seed mean for M3).</text>"
     )
 
     tiers = [
@@ -575,8 +575,8 @@ def render_accuracy_vs_flops_svg(
     )
     parts.append(
         '<text x="36" y="54" class="subtitle">'
-        "Left: Active linear forward compute (GFLOPs/token). Right: Mean total compute "
-        "(TFLOPs/problem, incl. CoT length). Looped runs use matched 7.85M supervised tokens."
+        "Left: GFLOPs/token. Right: TFLOPs/problem (incl. CoT length). Full k = 1–4 curves show "
+        "Seed 42; M3 is 2-seed averaged."
         "</text>"
     )
 

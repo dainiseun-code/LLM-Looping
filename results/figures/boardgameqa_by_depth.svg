@@ -72,10 +72,10 @@
 <circle cx="120.0" cy="158.6" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2" />
 <circle cx="328.0" cy="189.2" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2" />
 <circle cx="536.0" cy="233.3" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2" />
-<polyline points="120.0,301.5 328.0,291.1 536.0,284.4" fill="none" stroke="#d97706" stroke-width="2.2" stroke-dasharray="5,3" />
-<circle cx="120.0" cy="301.5" r="4.0" fill="#d97706" stroke="#ffffff" stroke-width="1.2" />
-<circle cx="328.0" cy="291.1" r="4.0" fill="#d97706" stroke="#ffffff" stroke-width="1.2" />
-<circle cx="536.0" cy="284.4" r="4.0" fill="#d97706" stroke="#ffffff" stroke-width="1.2" />
+<polyline points="120.0,299.4 328.0,286.8 536.0,293.0" fill="none" stroke="#d97706" stroke-width="2.2" stroke-dasharray="5,3" />
+<circle cx="120.0" cy="299.4" r="4.0" fill="#d97706" stroke="#ffffff" stroke-width="1.2" />
+<circle cx="328.0" cy="286.8" r="4.0" fill="#d97706" stroke="#ffffff" stroke-width="1.2" />
+<circle cx="536.0" cy="293.0" r="4.0" fill="#d97706" stroke="#ffffff" stroke-width="1.2" />
 <polyline points="120.0,216.2 328.0,284.0 536.0,301.5" fill="none" stroke="#475569" stroke-width="2.0" stroke-dasharray="2,3" />
 <circle cx="120.0" cy="216.2" r="4.0" fill="#475569" stroke="#ffffff" stroke-width="1.2" />
 <circle cx="328.0" cy="284.0" r="4.0" fill="#475569" stroke="#ffffff" stroke-width="1.2" />
@@ -95,9 +95,9 @@
 <polyline points="543.0,246.1 582.0,246.1 594.0,304.7" fill="none" stroke="#7c3aed" stroke-width="0.95" opacity="0.45" />
 <line x1="598.0" y1="304.7" x2="618.0" y2="304.7" stroke="#7c3aed" stroke-width="2.4" stroke-dasharray="5,4" />
 <text x="626.0" y="308.2" class="annot" fill="#7c3aed">13B-Instruct  44.1%</text>
-<polyline points="543.0,284.4 582.0,284.4 594.0,324.7" fill="none" stroke="#d97706" stroke-width="0.95" opacity="0.45" />
+<polyline points="543.0,293.0 582.0,293.0 594.0,324.7" fill="none" stroke="#d97706" stroke-width="0.95" opacity="0.45" />
 <line x1="598.0" y1="324.7" x2="618.0" y2="324.7" stroke="#d97706" stroke-width="2.4" stroke-dasharray="5,3" />
-<text x="626.0" y="328.2" class="annot" fill="#d97706">M4 (k=3, 3s)  30.9%</text>
+<text x="626.0" y="328.2" class="annot" fill="#d97706">M4 (k=3, 3s)  27.9%</text>
 <polyline points="543.0,301.5 582.0,301.5 594.0,344.7" fill="none" stroke="#475569" stroke-width="0.95" opacity="0.45" />
 <line x1="598.0" y1="344.7" x2="618.0" y2="344.7" stroke="#475569" stroke-width="2.4" stroke-dasharray="2,3" />
 <text x="626.0" y="348.2" class="annot" fill="#475569">M2 Base (3s)  25.0%</text>

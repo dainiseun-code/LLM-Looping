@@ -17,7 +17,7 @@
 </style>
 <rect x="0" y="0" width="1160" height="824" fill="#ffffff" rx="10" />
 <text x="36" y="34" class="title">Test-Time Loop Scaling: Accuracy vs. Loop Depth k (4-Tier Held-Out Ladder)</text>
-<text x="36" y="54" class="subtitle">Seed-averaged strict accuracy (%) across k = 1–4 for looped models (M5 0-shot, M4 3-shot &amp; 0-shot) against fixed-depth references.</text>
+<text x="36" y="54" class="subtitle">Strict accuracy (%) across k = 1–4: full sweeps use seeds present at all k (Seed 42 for M4/M5; 2-seed mean for M3).</text>
 <text x="76.0" y="90.0" class="panel-title">Primary: Pooled Near-OOD (50% BBH + 50% ARC-C)</text>
 <line x1="72.0" y1="338.0" x2="76.0" y2="338.0" stroke="#334155" stroke-width="1" />
 <text x="68.0" y="341.5" text-anchor="end" class="tick">0%</text>

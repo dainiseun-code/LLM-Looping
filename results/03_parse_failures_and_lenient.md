@@ -2,7 +2,7 @@
 
 > **Separation of Primary vs. Secondary Results:** Primary results in [`01_overall_accuracy.md`](./01_overall_accuracy.md) use the pre-registered strict `Final Answer:` parser. Everything in Sections 3–5 below is a **separate secondary sensitivity analysis** run offline over the locked raw model outputs (`pred_raw`) via [`scripts/rescore_lenient_sensitivity.py`](../scripts/rescore_lenient_sensitivity.py).
 
-## Section 1: Strict Parse-Failure Rate (`%`) Across All 19 Runs
+## Section 1: Strict Parse-Failure Rate (`%`) Across All 22 Runs
 
 A parse failure occurs when a model output does not contain a valid canonical answer after `Final Answer:`.
 
@@ -21,6 +21,9 @@ A parse failure occurs when a model output does not contain a valid canonical an
 | `M4` | 42 | `3shot` | 2 | 22.60% | 6.50% | 2.96% | 3.07% | 0.91% | 3.86% | 4.90% |
 | `M4` | 42 | `3shot` | 3 | 21.80% | 6.60% | 3.12% | 2.73% | 0.99% | 5.96% | 5.04% |
 | `M4` | 42 | `3shot` | 4 | 24.20% | 7.10% | 3.84% | 2.30% | 0.99% | 6.14% | 5.42% |
+| `M4` | 137 | `0shot` | 3 | 99.40% | 99.60% | 99.76% | 99.74% | 99.85% | 100.00% | 99.74% |
+| `M4` | 137 | `3shot` | 1 | 18.00% | 6.80% | 1.92% | 3.50% | 0.76% | 2.98% | 4.30% |
+| `M4` | 137 | `3shot` | 3 | 20.20% | 7.20% | 1.76% | 2.30% | 1.14% | 4.74% | 4.54% |
 | `M5` | 42 | `0shot` | 1 | 5.00% | 1.20% | 6.48% | 23.81% | 21.15% | 18.95% | 13.49% |
 | `M5` | 42 | `0shot` | 2 | 4.00% | 1.10% | 5.92% | 23.89% | 22.06% | 18.07% | 13.41% |
 | `M5` | 42 | `0shot` | 3 | 4.60% | 1.30% | 5.92% | 20.90% | 20.09% | 15.79% | 12.22% |
@@ -46,6 +49,8 @@ Primary accuracy includes every output. A **truncated parse failure** is an outp
 | `M4` | 42 | `3shot` | 2 | 9.20% | 6.50% | 2.88% | 2.73% | 0.91% | 3.51% | 3.63% (`211`) | 89.1% |
 | `M4` | 42 | `3shot` | 3 | 9.80% | 6.60% | 2.88% | 2.56% | 0.99% | 5.09% | 3.84% (`223`) | 92.4% |
 | `M4` | 42 | `3shot` | 4 | 11.00% | 7.00% | 3.68% | 2.05% | 0.99% | 5.44% | 4.11% (`239`) | 92.5% |
+| `M4` | 137 | `3shot` | 1 | 11.60% | 6.80% | 1.92% | 3.07% | 0.76% | 2.11% | 3.58% (`208`) | 94.2% |
+| `M4` | 137 | `3shot` | 3 | 12.20% | 7.10% | 1.76% | 2.22% | 1.14% | 4.04% | 3.75% (`218`) | 92.2% |
 | `M5` | 42 | `0shot` | 1 | 5.00% | 1.20% | 2.08% | 1.45% | 0.61% | 2.46% | 1.76% (`102`) | 85.3% |
 | `M5` | 42 | `0shot` | 2 | 4.00% | 1.10% | 1.68% | 1.28% | 0.76% | 1.75% | 1.50% (`87`) | 85.1% |
 | `M5` | 42 | `0shot` | 3 | 4.60% | 1.30% | 1.60% | 0.94% | 0.61% | 2.46% | 1.53% (`89`) | 89.9% |
@@ -62,13 +67,15 @@ To test sensitivity to truncated parse failures, each comparison excludes an ite
 | `M5(3) − M3` (Seed 42) | `+1.86 pp` | `+1.59 pp` | `2,349 / 2,422` |
 | `M5(3) − M3` (Seed 137) | `+1.89 pp` | `+1.95 pp` | `2,346 / 2,422` |
 | `M5(3) − M5(1)` (Seed 42) | `+0.85 pp` | `+0.92 pp` | `2,355 / 2,422` |
+| `M5(3) − M5(1)` (Seed 137) | `-0.60 pp` | `-0.58 pp` | `2,323 / 2,422` |
 | `M4(3) − M4(1)` (`3shot`, Seed 42) | `+1.91 pp` | `+1.44 pp` | `2,302 / 2,422` |
+| `M4(3) − M4(1)` (`3shot`, Seed 137) | `+0.66 pp` | `+0.68 pp` | `2,335 / 2,422` |
 
-**Why retain parsed outputs at the limit?** On `M4` `3shot` Near-OOD, the strict parser extracted a valid answer from `93.2%` (`1,127 / 1,209` at `k = 1`) and `95.0%` (`1,256 / 1,322` at `k = 3`) of outputs that reached the limit. Among these parsed outputs, the [strict parser](../src/llm_looping/data/parsing.py) recognized multiple `Final Answer:` delimiters in `174` and `202` cases, respectively, and used the last one. Excluding every pair in which either output reached the limit would remove `63%` of Near-OOD, leaving `903` pairs (`584` BBH and `319` ARC-Challenge) and a `+0.76 pp` difference.
+**Why retain parsed outputs at the limit?** On `M4` `3shot` Near-OOD, the strict parser extracted a valid answer from `93.2%` (`1,127 / 1,209` at `k = 1`) and `95.0%` (`1,256 / 1,322` at `k = 3`) of limit-hitting outputs on Seed 42, and `95.4%` (`1,242 / 1,302` at `k = 1`) and `96.6%` (`1,362 / 1,410` at `k = 3`) on Seed 137. Among these parsed outputs, the [strict parser](../src/llm_looping/data/parsing.py) recognized multiple `Final Answer:` delimiters in `174` / `202` cases on Seed 42 and `103` / `140` cases on Seed 137, using the last one. Excluding every pair in which either output reached the limit would remove over `62%` of Near-OOD: `903` pairs left on Seed 42 (`584` BBH and `319` ARC-Challenge, `+0.76 pp`) and `776` pairs left on Seed 137 (`534` BBH and `242` ARC-Challenge, `+0.11 pp`).
 
-## Section 3: Secondary Offline Lenient Re-Scoring (Method & All 19 Runs)
+## Section 3: Secondary Offline Lenient Re-Scoring (Method & All 22 Runs)
 
-**Rules applied identically to all 19 runs (never modifies strict parsed rows):**
+**Rules applied identically to all 22 runs (never modifies strict parsed rows):**
 1. **Valid strict answers stay locked:** Any row with non-empty `pred_extracted` keeps its strict score.
 2. **With `Final Answer:` present (strict failed):** Recovers unique exact or fuzzy MCQ option-text matches (`Final Answer: trees` → `C`) and explicit body-letter conclusions, while blocking SFT abstention leaks (`unknown`, `not possible`, etc.).
 3. **Without `Final Answer:` (`M2`/`M4` `0shot` and missing delimiters):** Clips hallucinated follow-up questions (`\nQuestion:`, `\nQuestion 2.`, `\nQ:`, `\nProblem:`), rejects option enumerations and oscillating `1024`-token label loops, and extracts only explicit answer cues (`#### <num>`, `Answer: ...`, `The answer is ...`, `The statement is entailed/refuted`) in each benchmark's exact canonical label space.
@@ -91,6 +98,9 @@ To test sensitivity to truncated parse failures, each comparison excludes an ite
 | `M4` | 42 | `3shot` | 2 | 28.60→31.80 | 48.40→48.40 | 38.72→38.72 | 40.02→40.19 | 29.64→29.64 | 26.14→26.14 | 39.37→39.45 | 36.48→36.79 (`+0.31`) |
 | `M4` | 42 | `3shot` | 3 | 28.40→32.40 | 46.70→46.80 | 39.20→39.20 | 41.30→41.64 | 29.80→29.80 | 24.04→24.04 | 40.25→40.42 | 36.36→36.79 (`+0.43`) |
 | `M4` | 42 | `3shot` | 4 | 27.00→30.80 | 47.30→47.30 | 38.00→38.00 | 40.70→40.70 | 29.72→29.72 | 24.04→24.04 | 39.35→39.35 | 35.95→36.28 (`+0.33`) |
+| `M4` | 137 | `0shot` | 3 | 0.20→12.80 | 0.30→40.70 | 0.08→27.52 | 0.00→18.43 | 0.00→20.92 | 0.00→13.51 | 0.04→22.98 | 0.09→23.82 (`+23.73`) |
+| `M4` | 137 | `3shot` | 1 | 30.60→31.40 | 48.60→48.60 | 40.08→40.08 | 40.53→40.70 | 30.10→30.10 | 24.74→24.91 | 40.30→40.39 | 37.05→37.17 (`+0.12`) |
+| `M4` | 137 | `3shot` | 3 | 30.00→31.00 | 48.40→48.50 | 40.80→40.80 | 41.13→41.47 | 29.49→29.49 | 25.44→25.44 | 40.96→41.13 | 37.17→37.34 (`+0.17`) |
 | `M5` | 42 | `0shot` | 1 | 63.20→63.20 | 62.20→62.30 | 39.20→39.36 | 27.82→31.48 | 29.72→29.72 | 28.42→30.00 | 33.51→35.42 | 39.72→40.66 (`+0.95`) |
 | `M5` | 42 | `0shot` | 2 | 62.20→62.20 | 60.80→61.00 | 39.84→39.84 | 28.41→31.06 | 29.42→29.42 | 25.96→28.07 | 34.13→35.45 | 39.34→40.11 (`+0.77`) |
 | `M5` | 42 | `0shot` | 3 | 63.80→63.80 | 60.10→60.20 | 40.64→40.64 | 28.07→30.89 | 31.08→31.08 | 30.70→31.40 | 34.36→35.76 | 40.30→40.96 (`+0.65`) |
@@ -98,7 +108,7 @@ To test sensitivity to truncated parse failures, each comparison excludes an ite
 | `M5` | 137 | `0shot` | 1 | 64.20→64.20 | 62.80→62.80 | 40.32→40.48 | 27.90→29.95 | 30.40→30.40 | 27.89→29.12 | 34.11→35.21 | 40.27→40.84 (`+0.57`) |
 | `M5` | 137 | `0shot` | 3 | 64.20→64.20 | 63.50→63.60 | 37.84→37.92 | 29.18→32.00 | 29.64→29.64 | 26.14→27.37 | 33.51→34.96 | 39.77→40.49 (`+0.72`) |
 
-### Table 4: Parse-Failure Reduction & Recovery Counts (All 19 Runs)
+### Table 4: Parse-Failure Reduction & Recovery Counts (All 22 Runs)
 
 | Model | Seed | Mode | `k` | Strict Fail | Lenient Fail | Recovered Total | Recovered Correct | `TabFact`/`BGQA` Synonym +Correct |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -115,6 +125,9 @@ To test sensitivity to truncated parse failures, each comparison excludes an ite
 | `M4` | 42 | `3shot` | 2 | 4.90% | 3.92% | 57 | +18 | +1 |
 | `M4` | 42 | `3shot` | 3 | 5.04% | 3.87% | 68 | +25 | +0 |
 | `M4` | 42 | `3shot` | 4 | 5.42% | 4.30% | 65 | +19 | +0 |
+| `M4` | 137 | `0shot` | 3 | 99.74% | 30.46% | 4026 | +1379 | +9 |
+| `M4` | 137 | `3shot` | 1 | 4.30% | 3.91% | 23 | +7 | +0 |
+| `M4` | 137 | `3shot` | 3 | 4.54% | 3.98% | 33 | +10 | +1 |
 | `M5` | 42 | `0shot` | 1 | 13.49% | 11.32% | 126 | +55 | +0 |
 | `M5` | 42 | `0shot` | 2 | 13.41% | 11.56% | 107 | +45 | +0 |
 | `M5` | 42 | `0shot` | 3 | 12.22% | 10.74% | 86 | +38 | +0 |
@@ -124,11 +137,11 @@ To test sensitivity to truncated parse failures, each comparison excludes an ite
 
 ### Table 5: Pooled `Near-OOD` Contrasts Across All Scoring Protocols (`pp`, 95% CI)
 
-| Contrast | Strict (Primary) | +Exact Option Text | +All Option/Body | Full Lenient (All 19 Runs) |
+| Contrast | Strict (Primary) | +Exact Option Text | +All Option/Body | Full Lenient (All 22 Runs) |
 | :--- | :---: | :---: | :---: | :---: |
 | Gate 1 (`M5(3) − M3`, `0shot`) | `+1.88` (`[+0.43, +3.32]`) | `+1.77` (`[+0.33, +3.22]`) | `+1.43` (`[-0.01, +2.87]`) | `+1.45` (`[+0.01, +2.89]`) |
-| Gate 2 (`[M5(3)−M5(1)]−[M4(3)−M4(1)]`) | `-1.79` (`[-3.80, +0.24]`) | `-1.68` (`[-3.67, +0.37]`) | `-1.85` (`[-3.84, +0.21]`) | `-1.95` (`[-4.06, +0.12]`) |
+| Gate 2 (`[M5(3)−M5(1)]−[M4(3)−M4(1)]`) | `-1.16` (`[-2.89, +0.59]`) | `-1.05` (`[-2.79, +0.68]`) | `-1.25` (`[-3.00, +0.50]`) | `-1.33` (`[-3.12, +0.47]`) |
 | `M5(3) − M5(1)` (`0shot`) | `+0.12` (`[-1.27, +1.52]`) | `+0.23` (`[-1.17, +1.62]`) | `+0.10` (`[-1.31, +1.50]`) | `+0.04` (`[-1.37, +1.44]`) |
-| `M4(3) − M4(1)` (`3shot`) | `+1.91` (`[+0.39, +3.49]`) | `+1.91` (`[+0.39, +3.49]`) | `+1.95` (`[+0.42, +3.53]`) | `+2.00` (`[+0.46, +3.56]`) |
+| `M4(3) − M4(1)` (`3shot`) | `+1.29` (`[+0.19, +2.42]`) | `+1.29` (`[+0.19, +2.42]`) | `+1.35` (`[+0.25, +2.48]`) | `+1.37` (`[+0.27, +2.50]`) |
 | Draft (`M5(1) − M3`, `0shot`) | `+1.75` (`[+0.32, +3.22]`) | `+1.54` (`[+0.07, +2.99]`) | `+1.33` (`[-0.12, +2.79]`) | `+1.41` (`[-0.04, +2.84]`) |
-| 0-Shot 2×2 `(M5(3)−M4(3))−(M3−M2)` | `+1.67` (`[+0.22, +3.12]`) | — | — | `+2.52` (`[+0.08, +4.99]`) |
+| 0-Shot 2×2 `(M5(3)−M4(3))−(M3−M2)` | `+1.75` (`[+0.31, +3.19]`) | — | — | `+2.26` (`[-0.05, +4.60]`) |

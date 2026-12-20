@@ -591,15 +591,18 @@ def _compute_near_ood_contrasts(
             g2["sesoi_outcome"] = _classify_sesoi(g2["ci_low_pp"], g2["ci_high_pp"])
             out["gate2_loop_scaling_contrast"] = g2
 
-        if STAGE4_PRIMARY_SEED in m2_0 and STAGE4_PRIMARY_SEED in m4_0_3:
-            v_m2_0 = _seed_averaged_vec(m2_0, [STAGE4_PRIMARY_SEED])
-            v_m4_0_3 = _seed_averaged_vec(m4_0_3, [STAGE4_PRIMARY_SEED])
+        m2_0_seeds = sorted(m2_0)
+        m4_0_seeds = sorted(m4_0_3)
+        if m2_0_seeds and m4_0_seeds:
+            v_m2_0 = _seed_averaged_vec(m2_0, m2_0_seeds)
+            v_m4_0_3 = _seed_averaged_vec(m4_0_3, m4_0_seeds)
             inter = _stratified_paired_bootstrap(
                 {b: (v_m5_3[b] - v_m4_0_3[b]) - (v_m3[b] - v_m2_0[b]) for b in NEAR_OOD_BENCHMARKS},
                 weights,
                 n_resamples=n_resamples,
                 seed=seed + 5,
             )
+            inter["m4_0shot_seeds"] = m4_0_seeds
             out["secondary_0shot_2x2_interaction"] = inter
 
     return out
@@ -774,12 +777,19 @@ def rescore_predictions_lenient(
             }
         )
 
-    # 2-seed averages for M3 and M5 (k=1, k=3)
+    # 2-seed averages for M3, M4, and M5 (where both primary and second seeds exist)
     two_seed_means: list[dict[str, Any]] = []
-    for model_id, loop_k in [("m3", 1), ("m5", 1), ("m5", 3)]:
+    for model_id, prompt_mode, loop_k in [
+        ("m3", "0shot", 1),
+        ("m4", "3shot", 1),
+        ("m4", "3shot", 3),
+        ("m4", "0shot", 3),
+        ("m5", "0shot", 1),
+        ("m5", "0shot", 3),
+    ]:
         sub = scored.filter(
             (pl.col("model_id") == model_id)
-            & (pl.col("prompt_mode") == "0shot")
+            & (pl.col("prompt_mode") == prompt_mode)
             & (pl.col("loop_k") == loop_k)
             & (pl.col("seed").is_in([STAGE4_PRIMARY_SEED, STAGE4_SECOND_SEED]))
         )
@@ -795,7 +805,10 @@ def rescore_predictions_lenient(
         }
         two_seed_means.append(
             {
-                "label": f"{model_id}(k={loop_k})",
+                "label": f"{model_id}(k={loop_k}, {prompt_mode})",
+                "model_id": model_id,
+                "prompt_mode": prompt_mode,
+                "loop_k": loop_k,
                 "strict_acc_pct": strict_b,
                 "lenient_acc_pct": lenient_b,
                 "strict_in_domain_pct": 0.5 * (strict_b["boardgameqa"] + strict_b["tabfact"]),
@@ -867,13 +880,16 @@ def _short_model_name(model_id: str) -> str:
 
 def format_lenient_report_markdown(summary: Mapping[str, Any]) -> str:
     """Format the standalone lenient-rescoring sensitivity report in Markdown."""
+    n_runs = len(summary["runs"])
+    total_rows = int(summary["total_rows"])
     lines: list[str] = [
-        "# Secondary Sensitivity Report: Offline Lenient Re-Scoring (All 19 Runs)",
+        f"# Secondary Sensitivity Report: Offline Lenient Re-Scoring (All {n_runs} Runs)",
         "",
-        "> **Scope:** Secondary diagnostic over locked `110,409`-row `eval_predictions.parquet`.",
+        f"> **Scope:** Secondary diagnostic over locked `{total_rows:,}`-row "
+        "`eval_predictions.parquet`.",
         "> Pre-registered strict-parser results in `stage6_summary.md` stay the primary endpoint.",
         "",
-        "## Method (Applied Identically to All 19 Runs)",
+        f"## Method (Applied Identically to All {n_runs} Runs)",
         "- **Never alters strict parsed answers:** Rows with non-empty `pred_extracted` keep their "
         "exact strict score (`rule = strict`).",
         "- **When `Final Answer:` is present (strict parse failed):** Recovers unique exact or "
@@ -939,9 +955,9 @@ def format_lenient_report_markdown(summary: Mapping[str, Any]) -> str:
         lines.extend(
             [
                 "",
-                "## Table 3: Two-Seed Averages (`M3` and `M5`, Strict → Lenient)",
+                "## Table 3: Two-Seed Averages (`M3`, `M4`, and `M5`, Strict → Lenient)",
                 "",
-                "| Setting (`0shot`) | `In-Domain` | `Near-OOD` | `GSM8K` | `MMLU` | `All 5,811` |",
+                "| Setting | `In-Domain` | `Near-OOD` | `GSM8K` | `MMLU` | `All 5,811` |",
                 "| :--- | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
